@@ -222,7 +222,9 @@ async fn an_unpinned_song_takes_the_choice_at_any_request() {
 async fn a_choice_gone_from_youtube_is_forgotten_and_octos_pick_plays_in_the_same_request() {
     let root = Root::new("octo-choice-");
     let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
-    let id = walk.songs[0].external_id.clone().expect("an id");
+    // "Started", 180 s like the search's one video: this fork's play takes a video only when its
+    // length is the song's.
+    let id = walk.songs[3].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&id, OLD);
     choose(&walk, &id, "deadvideo-1");
     walk.slskd.state.lock().dead_videos.insert("deadvideo-1".into());
