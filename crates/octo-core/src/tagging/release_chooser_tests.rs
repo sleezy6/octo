@@ -10,6 +10,7 @@ use crate::metadata::deezer_metadata_service::FullTrackMeta;
 use crate::models::domain::song::Song;
 use crate::tagging::candidate_sources::CandidateSources;
 use crate::tagging::release_details::ReleaseDetails;
+use crate::tagging::release_identifier::ReleaseIdentifier;
 use crate::tagging::tag_evidence::{FileFacts, IgnoreCaseSet, TagRequest, TagSource};
 use crate::tagging::tag_plan::TagReport;
 
@@ -35,6 +36,8 @@ fn request(
         catalog_track_id: None,
         version_markers: SongIdentity::distinct_versions(&SongIdentity::parse_title(title, None), None),
         whole_album: false,
+        album_group_id: None,
+        album_group_title: None,
     }
 }
 
@@ -457,6 +460,74 @@ fn c_request_album_is_never_overwritten_even_by_a_strong_other_album() {
     assert_eq!(song.track, Some(1));
     assert_eq!(song.catalog_number, None);
     assert_eq!(song.label, None);
+    assert_eq!(song.album_artist, None);
+}
+
+fn soundtrack_song(album_artist: Option<&str>) -> (TagRequest, TagPlan) {
+    let request = request(
+        "Performer A",
+        "Song One",
+        Some("A Film Soundtrack"),
+        Some(3),
+        None,
+        Some(200),
+    );
+    let file = FileFacts {
+        album: Some("A Film Soundtrack".into()),
+        ..peer(200, "Song One", "Performer A")
+    };
+    let evidence = evidence(request.clone(), file, &["rec-one"]);
+    let candidates = vec![ReleaseCandidate {
+        album_artist: album_artist.map(str::to_string),
+        is_compilation: album_artist == Some("Various Artists"),
+        ..Fp::new(
+            "rec-one",
+            "Song One",
+            "Performer A",
+            "A Film Soundtrack",
+            "g-ost",
+            "Album",
+            "2025-06-20",
+        )
+        .length(200)
+        .build()
+    }];
+    let plan = ReleaseChooser::choose(&evidence, &candidates, &MatchingSettings::default(), THIS_YEAR);
+    (request, plan)
+}
+
+#[test]
+fn c_a_song_that_kept_its_album_takes_that_albums_own_artist() {
+    let (request, mut plan) = soundtrack_song(Some("Film Cast"));
+    let mut song = song_for(&request);
+    plan.apply_to(&mut song);
+
+    assert_eq!(song.album, "A Film Soundtrack");
+    assert_eq!(song.artist, "Performer A");
+    assert_eq!(song.album_artist.as_deref(), Some("Film Cast"));
+    assert!(!song.is_compilation);
+    assert_eq!(
+        plan.fields.get("albumArtist").and_then(|f| f.value.as_deref()),
+        Some("Film Cast")
+    );
+
+    let (request, mut plan) = soundtrack_song(Some("Various Artists"));
+    let mut song = song_for(&request);
+    plan.apply_to(&mut song);
+    assert_eq!(song.album_artist.as_deref(), Some("Various Artists"));
+    assert!(song.is_compilation);
+}
+
+#[test]
+fn c_an_album_artist_the_song_already_has_is_kept() {
+    let (request, mut plan) = soundtrack_song(Some("Film Cast"));
+    let mut song = Song {
+        album_artist: Some("The Composer".into()),
+        ..song_for(&request)
+    };
+    plan.apply_to(&mut song);
+
+    assert_eq!(song.album_artist.as_deref(), Some("The Composer"));
 }
 
 // ---- D: the pressing the file came from, the year the album first came out ----------
@@ -1103,4 +1174,58 @@ fn a_track_of_a_whole_album_takes_no_facts_from_a_larger_edition_of_it() {
             "{whole_album}"
         );
     }
+}
+
+// ---- a request with no album takes the group its ISRC picked ------------------------------
+
+#[test]
+fn a_request_with_no_album_is_filed_under_the_group_its_isrc_picked() {
+    let candidates = vec![
+        Fp::new(
+            "rec-yesterday",
+            "Yesterday",
+            "The Beatles",
+            "Yesterday and Today",
+            "g-yesterday-and-today",
+            "Album",
+            "1966-06-20",
+        )
+        .length(125)
+        .build(),
+        ReleaseCandidate {
+            release_title: Some("ヘルプ!".into()),
+            ..Fp::new(
+                "rec-yesterday",
+                "Yesterday",
+                "The Beatles",
+                "Help!",
+                "g-help",
+                "Album",
+                "1965-08-06",
+            )
+            .secondary(&["Soundtrack"])
+            .length(125)
+            .build()
+        },
+    ];
+    let picked = ("g-help".to_string(), "Help!".to_string());
+    for (pick, group) in [(None, "g-yesterday-and-today"), (Some(&picked), "g-help")] {
+        let request = ReleaseIdentifier::with_album_group(plain("The Beatles", "Yesterday", 125), pick);
+        let evidence = evidence(
+            request.clone(),
+            peer(125, "Yesterday", "The Beatles"),
+            &["rec-yesterday"],
+        );
+
+        let plan = ReleaseChooser::choose(&evidence, &candidates, &MatchingSettings::default(), THIS_YEAR);
+
+        assert_eq!(chosen(&plan).release_group_id.as_deref(), Some(group), "{pick:?}");
+    }
+
+    // A request that named its album keeps it whatever was picked.
+    let named = ReleaseIdentifier::with_album_group(
+        request("The Beatles", "Yesterday", Some("1"), None, None, Some(125)),
+        Some(&picked),
+    );
+    assert_eq!((named.album_group_id, named.album_group_title), (None, None));
 }

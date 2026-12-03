@@ -18,10 +18,23 @@ use tokio_util::sync::CancellationToken;
 
 use crate::services::common::AcquisitionPlace;
 use crate::services::library::ReplacementHandoff;
+use crate::services::lidarr::HeldPlacement;
 
 /// An audio body being read, chunk by chunk. Dropping it closes the upstream response it reads
 /// from.
 pub type AudioStream = Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>;
+
+/// What became of a file a Lidarr follow held, once nothing holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldEnd {
+    /// Placed where the layout files it, at this path.
+    Placed(String),
+    /// Lidarr's file for its song passed the gate of someone it was kept for, and it gave way to
+    /// that file instead of landing beside it.
+    GaveWay,
+    /// Neither, for now: it stays where it plays from and is tried again later.
+    Later,
+}
 
 /// Interface for the music download service (Deezspot or other)
 #[async_trait]
@@ -156,6 +169,29 @@ pub trait IDownloadService: Send + Sync {
         false
     }
 
+    /// The one hold path every held file waits in, when the download path is known.
+    fn held_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Places a file a Lidarr follow held back from the library, now that no follow that may
+    /// still import holds it: moved where the layout files it, with what was written beside it and
+    /// the library's record moved along. A kept copy whose song's Lidarr file passed the gate of
+    /// someone it was kept for (`held.proven_for`) never lands beside that file: in the shared
+    /// library it gives way to it, and in the family pool it lands only in the libraries of the
+    /// members it is still for. The default leaves it where it plays from.
+    async fn place_held(&self, _held: &HeldPlacement) -> HeldEnd {
+        HeldEnd::Later
+    }
+
+    /// Drops a kept copy a Lidarr follow held back, its file and the library's record of it, once
+    /// Lidarr's file for its song passed the gate of `users`: in the shared library when it was
+    /// kept for any of them (the library holds one file of a song), in the family pool only when
+    /// it was kept for no one else. False, and nothing changes, otherwise. The default keeps it.
+    async fn drop_held(&self, _held: &HeldPlacement, _users: &[String]) -> bool {
+        false
+    }
+
     /// Gets the local path for a song if it has been downloaded already: the provider
     /// (deezer, qobuz, etc.) and the ID on the external provider. The local file path if it
     /// exists, `None` otherwise.
@@ -170,13 +206,43 @@ pub trait IDownloadService: Send + Sync {
     /// header from the incoming client request: it gets forwarded upstream so
     /// the response can be a 206 with Content-Range. iOS Subsonic clients
     /// require Range support for non-FLAC audio or they refuse to play.
+    /// `play` is the player's request the stream answers, which decides whether it starts a play
+    /// and which video a running play keeps; None for Octo's own reads, which start no play.
     async fn get_direct_stream(
         &self,
         external_provider: &str,
         external_id: &str,
         range_header: Option<&str>,
+        play: Option<&StreamPlay>,
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Option<DirectStreamInfo>>;
+}
+
+/// One player request for an outside song's stream, as far as its play is concerned.
+#[derive(Debug, Clone, Default)]
+pub struct StreamPlay {
+    /// The device the request comes from: the signed-in person's device as Octo tells devices
+    /// apart, else the address and the app; with `\noffline` for an offline copy.
+    pub key: String,
+    /// The play token Octo's apps send (`octoPlay`), the same on every request of one play.
+    pub token: Option<String>,
+    /// The client address, behind trusted proxies.
+    pub address: Option<String>,
+    /// The HTTP method.
+    pub method: String,
+    /// `X-Octo-Purpose`, lower case: `scout` for a read that analyzes the song, `offline` for an
+    /// offline copy.
+    pub purpose: Option<String>,
+    /// The request came from an Octo app (it sent `X-Octo-Device-Id`).
+    pub octo_device: bool,
+    pub user_agent: String,
+}
+
+impl StreamPlay {
+    /// Whether the request only looks at the song (a HEAD, or a scout read): it starts no play.
+    pub fn peeks(&self) -> bool {
+        self.method.eq_ignore_ascii_case("HEAD") || self.purpose.as_deref() == Some("scout")
+    }
 }
 
 /// What [`IDownloadService::download_ahead`] did.
@@ -198,4 +264,8 @@ pub struct DirectStreamInfo {
     pub status_code: u16,
     /// Verbatim Content-Range header to forward to the client (only set when StatusCode == 206).
     pub content_range: Option<String>,
+    /// The video that played, when the stream is a video's.
+    pub video_id: Option<String>,
+    /// That video's audio format, when the routing is pinned to that same video and knows it.
+    pub itag: Option<u32>,
 }

@@ -93,6 +93,7 @@ impl DeezerMetadataService {
         }
         let isrc = isrc.and_then(SongIdentity::normalize_isrc);
         let key = playable_key(artist, title, isrc.as_deref());
+        let generation = self.generation();
         if let Some(Cached::Id(id)) = self.get_cached(&key) {
             return id;
         }
@@ -105,7 +106,7 @@ impl DeezerMetadataService {
             transient |= busy;
         }
         if found.is_none() {
-            match self.find_track(artist, title, false).await {
+            match self.find_track(artist, title, false, false).await {
                 Ok((busy, hit)) => {
                     transient |= busy;
                     found = hit.and_then(|(track, _)| number_id(&track).ok().flatten());
@@ -147,7 +148,7 @@ impl DeezerMetadataService {
             } else {
                 NEGATIVE_TTL
             };
-            self.put(key, Cached::Id(found.clone()), ttl);
+            self.put(generation, key, Cached::Id(found.clone()), ttl);
         }
         found
     }

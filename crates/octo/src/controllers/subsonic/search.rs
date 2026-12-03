@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use octo_core::common::dotnet;
-use octo_core::models::domain::{Album, Artist, Song};
+use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
+use octo_core::settings::ExplicitFilter;
 use octo_subsonic::subsonic_model_mapper::{Row, SearchRows, SubsonicModelMapper};
 use octo_subsonic::subsonic_response_builder::{SUBSONIC_NAMESPACE, SUBSONIC_VERSION};
 use octo_subsonic::sync_catalog_response;
@@ -27,10 +28,11 @@ use super::caller_checks::listener_name_of;
 use super::media::draws_its_own_marks_in;
 use crate::app::AppState;
 use crate::http::error::AppError;
+use crate::services::family::kid_filter;
 use crate::services::library::Standing;
 use crate::services::subsonic::{
-    SearchBudget, SearchSongOrder, SearchSongOrderCache, SearchSongPagePlanner, SyncCatalog, SyncCatalogKind,
-    SyncCatalogService,
+    HeldCatalog, SearchBudget, SearchSongOrder, SearchSongOrderCache, SearchSongPagePlanner, SyncCatalog,
+    SyncCatalogKind, SyncCatalogService,
 };
 
 /// How long a sync page waits for the user's catalog to finish building before going
@@ -47,6 +49,7 @@ const SYNC_CATALOG_WAIT: Duration = Duration::from_secs(15);
 /// broken; with a query, we hijack.
 pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Response, AppError> {
     let scope = scope_of(crate::services::family::family_caller(req.extensions()));
+    let kid = crate::services::family::family_caller(req.extensions()).is_some_and(kid_filter::is_kid);
     let started = Instant::now();
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
@@ -118,8 +121,11 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     // Always include local results. The split itself lives in SearchBudget so it can be
     // unit-tested; the local floor used to be a flat 20, which is also the spec default for
     // songCount, so the most common search in the wild left nothing for discovery at all (#14).
-    let (budget_local, external_target) =
-        SearchBudget::compute(requested_songs, subsonic.enable_search_discovery);
+    let (budget_local, external_target) = SearchBudget::compute(
+        requested_songs,
+        subsonic.enable_search_discovery,
+        subsonic.effective_search_library_only_up_to(),
+    );
     // The library first for most clients; see page_one_split.
     let (local_song_target, external_share) =
         page_one_split(&call.parameters, requested_songs, budget_local, external_target);
@@ -245,9 +251,13 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
         external_share,
         local_parsed.0.len() as i32,
     );
+    // A Clean only caller never gets an outside song whose words are not known yet (its lookup
+    // got no answer): the kid filter reads the word clients see, and such a song has none.
+    let clean_only = kid || subsonic.explicit_filter == ExplicitFilter::CleanOnly;
     let external_songs: Vec<Song> = built
         .iter()
         .take(external_slice.max(0) as usize)
+        .filter(|song| !clean_only || song.explicit_content_lyrics != Some(explicit_status::UNANSWERED))
         .cloned()
         .collect();
 
@@ -456,7 +466,15 @@ async fn search_later_song_page(
         // again as if page one had asked for this page's count. The build is shared with
         // any page one still running for the query, so a client that asks for two pages
         // at once gets one build.
-        let (budget_local, external_target) = SearchBudget::compute(requested_songs, true);
+        let (budget_local, external_target) = SearchBudget::compute(
+            requested_songs,
+            true,
+            state
+                .settings
+                .current()
+                .subsonic
+                .effective_search_library_only_up_to(),
+        );
         if external_target == 0 {
             return Ok(None);
         }
@@ -718,14 +736,22 @@ async fn sync_walk_page(
 
     // The first page of a walk starts the build, so it has the whole library's worth of
     // pages to finish in before the walk reaches the catalog.
+    // The songs found online in the playlists this listener sees, read at most once per page,
+    // and only by a page that needs the catalog.
+    let may_hold = super::held::may_have_catalog_songs(state);
+    let mut held: Option<HeldCatalog> = None;
     if pages
         .iter()
         .any(|(_, _, offset, count)| *offset == 0 && *count > 0)
     {
         queue_refresh_if_stale(state, &username);
-        state.sync_catalog.warm(&username, &stations, &call.parameters);
+        let songs = super::held::sync_catalog_songs(state, call, &username).await;
+        state
+            .sync_catalog
+            .warm_with(&username, &stations, &songs, &call.parameters);
+        held = Some(songs);
     }
-    if stations.is_empty() {
+    if stations.is_empty() && !may_hold {
         return Ok(unchanged());
     }
 
@@ -768,7 +794,14 @@ async fn sync_walk_page(
         let catalog = match pinned {
             Some(catalog) => catalog,
             None => {
-                let building = state.sync_catalog.get(&username, &stations, &call.parameters);
+                let songs = match held.take() {
+                    Some(songs) => songs,
+                    None => super::held::sync_catalog_songs(state, call, &username).await,
+                };
+                let building = state
+                    .sync_catalog
+                    .get_with(&username, &stations, &songs, &call.parameters);
+                held = Some(songs);
                 match tokio::time::timeout(SYNC_CATALOG_WAIT, building).await {
                     Ok(catalog) => catalog,
                     Err(_) => {

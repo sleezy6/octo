@@ -31,7 +31,7 @@ use crate::services::framework::InFlight;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::metadata::deezer_metadata_service::{
-    ARTIST_NAME_CANDIDATES as ARTIST_CANDIDATES, fold_editions,
+    ARTIST_NAME_CANDIDATES as ARTIST_CANDIDATES, DeezerAsked, TrackAnswer, fold_editions,
 };
 use crate::services::metadata::deezer_requests::DeezerUse;
 use crate::services::you_tube::{YouTubeHit, YouTubeResolver};
@@ -527,6 +527,11 @@ impl Inner {
         }
         let hits = self.deezer.search_albums(query, limit, false).await;
         let hits = if fold { fold_editions(hits, true) } else { hits };
+        self.album_rows(hits)
+    }
+
+    /// Catalog albums as outside album rows, each registered so it opens, plays and stars.
+    fn album_rows(&self, hits: Vec<AlbumHit>) -> Vec<Album> {
         let mut albums = Vec::with_capacity(hits.len());
         let clean_copies = clean_copies(&hits);
 
@@ -601,18 +606,21 @@ impl Inner {
     fn reflect_on_routing(&self, id: &str, meta: &TrackMeta) {
         // Reflect onto the shared routing so getSong stays consistent.
         if let Some(routing) = self.lookup(id) {
-            let mut r = routing.lock();
-            if let Some(d) = meta.duration.filter(|&d| d > 0) {
-                r.duration = Some(d);
-            }
-            if r.album.as_deref().is_none_or(dotnet::is_blank)
-                && let Some(album) = meta.album_title.as_deref().filter(|a| !dotnet::is_blank(a))
             {
-                r.album = Some(album.to_string());
+                let mut r = routing.lock();
+                if let Some(d) = meta.duration.filter(|&d| d > 0) {
+                    r.duration = Some(d);
+                }
+                if r.album.as_deref().is_none_or(dotnet::is_blank)
+                    && let Some(album) = meta.album_title.as_deref().filter(|a| !dotnet::is_blank(a))
+                {
+                    r.album = Some(album.to_string());
+                }
+                if let Some(said) = meta.explicit_content {
+                    r.explicit_content = Some(said);
+                }
             }
-            if let Some(said) = meta.explicit_content {
-                r.explicit_content = Some(said);
-            }
+            self.id_registry.mark_changed(id);
         }
         self.id_registry
             .remember_length(id, meta.duration, LengthSource::Deezer);
@@ -715,6 +723,13 @@ impl Inner {
     /// Nothing is kept for a video the song refuses.
     fn keep_video(&self, song_id: &str, hit: &YouTubeHit, background: bool) -> Option<i32> {
         let d = hit.duration.filter(|&d| d > 0)?;
+        // A song whose version a person chose keeps its video and the length it has.
+        if self
+            .lookup(song_id)
+            .is_some_and(|routing| self.id_registry.pin_guarded(&routing.snapshot()))
+        {
+            return None;
+        }
         if self
             .lookup(song_id)
             .is_some_and(|r| r.lock().refuses_video(&hit.video_id))
@@ -725,6 +740,7 @@ impl Inner {
             self.id_registry.remember_pick(song_id, &hit.video_id, hit.pick);
             if let Some(routing) = self.lookup(song_id) {
                 routing.lock().duration = Some(d);
+                self.id_registry.mark_changed(song_id);
             }
         } else if background && self.lookup(song_id).is_some() {
             return None;
@@ -793,6 +809,7 @@ impl Inner {
         self.id_registry.remember_pick(id, &hit.video_id, hit.pick);
         if let Some(d) = hit.duration {
             routing.lock().duration = Some(d);
+            self.id_registry.mark_changed(id);
         }
         self.id_registry
             .remember_length(id, hit.duration, LengthSource::Video);
@@ -1418,10 +1435,14 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .for_each_concurrent(8, |song| {
                 let missed = &missed;
                 async move {
-                    let meta = inner
+                    let answer = inner
                         .deezer
-                        .enrich_track(&song.artist, &song.title, true, false)
+                        .enrich_track_answered(&song.artist, &song.title, true, false)
                         .await;
+                    if answer == TrackAnswer::NoAnswer && song.explicit_content_lyrics.is_none() {
+                        song.explicit_content_lyrics = Some(explicit_status::UNANSWERED);
+                    }
+                    let meta = answer.found();
                     if !meta.as_ref().and_then(|m| m.duration).is_some_and(|d| d > 0) {
                         missed.lock().insert(song.id.clone());
                     }
@@ -1449,6 +1470,34 @@ impl IMusicMetadataService for SoulseekMetadataService {
         self.inner.deezer.search_tracks(query, limit).await
     }
 
+    fn catalog_searches_stand_in(&self) -> bool {
+        self.inner.deezer.searches_stand_in()
+    }
+
+    async fn catalog_albums_by_isrc(&self, isrcs: &[String]) -> Vec<Album> {
+        let mut hits: Vec<AlbumHit> = Vec::new();
+        for isrc in isrcs {
+            if let DeezerAsked::Answer(hit) = self.inner.deezer.album_by_isrc(isrc).await
+                && !hits.iter().any(|known| known.deezer_id == hit.deezer_id)
+            {
+                hits.push(hit);
+            }
+        }
+        let mut albums = Vec::new();
+        for row in self.inner.album_rows(hits) {
+            if let Some(album) = self
+                .get_album(
+                    Self::PROVIDER_NAME,
+                    row.external_id.as_deref().unwrap_or_default(),
+                )
+                .await
+            {
+                albums.push(album);
+            }
+        }
+        albums
+    }
+
     async fn enrich_search_rows(&self, songs: &mut [Song]) {
         let inner = &self.inner;
         let mut external: Vec<&mut Song> = songs.iter_mut().filter(|s| !s.is_local).collect();
@@ -1461,7 +1510,14 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .for_each_concurrent(8, |song| {
                 let finish = &finish;
                 async move {
-                    let meta = inner.deezer.enrich_track_quick(&song.artist, &song.title).await;
+                    let answer = inner
+                        .deezer
+                        .enrich_track_quick_answered(&song.artist, &song.title)
+                        .await;
+                    if answer == TrackAnswer::NoAnswer && song.explicit_content_lyrics.is_none() {
+                        song.explicit_content_lyrics = Some(explicit_status::UNANSWERED);
+                    }
+                    let meta = answer.found();
                     let (id, artist, title) = key_of(song);
                     let Some(meta) = meta else {
                         finish.lock().push(RowToFinish::Missed { id, artist, title });
@@ -1496,6 +1552,11 @@ impl IMusicMetadataService for SoulseekMetadataService {
         self.inner
             .id_registry
             .remember_length(external_id, Some(seconds), LengthSource::File);
+    }
+
+    fn song_video(&self, external_id: &str) -> Option<String> {
+        let routing = self.inner.id_registry.resolve_song(external_id, false)?;
+        self.inner.id_registry.song_video(&routing.snapshot())
     }
 
     fn complete_song_lengths(&self, songs: &mut [Song]) {
@@ -1665,7 +1726,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             {
                 song.album = album.to_string();
             }
-            if song.explicit_content_lyrics.is_none() {
+            if explicit_status::is_missing(song.explicit_content_lyrics) && r.explicit_content.is_some() {
                 song.explicit_content_lyrics = r.explicit_content;
             }
             if song.year.is_none() {
@@ -1937,10 +1998,12 @@ impl IMusicMetadataService for SoulseekMetadataService {
             return None;
         }
 
-        let routing = match self.inner.lookup(external_id) {
-            Some(routing) => routing.snapshot(),
-            None => Self::try_decode_external_id(Some(external_id))?,
-        };
+        // Never registers: ids a client sends must not fill the registry.
+        let routing = self
+            .inner
+            .id_registry
+            .resolve_song(external_id, false)?
+            .snapshot();
 
         Some(Song {
             id: external_id.to_string(),
@@ -2003,6 +2066,16 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 .and_then(|m| m.album_title.clone())
                 .unwrap_or_else(|| placeholder.clone());
             deezer_album_id = inner.deezer.find_album_id(artist, &album_name).await;
+            // Kept on the album, so a listing of it names the catalog's album as its songs'
+            // context.
+            if let Some(found) = deezer_album_id.as_deref().filter(|id| !id.is_empty())
+                && let Some(shared) = inner.lookup(external_id)
+            {
+                let mut album = shared.lock();
+                if album.external_album_id.as_deref().is_none_or(str::is_empty) {
+                    album.external_album_id = Some(found.to_string());
+                }
+            }
         }
 
         let mut album = Album {

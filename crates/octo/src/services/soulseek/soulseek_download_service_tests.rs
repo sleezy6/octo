@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardReading, HeardRecording, HeartGate};
 use octo_core::fingerprint::{AcoustIdLookup, AcoustIdRecording, AcoustIdResult};
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{AppSettings, DownloadSource, SettingsStore, SoulseekSettings, SubsonicSettings};
@@ -98,6 +99,46 @@ fn candidate_allowed_verification_off_the_list_is_inert() {
 #[test]
 fn candidate_allowed_no_registry_filters_nothing() {
     assert!(candidate_allowed(&hit("peer1", "a.flac"), None, true));
+}
+
+#[test]
+fn listed_albums_of_that_name_come_played_first_then_listed_then_the_routings_own() {
+    let at = |minutes: i64| Utc::now() - chrono::TimeDelta::minutes(minutes);
+    let context = |id: &str, album: &str, listed: i64, played: Option<i64>| {
+        octo_core::fingerprint::heart_gate::AlbumContext {
+            user: "ann".into(),
+            client: None,
+            catalog_album_id: id.into(),
+            album: Some(album.into()),
+            disc: None,
+            track: None,
+            total: None,
+            isrc: None,
+            explicit: None,
+            listed_at: at(listed),
+            played_at: played.map(at),
+        }
+    };
+    let routing = SoulseekRouting {
+        kind: RoutingKind::Song,
+        external_album_id: Some("70".into()),
+        contexts: vec![
+            context("10", "A Film Soundtrack", 50, None),
+            context("20", "Another Soundtrack", 1, Some(1)),
+            context("30", "a film soundtrack", 5, None),
+            context("40", "A Film Soundtrack", 60, Some(30)),
+            context("30", "A Film Soundtrack", 70, None),
+            context(" ", "A Film Soundtrack", 2, None),
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        listed_album_ids_of(&routing, "A Film Soundtrack"),
+        vec!["40", "30", "10", "70"]
+    );
+    assert_eq!(listed_album_ids_of(&routing, "Another Album"), vec!["70"]);
+    assert!(listed_album_ids_of(&SoulseekRouting::default(), "A Film Soundtrack").is_empty());
 }
 
 // ---- The resolve retry ---------------------------------------------------------------------
@@ -502,6 +543,12 @@ struct SlskdState {
     lookup_by_video: HashMap<String, Value>,
     /// The video the shim wrote a file for last.
     last_download: String,
+    /// Videos whose /download the shim fails with a 502.
+    failing_downloads: HashSet<String>,
+    /// Videos gone from YouTube: /stream refuses them and a fresh /facts says they are gone.
+    dead_videos: HashSet<String>,
+    /// Videos /stream refuses while a fresh /facts finds the shim busy.
+    busy_videos: HashSet<String>,
 }
 
 /// slskd as far as one walk needs: logged in, searches answered from a script, and every batch
@@ -663,6 +710,28 @@ impl Respond for FakeSlskd {
                 .unwrap_or_else(|| json!({"status": "ok", "results": []}));
             return json_answer(&answer, 200);
         }
+        let asked_video = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "id")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let (dead, busy) = {
+            let state = self.state.lock();
+            (
+                state.dead_videos.contains(&asked_video),
+                state.busy_videos.contains(&asked_video),
+            )
+        };
+        if path == "/stream" && (dead || busy) {
+            return json_answer(&json!({"error": "video_unavailable"}), 410);
+        }
+        if path == "/facts" && dead {
+            return json_answer(&json!({"error": "video_unavailable", "fresh": true}), 410);
+        }
+        if path == "/facts" && busy {
+            return json_answer(&json!({"error": "busy", "fresh": true}), 503);
+        }
         if path == "/stream"
             && let Some(preview) = self.state.lock().preview.clone()
         {
@@ -672,6 +741,14 @@ impl Respond for FakeSlskd {
             return ResponseTemplate::new(206)
                 .insert_header("content-range", "bytes 0-1/12345")
                 .set_body_raw(vec![1u8, 2], "audio/mp4");
+        }
+        if path == "/download"
+            && request
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "id" && self.state.lock().failing_downloads.contains(v.as_ref()))
+        {
+            return json_answer(&json!({"error": "no_audio_url"}), 502);
         }
         if path == "/download" {
             let dest = request
@@ -1068,9 +1145,13 @@ async fn build_all(
     let acoust_id = url::Url::parse(&format!("{}/", server.uri())).expect("parses");
     let verification = Arc::new(DownloadVerificationService::new(
         Arc::new(AudioFingerprinter::new()),
-        Arc::new(AcoustIdClient::new(Arc::new(
-            AcoustIdRateLimitHandler::with_base_url(Arc::new(AcoustIdRateLimiter::new()), acoust_id),
-        ))),
+        Arc::new(AcoustIdClient::new(
+            Arc::new(AcoustIdRateLimitHandler::with_base_url(
+                Arc::new(AcoustIdRateLimiter::new()),
+                acoust_id,
+            )),
+            Arc::clone(&settings),
+        )),
         Arc::clone(&settings),
         None,
         None,
@@ -1545,6 +1626,63 @@ async fn a_flac_beside_the_only_mp3_the_search_found_is_taken() {
     assert!(std::path::Path::new(&path).is_file());
 }
 
+/// A resumed hold brings back the file it held: the download checks it first and takes it, and
+/// no source is asked. A held file that is gone leaves the sources to run as ever.
+#[tokio::test]
+async fn a_resumed_holds_file_is_checked_first_and_taken_without_a_search() {
+    let root = Root::new("octo-held-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let song = walk.songs[1].clone();
+    let held = root.write(".octo-incoming/held/Track_soulseek_hold-on/hold-on.flac", 0);
+    std::fs::write(&held, flac(200)).expect("the held file");
+    let path = tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            song.external_id.as_deref().expect("an id"),
+            false,
+            true,
+            Some(DownloadSource::Soulseek),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            crate::services::common::AcquisitionPlace {
+                held_files: vec![held.clone()],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("within a minute")
+    .expect("the held file lands");
+    assert!(walk.slskd.searches().is_empty(), "{:?}", walk.slskd.searches());
+    assert!(std::path::Path::new(&path).is_file());
+    assert!(!std::path::Path::new(&held).exists(), "it moved into the library");
+
+    // Gone from the hold path: the search runs as ever.
+    let other = walk.songs[3].clone();
+    let token = CancellationToken::new();
+    let searched = walk.service.execute_acquisition_to(
+        "soulseek",
+        other.external_id.as_deref().expect("an id"),
+        false,
+        true,
+        Some(DownloadSource::Soulseek),
+        &token,
+        None,
+        false,
+        None,
+        crate::services::common::AcquisitionPlace {
+            held_files: vec![root.0.path().join("gone.flac").to_string_lossy().into_owned()],
+            ..Default::default()
+        },
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(5), searched).await;
+    token.cancel();
+    assert!(!walk.slskd.searches().is_empty());
+}
+
 #[tokio::test]
 async fn no_flac_beside_the_mp3_means_no_download() {
     let root = Root::new("octo-albumwalk-");
@@ -1940,12 +2078,15 @@ impl ILidarrTrackFetcher for FakeFetcher {
         _request: &LidarrTrackRequest,
         destination_directory: &str,
         _ct: &CancellationToken,
-    ) -> Result<String, octo_core::lidarr::LidarrError> {
+    ) -> Result<crate::services::lidarr::LidarrFetched, octo_core::lidarr::LidarrError> {
         std::fs::create_dir_all(destination_directory).expect("made");
         let path = combine(destination_directory, "04 - Started.flac");
         std::fs::write(&path, self.audio.lock().clone()).expect("written");
         self.fetched.lock().push(path.clone());
-        Ok(path)
+        Ok(crate::services::lidarr::LidarrFetched {
+            path,
+            labels: crate::services::fingerprint::download_verification_service::LabelSource::None,
+        })
     }
 }
 
@@ -2039,6 +2180,130 @@ async fn a_lidarr_fetched_file_the_preview_calls_another_song_is_removed_and_ref
     assert_eq!(fetched.len(), 1);
     assert!(!std::path::Path::new(&fetched[0]).exists(), "{}", fetched[0]);
     assert_eq!(placed_flacs(&root), 0);
+}
+
+/// Runs the song's acquisition through Lidarr's fetcher for `place`'s origin, gates and deny.
+async fn through_lidarr(
+    walk: &Walk,
+    place: crate::services::common::AcquisitionPlace,
+) -> anyhow::Result<String> {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            walk.songs[3].external_id.as_deref().expect("an id"),
+            false,
+            true,
+            Some(DownloadSource::Lidarr),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            place,
+        ),
+    )
+    .await
+    .expect("within a minute")
+}
+
+/// A Find songs pick Lidarr fetched gets the pick's own Busy line, as a Soulseek one does: with
+/// AcoustID not answering, its file is thrown away and the pick ends "AcoustID is busy, try again".
+#[tokio::test]
+async fn a_find_songs_pick_lidarr_fetched_that_meets_a_busy_acoustid_ends_busy() {
+    let root = Root::new("octo-lidarr-pick-");
+    let Some((walk, fetcher)) = lidarr_walk(&root, "B").await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    walk.slskd.state.lock().lookup_by_video.insert(
+        String::new(),
+        json!({"status": "error", "error": {"code": 14, "message": "service unavailable"}}),
+    );
+
+    let busy = through_lidarr(
+        &walk,
+        crate::services::common::AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::SongFinderPick),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("not kept");
+
+    let held = busy
+        .downcast_ref::<crate::services::common::AcquisitionHeld>()
+        .expect("ended at once");
+    assert_eq!(held.line, crate::services::common::song_finder::ACOUST_ID_BUSY);
+    assert!(held.files.is_empty(), "nothing waits anywhere");
+    let fetched = fetcher.fetched.lock().clone();
+    assert!(!std::path::Path::new(&fetched[0]).exists(), "{}", fetched[0]);
+    assert_eq!(placed_flacs(&root), 0);
+}
+
+/// A Find songs pick Lidarr fetched takes the pick's import rule: a file AcoustID's reading names
+/// as another recording is refused, though the shipped check would confirm it by its title.
+#[tokio::test]
+async fn a_find_songs_pick_lidarr_fetched_another_recording_by_its_reading_is_refused() {
+    let root = Root::new("octo-lidarr-pick-");
+    let Some((walk, _)) = lidarr_walk(&root, "B").await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    walk.slskd
+        .state
+        .lock()
+        .lookup_by_video
+        .insert(String::new(), answer_naming(&[("rec-remix", 12, "USCM51400099")]));
+
+    let refused = through_lidarr(
+        &walk,
+        crate::services::common::AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::SongFinderPick),
+            gates: vec![HeartGate {
+                origin: AcquisitionOrigin::SongFinderPick,
+                ..import_gate(&["rec-started"])
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("refused");
+
+    assert!(refused.to_string().contains("another recording"), "{refused}");
+    assert_eq!(placed_flacs(&root), 0);
+}
+
+/// A Wrong song or Wrong version replacement Lidarr fetched is refused when AcoustID hears the
+/// original's recording in it again; a copy of another recording lands.
+#[tokio::test]
+async fn a_replacement_lidarr_fetched_refuses_its_originals_recording_again() {
+    let root = Root::new("octo-lidarr-deny-");
+    let Some((walk, _)) = lidarr_walk(&root, "B").await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    let replacing = || crate::services::common::AcquisitionPlace {
+        origin: Some(AcquisitionOrigin::Replacement),
+        deny: Some(crate::services::common::SoundDeny::Recordings(HeardRecording {
+            ids: vec!["rec-wrong".into()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    walk.slskd
+        .state
+        .lock()
+        .lookup_by_video
+        .insert(String::new(), answer_naming(&[("rec-wrong", 20, "USCM51400077")]));
+    let refused = through_lidarr(&walk, replacing()).await;
+    assert!(refused.is_err(), "the original's recording again: {refused:?}");
+
+    walk.slskd.state.lock().lookup_by_video.insert(
+        String::new(),
+        answer_naming(&[("rec-started", 20, "USCM51400001")]),
+    );
+    let landed = through_lidarr(&walk, replacing()).await.expect("lands");
+    assert!(std::path::Path::new(&landed).is_file(), "{landed}");
 }
 
 #[tokio::test]
@@ -2154,7 +2419,13 @@ async fn a_play_pins_the_found_video_and_learns_its_true_size_from_the_stream() 
 
     let stream = walk
         .service
-        .get_direct_stream("soulseek", &id, Some("bytes=0-1"), &CancellationToken::new())
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=0-1"),
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("no error")
         .expect("a stream");
@@ -2182,7 +2453,13 @@ async fn a_play_takes_youtube_musics_video_for_the_song_before_the_yt_dlp_search
     }]));
 
     walk.service
-        .get_direct_stream("soulseek", &id, Some("bytes=0-1"), &CancellationToken::new())
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=0-1"),
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("no error")
         .expect("a stream");
@@ -2288,7 +2565,13 @@ async fn a_play_picking_up_past_the_first_byte_streams_the_old_video_and_leaves_
     copies.drop_copy(OLD_VIDEO);
 
     walk.service
-        .get_direct_stream("soulseek", &id, Some("bytes=1000-"), &CancellationToken::new())
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=1000-"),
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("no error")
         .expect("a stream");
@@ -2305,7 +2588,7 @@ async fn a_play_from_the_first_byte_streams_the_new_video_and_drops_the_old_copy
     let (walk, id, copies) = waiting_walk(&root).await;
 
     walk.service
-        .get_direct_stream("soulseek", &id, None, &CancellationToken::new())
+        .get_direct_stream("soulseek", &id, None, None, &CancellationToken::new())
         .await
         .expect("no error")
         .expect("a stream");
@@ -2326,7 +2609,7 @@ async fn the_old_copy_stays_while_another_song_still_pins_the_old_video() {
     walk.registry.set_you_tube_id(&other, OLD_VIDEO);
 
     walk.service
-        .get_direct_stream("soulseek", &id, Some("bytes=0-"), &CancellationToken::new())
+        .get_direct_stream("soulseek", &id, Some("bytes=0-"), None, &CancellationToken::new())
         .await
         .expect("no error")
         .expect("a stream");
@@ -2348,7 +2631,13 @@ async fn a_play_falls_back_to_the_yt_dlp_search_when_youtube_music_has_no_such_s
     }]));
 
     walk.service
-        .get_direct_stream("soulseek", &id, Some("bytes=0-1"), &CancellationToken::new())
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=0-1"),
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("no error")
         .expect("a stream");
@@ -2695,7 +2984,13 @@ async fn a_play_comes_from_deezer_when_outside_songs_play_from_it() {
 
     let stream = walk
         .service
-        .get_direct_stream("soulseek", &id, Some("bytes=2301-"), &CancellationToken::new())
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=2301-"),
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("no error")
         .expect("a stream");
@@ -2744,7 +3039,7 @@ async fn a_play_goes_straight_to_the_deezer_track_kept_on_the_song() {
 
     let stream = walk
         .service
-        .get_direct_stream("soulseek", &id, None, &CancellationToken::new())
+        .get_direct_stream("soulseek", &id, None, None, &CancellationToken::new())
         .await
         .expect("no error")
         .expect("a stream");
@@ -2836,7 +3131,13 @@ async fn a_play_deezer_cannot_serve_comes_from_you_tube() {
 
     let stream = walk
         .service
-        .get_direct_stream("soulseek", &id, Some("bytes=0-1"), &CancellationToken::new())
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=0-1"),
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("no error")
         .expect("a stream");
@@ -2871,7 +3172,13 @@ async fn a_play_stays_on_you_tube_while_outside_songs_do_not_play_from_deezer() 
 
     let stream = walk
         .service
-        .get_direct_stream("soulseek", &id, Some("bytes=0-1"), &CancellationToken::new())
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=0-1"),
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("no error")
         .expect("a stream");
@@ -2913,7 +3220,7 @@ async fn a_second_play_reads_the_playback_cache_and_deezer_is_not_asked_again() 
         let (service, id) = (walk.service.clone(), id.clone());
         async move {
             service
-                .get_direct_stream("soulseek", &id, range, &CancellationToken::new())
+                .get_direct_stream("soulseek", &id, range, None, &CancellationToken::new())
                 .await
                 .expect("no error")
                 .expect("a stream")
@@ -3216,7 +3523,13 @@ async fn a_refused_video_is_not_taken_again() {
     walk.registry.refuse_video(&id, "ytm-atv");
 
     walk.service
-        .get_direct_stream("soulseek", &id, Some("bytes=0-1"), &CancellationToken::new())
+        .get_direct_stream(
+            "soulseek",
+            &id,
+            Some("bytes=0-1"),
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("no error")
         .expect("a stream");
@@ -3432,3 +3745,488 @@ async fn a_refused_video_is_not_downloaded_again() {
         "{asked:?}"
     );
 }
+
+// ---- The heart gate at the sources ------------------------------------------------------------
+
+/// A video the shim could not save is no reason to give up: the next video is tried, for every
+/// origin, and its copy is kept.
+#[tokio::test]
+async fn a_video_whose_download_fails_gives_way_to_the_next() {
+    let root = Root::new("octo-youtube-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    {
+        let mut state = walk.slskd.state.lock();
+        state.search_videos = vec!["broken".into(), "working".into()];
+        state.failing_downloads.insert("broken".into());
+    }
+    let path = acquire(&walk, walk.songs[3].external_id.as_deref().expect("an id"), None)
+        .await
+        .expect("the second video's copy lands");
+    assert!(std::path::Path::new(&path).is_file(), "{path}");
+    let state = walk.slskd.state.lock();
+    assert_eq!(state.last_download, "working");
+    assert_eq!(state.you_tube_downloads.len(), 1);
+}
+
+/// A file held in the one hold path for a day and more survives Mornye's folder sweep and the
+/// incoming sweep, and a Soulseek download's job-folder sweep: only its hold's end removes it.
+#[tokio::test]
+async fn a_held_file_a_day_old_survives_every_sweep() {
+    let root = Root::new("octo-held-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let held = root.write(".octo-incoming/held/Track_soulseek_started/started.flac", 0);
+    std::fs::write(&held, flac(180)).expect("the held file");
+    let old = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&held)
+        .and_then(|file| file.set_modified(old))
+        .expect("aged");
+    spotiflac_download::sweep_spotiflac_folders(&root.path());
+    sweep_incoming(&combine(&root.path(), INCOMING_FOLDER_NAME));
+    // A Soulseek download sweeps its job folders first; nothing is found to fetch after it.
+    let _ = acquire(&walk, walk.songs[3].external_id.as_deref().expect("an id"), None).await;
+    assert!(std::path::Path::new(&held).is_file(), "{held}");
+}
+
+/// The heart gate for "Started": its catalog recording, as a heart that heard nothing has it.
+fn started_gate() -> HeartGate {
+    HeartGate {
+        user: "brandon".into(),
+        origin: AcquisitionOrigin::Heart,
+        r: Some(HeardRecording {
+            ids: vec!["rec-started".into()],
+            duplicates: vec!["rec-started".into()],
+            title: "Started".into(),
+            artist: "Drake".into(),
+            ..Default::default()
+        }),
+        heard: None,
+        heard_seconds: Some(180),
+        reading: HeardReading::NotHeard,
+        stand_in: None,
+    }
+}
+
+async fn acquire_for_heart(walk: &Walk, gate: HeartGate) -> anyhow::Result<String> {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            walk.songs[3].external_id.as_deref().expect("an id"),
+            false,
+            true,
+            Some(DownloadSource::Soulseek),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            crate::services::common::AcquisitionPlace {
+                origin: Some(AcquisitionOrigin::Heart),
+                gates: vec![gate],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("within a minute")
+}
+
+/// A heart's gate refuses files AcoustID has no entry for: each refusal is the heart's own, kept
+/// for its song and R and never on the shared list, so an import of the same song still takes the
+/// peer's file; and the heart's file is never judged by the song's YouTube preview.
+#[tokio::test]
+async fn a_hearts_refusal_never_denies_the_peer_for_an_import() {
+    let root = Root::new("octo-gate-");
+    let Some((walk, preview)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    walk.slskd.state.lock().preview = Some(preview);
+    let song = walk.songs[3].external_id.clone().expect("an id");
+    let gate = started_gate();
+
+    let refused = acquire_for_heart(&walk, gate.clone()).await;
+    assert!(refused.is_err(), "neither file is proven: {refused:?}");
+    let asked = walk._server.received_requests().await.expect("recording");
+    assert!(
+        !asked.iter().any(|r| r.url.path() == "/stream"),
+        "a heart's file is never judged by the preview"
+    );
+    for (peer, file) in [
+        ("wrongpeer", r"A\Drake\04 - Started.flac"),
+        ("rightpeer", r"B\Drake\04 - Started.flac"),
+    ] {
+        assert!(!walk.rejected.is_denied(Some(peer), Some(file)), "{peer}");
+        assert!(
+            walk.rejected
+                .is_denied_for_heart(&song, gate.r.as_ref().expect("R"), Some(peer), Some(file)),
+            "{peer}"
+        );
+    }
+
+    // An import of the song runs the shipped checks, and the right peer's file still lands.
+    let path = acquire(&walk, &song, None)
+        .await
+        .expect("the import's file lands");
+    assert!(std::path::Path::new(&path).is_file(), "{path}");
+}
+
+/// A heart's file whose only agreeing link is one person's submission is not accepted on that,
+/// even with the song's YouTube preview sounding like it: its reading is ambiguous and nothing
+/// heard can prove it. The same file for an import is kept as the shipped checks keep it.
+#[tokio::test]
+async fn a_lone_submission_is_not_accepted_for_a_heart_and_lands_for_an_import() {
+    let root = Root::new("octo-gate-");
+    let Some((walk, preview)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.preview = Some(preview);
+        state.last_download = "lone".into();
+        state.lookup_by_video.insert("lone".into(), lone_lookup());
+    }
+
+    let refused = acquire_for_heart(&walk, started_gate()).await;
+    assert!(
+        refused.is_err(),
+        "a lone link proves nothing for a heart: {refused:?}"
+    );
+
+    let landed = acquire(&walk, walk.songs[3].external_id.as_deref().expect("an id"), None)
+        .await
+        .expect("the import keeps it");
+    assert!(std::path::Path::new(&landed).is_file(), "{landed}");
+}
+
+/// What AcoustID answers for every Soulseek file: "Drake - Started" as `recordings`, each id with
+/// its submissions and its own ISRC.
+fn answer_naming(recordings: &[(&str, i64, &str)]) -> Value {
+    json!({"status": "ok", "results": [{
+        "id": "result", "score": 0.97,
+        "recordings": recordings.iter().map(|(id, sources, isrc)| json!({
+            "id": id, "title": "Started", "artists": [{"name": "Drake"}],
+            "duration": 180, "sources": sources, "isrcs": [isrc],
+        })).collect::<Vec<Value>>(),
+    }]})
+}
+
+/// An import of "Started" whose R is known: its catalog recording and ISRC.
+fn import_gate(ids: &[&str]) -> HeartGate {
+    HeartGate {
+        user: "brandon".into(),
+        origin: AcquisitionOrigin::Import,
+        r: Some(HeardRecording {
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            duplicates: ids.iter().map(|id| id.to_string()).collect(),
+            isrcs: vec!["USCM51400001".into()],
+            title: "Started".into(),
+            artist: "Drake".into(),
+            ..Default::default()
+        }),
+        heard: None,
+        heard_seconds: None,
+        reading: HeardReading::NotHeard,
+        stand_in: None,
+    }
+}
+
+async fn import_with(walk: &Walk, gate: HeartGate) -> anyhow::Result<String> {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            walk.songs[3].external_id.as_deref().expect("an id"),
+            false,
+            true,
+            Some(DownloadSource::Soulseek),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            crate::services::common::AcquisitionPlace {
+                origin: Some(AcquisitionOrigin::Import),
+                gates: vec![gate],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("within a minute")
+}
+
+/// An import with an ISRC refuses a file AcoustID's reading names as another recording, though the
+/// shipped check confirms it by title, and tries the next; with no ISRC (no R known) the shipped
+/// check alone decides, as for a CSV import, and the file lands.
+#[tokio::test]
+async fn an_import_with_an_isrc_refuses_another_recording_and_one_without_still_lands() {
+    let root = Root::new("octo-import-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state
+            .lookup_by_video
+            .insert("x".into(), answer_naming(&[("rec-remix", 12, "USCM51400099")]));
+    }
+    let refused = import_with(&walk, import_gate(&["rec-started"])).await;
+    assert!(
+        refused.is_err(),
+        "both peers' files are another recording: {refused:?}"
+    );
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(users, names(&["wrongpeer", "rightpeer"]), "the next was tried");
+    assert!(
+        !walk
+            .rejected
+            .is_denied(Some("rightpeer"), Some(r"B\Drake\04 - Started.flac")),
+        "an import's refusal is its own"
+    );
+
+    let landed = import_with(&walk, import_gate(&[])).await.expect("lands");
+    assert!(std::path::Path::new(&landed).is_file(), "{landed}");
+}
+
+/// `place`'s acquisition of "Started", within a minute.
+async fn started_with(
+    walk: &Walk,
+    place: crate::services::common::AcquisitionPlace,
+) -> anyhow::Result<String> {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            walk.songs[3].external_id.as_deref().expect("an id"),
+            false,
+            true,
+            Some(DownloadSource::Soulseek),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            place,
+        ),
+    )
+    .await
+    .expect("within a minute")
+}
+
+/// A Find songs pick takes the import rule: a file AcoustID's reading names as another recording is
+/// refused, though the shipped check confirms it by title, with that reason.
+#[tokio::test]
+async fn a_find_songs_pick_another_recording_by_its_reading_is_refused_with_the_reason() {
+    let root = Root::new("octo-pick-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state
+            .lookup_by_video
+            .insert("x".into(), answer_naming(&[("rec-remix", 12, "USCM51400099")]));
+    }
+    let refused = started_with(
+        &walk,
+        crate::services::common::AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::SongFinderPick),
+            gates: vec![HeartGate {
+                origin: AcquisitionOrigin::SongFinderPick,
+                ..import_gate(&["rec-started"])
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("refused");
+    assert!(refused.to_string().contains("another recording"), "{refused}");
+    assert_eq!(placed_flacs(&root), 0);
+}
+
+/// A Find songs pick is never held: a file whose lookup AcoustID does not answer is thrown away at
+/// once, and the pick ends with "AcoustID is busy, try again", trying no other peer.
+#[tokio::test]
+async fn a_find_songs_picks_file_that_meets_a_busy_acoustid_is_thrown_away_and_ends_busy() {
+    let root = Root::new("octo-pick-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state.lookup_by_video.insert(
+            "x".into(),
+            json!({"status": "error", "error": {"code": 14, "message": "service unavailable"}}),
+        );
+    }
+    let busy = started_with(
+        &walk,
+        crate::services::common::AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::SongFinderPick),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("not kept");
+    let held = busy
+        .downcast_ref::<crate::services::common::AcquisitionHeld>()
+        .expect("ended at once");
+    assert_eq!(held.line, crate::services::common::song_finder::ACOUST_ID_BUSY);
+    assert!(held.files.is_empty(), "nothing waits anywhere");
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(users, names(&["wrongpeer"]), "no other peer is tried");
+    let left: Vec<String> = files_under(&root.path())
+        .expect("the root lists")
+        .into_iter()
+        .filter(|f| f.ends_with(".flac"))
+        .collect();
+    assert!(left.is_empty(), "no file left: {left:?}");
+}
+
+/// A Wrong song or Wrong version replacement refuses a file AcoustID names as its original's
+/// recording again, and tries the next peer; a file of another recording lands.
+#[tokio::test]
+async fn a_replacement_refuses_its_originals_recording_again_and_tries_the_next_peer() {
+    let root = Root::new("octo-deny-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    let replacing = || crate::services::common::AcquisitionPlace {
+        origin: Some(AcquisitionOrigin::Replacement),
+        deny: Some(crate::services::common::SoundDeny::Recordings(HeardRecording {
+            ids: vec!["rec-wrong".into()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state
+            .lookup_by_video
+            .insert("x".into(), answer_naming(&[("rec-wrong", 20, "USCM51400077")]));
+    }
+    let refused = started_with(&walk, replacing()).await;
+    assert!(refused.is_err(), "the original's recording again: {refused:?}");
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(users, names(&["wrongpeer", "rightpeer"]), "the next was tried");
+
+    walk.slskd
+        .state
+        .lock()
+        .lookup_by_video
+        .insert("x".into(), answer_naming(&[("rec-started", 20, "USCM51400001")]));
+    let landed = started_with(&walk, replacing()).await.expect("lands");
+    assert!(std::path::Path::new(&landed).is_file(), "{landed}");
+}
+
+/// A clustered import the shipped check confirms lands as it does today, marked "version not
+/// proven": no Review entry, and no recording id written.
+#[tokio::test]
+async fn a_clustered_import_lands_as_version_not_proven_with_no_review_entry() {
+    let root = Root::new("octo-import-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state.lookup_by_video.insert(
+            "x".into(),
+            answer_naming(&[
+                ("rec-started", 20, "USCM51400001"),
+                ("rec-started-remaster", 18, "USCM51400002"),
+            ]),
+        );
+    }
+    let landed = import_with(&walk, import_gate(&["rec-started"]))
+        .await
+        .expect("the confirmed file lands");
+    assert!(std::path::Path::new(&landed).is_file(), "{landed}");
+    assert!(walk.reviews.0.lock().is_empty(), "nothing goes to Review");
+    let (recording, _) = octo_media::tags::tag_writer_extras::read_identity(std::path::Path::new(&landed));
+    assert_eq!(recording, None, "no tag claims a version the sound did not prove");
+}
+
+/// An import's file is held to the song's YouTube preview in the shim's background lane, so its
+/// preview check never runs ahead of a heart's or a play's fetch.
+#[tokio::test]
+async fn an_imports_preview_check_goes_in_the_shims_background_lane() {
+    let root = Root::new("octo-import-");
+    let Some((walk, preview)) = verified_walk(&root).await else {
+        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+        return;
+    };
+    walk.slskd.state.lock().preview = Some(preview);
+    let landed = import_with(&walk, import_gate(&[])).await.expect("lands");
+    assert!(std::path::Path::new(&landed).is_file(), "{landed}");
+    let asked: Vec<bool> = walk
+        ._server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == "/stream")
+        .map(|r| r.url.query().unwrap_or("").contains("bg=1"))
+        .collect();
+    assert!(!asked.is_empty() && asked.iter().all(|bg| *bg), "{asked:?}");
+}
+
+/// The remuxed stream keeps the very audio that played: its audio packets are the copy's, byte for
+/// byte. Fails, rather than skips, without ffmpeg.
+#[tokio::test]
+async fn the_remuxed_heard_stream_is_byte_identical_to_the_copy() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let copy = dir.path().join("vid.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+        ])
+        .args(["-c:a", "aac", "-b:a", "128k", "-f", "mp4"])
+        .arg(&copy)
+        .status()
+        .expect("ffmpeg runs: the gate needs it");
+    assert!(made.success());
+    let folder = dir.path().join("out").to_string_lossy().into_owned();
+    let remuxed = soulseek_gate::remux_audio(&copy, "audio/mp4", &folder, "vid")
+        .await
+        .expect("remuxed");
+    assert!(remuxed.ends_with(".m4a"), "{remuxed}");
+    let packets = |file: &std::path::Path| {
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(file)
+            .args(["-map", "0:a:0", "-c", "copy", "-f", "data", "-"])
+            .output()
+            .expect("ffmpeg runs");
+        assert!(out.status.success());
+        out.stdout
+    };
+    let original = packets(&copy);
+    assert!(!original.is_empty());
+    assert_eq!(packets(std::path::Path::new(&remuxed)), original);
+}
+
+#[path = "soulseek_gate_tests.rs"]
+mod gate;
+
+#[path = "soulseek_stream_choice_tests.rs"]
+mod stream_choice;

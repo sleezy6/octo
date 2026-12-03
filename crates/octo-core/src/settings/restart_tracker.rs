@@ -33,7 +33,7 @@ impl RestartTracker {
         "Deezer:StreamQuality",
         "Deezer:Arl",
         "Deezer:CachePath", // DeezerAudioCache finds its copies by where it put them
-        "Soulseek:Enabled", // captured at startup with BaseUrl: on or off for the whole run
+        "Soulseek:Enabled", // SoulseekClient and the Soulseek link read it at startup
         "Soulseek:BaseUrl", // SoulseekClient and SoulseekDownloadService read it at startup
         "Soulseek:Username",
         "Soulseek:Password",
@@ -125,6 +125,17 @@ mod tests {
         config.set("Soulseek:Password", Some("changed".into()));
 
         assert_eq!(tracker.pending(&config), ["Soulseek:Password"]);
+    }
+
+    /// Switching Soulseek on or off reaches slskd's client only at startup.
+    #[test]
+    fn pending_names_soulseek_switched_on_or_off() {
+        let mut config = config(&[("Soulseek:Enabled", "true")]);
+        let tracker = RestartTracker::new(&config);
+
+        config.set("Soulseek:Enabled", Some("false".into()));
+
+        assert_eq!(tracker.pending(&config), ["Soulseek:Enabled"]);
     }
 
     /// A hot-reload setting is not a restart setting, however it changes.

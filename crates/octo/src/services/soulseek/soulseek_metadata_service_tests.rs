@@ -113,6 +113,57 @@ async fn build_service_with_delay(routes: Vec<(&str, &str)>, delay: Option<Durat
     }
 }
 
+#[tokio::test]
+async fn a_chosen_version_keeps_its_video_and_length_from_a_lookup() {
+    let h = build_service(Vec::new()).await;
+    let id = h.registry.register(octo_core::soulseek::SoulseekRouting {
+        kind: octo_core::soulseek::RoutingKind::Song,
+        artist: Some("Drake".into()),
+        title: Some("Started".into()),
+        ..Default::default()
+    });
+    h.registry.set_you_tube_id(&id, "old");
+    h.registry
+        .choose_stream_video(
+            &id,
+            crate::services::soulseek::StreamChoice {
+                video: "new".into(),
+                seconds: Some(240),
+                by: "ede".into(),
+                at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .expect("stored");
+    let hit = YouTubeHit {
+        video_id: "found".into(),
+        title: None,
+        duration: Some(200),
+        channel: None,
+        album: None,
+        stream: Default::default(),
+        pick: octo_core::soulseek::SoulseekRouting::VIDEO_PICK,
+    };
+    assert_eq!(h.service.inner.keep_video(&id, &hit, false), None);
+    let r = h.lookup(&id);
+    assert_eq!(r.you_tube_id.as_deref(), Some("old"));
+    assert_eq!((r.duration, r.shown_duration), (None, None));
+
+    // Octo's own pick holds nothing: the lookup pins as before.
+    h.registry
+        .undo_stream_choice(
+            &id,
+            crate::services::soulseek::StreamChoice {
+                video: "octo".into(),
+                at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .expect("stored");
+    assert_eq!(h.service.inner.keep_video(&id, &hit, false), Some(200));
+    assert_eq!(h.lookup(&id).you_tube_id.as_deref(), Some("found"));
+}
+
 const PROVIDER: &str = SoulseekMetadataService::PROVIDER_NAME;
 
 const ALBUM_SEARCH_JSON: &str = r#"{"data":[
@@ -353,6 +404,20 @@ fn album_id_from_song_row(h: &Harness, artist: &str, title: &str) -> String {
         album: Some(title.into()),
         ..Default::default()
     })
+}
+
+/// An album a song row minted with no catalog id keeps the one its name found, so a listing of
+/// it names the catalog's album as its songs' context.
+#[tokio::test]
+async fn get_album_keeps_the_catalog_id_it_found_by_name_on_the_album() {
+    let h = build_service(full_album_routes()).await;
+    let album_id = album_id_from_song_row(&h, "Test Artist", "Test Album");
+    assert_eq!(h.lookup(&album_id).external_album_id, None);
+
+    let album = h.service.get_album(PROVIDER, &album_id).await.expect("an album");
+
+    assert_eq!(album.songs.len(), 2);
+    assert_eq!(h.lookup(&album_id).external_album_id.as_deref(), Some("1"));
 }
 
 #[tokio::test]

@@ -53,6 +53,7 @@ impl DeezerMetadataService {
             return Some(Arc::new(Vec::new()));
         }
         let key = format!("mix|{track_id}");
+        let generation = self.generation();
         if let Some(Cached::Mix(cached)) = self.get_cached(&key) {
             return Some(cached);
         }
@@ -83,7 +84,7 @@ impl DeezerMetadataService {
             } else {
                 RADIO_TTL
             };
-            self.put(key, Cached::Mix(Arc::clone(&tracks)), ttl);
+            self.put(generation, key, Cached::Mix(Arc::clone(&tracks)), ttl);
             return Some(tracks);
         }
         None
@@ -96,6 +97,7 @@ impl DeezerMetadataService {
             return Some(Arc::new(Vec::new()));
         }
         let key = format!("artist-radio|{artist_id}");
+        let generation = self.generation();
         if let Some(Cached::Mix(cached)) = self.get_cached(&key) {
             return Some(cached);
         }
@@ -114,7 +116,7 @@ impl DeezerMetadataService {
         } else {
             RADIO_TTL
         };
-        self.put(key, Cached::Mix(Arc::clone(&tracks)), ttl);
+        self.put(generation, key, Cached::Mix(Arc::clone(&tracks)), ttl);
         Some(tracks)
     }
 

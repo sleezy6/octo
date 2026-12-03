@@ -36,7 +36,7 @@ pub mod request_service;
 pub mod request_store;
 pub mod rules;
 pub mod saved_store;
-mod store_file;
+pub(crate) mod store_file;
 pub mod stream_tracker;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -59,7 +59,7 @@ pub use personal_library::{LibraryDestination, LibraryError, PersonalLibrary};
 pub use player_caps::PlayerCaps;
 pub use pool::{
     FamilyPlacement, FamilyPool, LinkMode, LinkStatus, MemberCopies, MemberStars, NavidromeMemberStars,
-    PoolParts,
+    PoolParts, RelayoutOutcome,
 };
 pub use request_service::{FamilyEvent, FamilyEvents, RequestError, RequestService};
 pub use request_store::RequestStore;

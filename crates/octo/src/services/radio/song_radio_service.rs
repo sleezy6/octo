@@ -246,7 +246,9 @@ impl SongRadioService {
         let kept: Vec<(Song, f64)> = scored
             .into_iter()
             .filter(|(song, _)| match filter {
-                ExplicitFilter::CleanOnly => song.explicit_content_lyrics != Some(1),
+                ExplicitFilter::CleanOnly => octo_core::models::domain::explicit_status::clean_only_allows(
+                    song.explicit_content_lyrics,
+                ),
                 ExplicitFilter::ExplicitOnly => song.explicit_content_lyrics != Some(3),
                 ExplicitFilter::All => true,
             })

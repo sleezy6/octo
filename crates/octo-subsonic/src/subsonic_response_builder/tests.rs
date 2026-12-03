@@ -1451,6 +1451,114 @@ fn wrong_lyrics_and_wrong_cover_are_offered_only_when_switched_on() {
 
 const NAVIDROME_JSON: &str = r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1]},{"name":"octoLyrics","versions":[0,1]}]}}"#;
 
+fn extension_names(reply: &SubsonicReply) -> Vec<String> {
+    let value: Value = serde_json::from_slice(&reply.body).expect("json");
+    value["subsonic-response"]["openSubsonicExtensions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|e| e["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn extensions_list_playlist_songs_folders_and_form_post_once() {
+    let merged = builder().merge_open_subsonic_extensions(
+        "json",
+        Some(NAVIDROME_JSON.as_bytes()),
+        Some("application/json"),
+        true,
+        true,
+    );
+    let names = extension_names(&with_playlist_extensions(merged, "json"));
+    assert!(names.iter().any(|n| n == "octoPlaylistSongs"));
+    assert!(names.iter().any(|n| n == "octoPlaylistFolders"));
+    assert_eq!(names.iter().filter(|n| *n == "formPost").count(), 1);
+
+    // A Navidrome that lists formPost keeps its one entry and its versions.
+    let listed = r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"formPost","versions":[1]}]}}"#;
+    let reply = with_playlist_extensions(
+        builder().merge_open_subsonic_extensions("json", Some(listed.as_bytes()), None, false, false),
+        "json",
+    );
+    assert_eq!(
+        extension_names(&reply)
+            .iter()
+            .filter(|n| *n == "formPost")
+            .count(),
+        1
+    );
+    let value: Value = serde_json::from_slice(&reply.body).expect("json");
+    assert_eq!(
+        value["subsonic-response"]["openSubsonicExtensions"][0]["versions"],
+        json!([1])
+    );
+
+    // XML, with no answer from Navidrome at all.
+    let xml = with_playlist_extensions(
+        builder().merge_open_subsonic_extensions("xml", None, None, false, false),
+        "xml",
+    );
+    let root = XElement::parse(&xml.text()).expect("xml");
+    let names: Vec<String> = root
+        .elements()
+        .filter(|e| e.name == "openSubsonicExtensions")
+        .filter_map(|e| e.attribute("name").map(str::to_string))
+        .collect();
+    assert!(names.iter().any(|n| n == "octoPlaylistSongs"));
+    assert!(names.iter().any(|n| n == "octoPlaylistFolders"));
+    assert_eq!(names.iter().filter(|n| *n == "formPost").count(), 1);
+
+    // A failed answer goes out as it came.
+    let failed = r#"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"no"}}}"#;
+    let reply = with_playlist_extensions(
+        builder().merge_open_subsonic_extensions("json", Some(failed.as_bytes()), None, true, false),
+        "json",
+    );
+    assert_eq!(reply.text(), failed);
+}
+
+#[test]
+fn extensions_list_stream_version_changes_always_and_stream_versions_for_pickers() {
+    let merged = || {
+        builder().merge_open_subsonic_extensions(
+            "json",
+            Some(NAVIDROME_JSON.as_bytes()),
+            Some("application/json"),
+            true,
+            true,
+        )
+    };
+    let picker = extension_names(&with_stream_versions_extensions(merged(), "json", true));
+    assert!(picker.iter().any(|n| n == "octoStreamVersions"));
+    assert!(picker.iter().any(|n| n == "octoStreamVersionChanges"));
+    let listener = extension_names(&with_stream_versions_extensions(merged(), "json", false));
+    assert!(!listener.iter().any(|n| n == "octoStreamVersions"));
+    assert!(listener.iter().any(|n| n == "octoStreamVersionChanges"));
+
+    let xml = with_stream_versions_extensions(
+        builder().merge_open_subsonic_extensions("xml", None, None, false, false),
+        "xml",
+        false,
+    );
+    let root = XElement::parse(&xml.text()).expect("xml");
+    let names: Vec<String> = root
+        .elements()
+        .filter(|e| e.name == "openSubsonicExtensions")
+        .filter_map(|e| e.attribute("name").map(str::to_string))
+        .collect();
+    assert!(names.iter().any(|n| n == "octoStreamVersionChanges"));
+    assert!(!names.iter().any(|n| n == "octoStreamVersions"));
+
+    let failed = r#"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"no"}}}"#;
+    let reply = with_stream_versions_extensions(
+        builder().merge_open_subsonic_extensions("json", Some(failed.as_bytes()), None, true, false),
+        "json",
+        true,
+    );
+    assert_eq!(reply.text(), failed);
+}
+
 #[test]
 fn extensions_json_adds_octos_own_and_missing_versions() {
     let reply = builder().merge_open_subsonic_extensions(
@@ -1464,7 +1572,7 @@ fn extensions_json_adds_octos_own_and_missing_versions() {
     assert_eq!(reply.content_type, "application/json");
     assert_eq!(
         reply.text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     // Lyrics choices off and library actions off leave those two out.
     let reply = builder().merge_open_subsonic_extensions(
@@ -1476,7 +1584,7 @@ fn extensions_json_adds_octos_own_and_missing_versions() {
     );
     assert_eq!(
         reply.text(),
-        r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     // A failed answer is written back as it was read.
     let failed = r#"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"isn't"}}}"#;
@@ -1511,6 +1619,7 @@ fn extensions_xml_adds_octos_own_and_reindents() {
             "    <versions>1</versions>\n",
             "    <versions>2</versions>\n",
             "    <versions>3</versions>\n",
+            "    <versions>4</versions>\n",
             "  </openSubsonicExtensions>\n",
             "  <openSubsonicExtensions name=\"octoImports\">\n",
             "    <versions>1</versions>\n",
@@ -1547,7 +1656,7 @@ fn the_places_extension_is_listed_last_only_with_place_data() {
     };
     assert_eq!(
         listed(true),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]},{"name":"octoPlaces","versions":[1]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]},{"name":"octoPlaces","versions":[1]}]}}"#
     );
     assert!(!listed(false).contains("octoPlaces"));
     let own = builder()
@@ -1605,7 +1714,7 @@ fn extensions_without_an_answer_list_octos_own() {
         builder()
             .merge_open_subsonic_extensions("json", None, None, true, true)
             .text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3]},{"name":"octoLyrics","versions":[1]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4]},{"name":"octoLyrics","versions":[1]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     assert_eq!(
         builder()
@@ -1617,6 +1726,7 @@ fn extensions_without_an_answer_list_octos_own() {
             "    <versions>1</versions>\n",
             "    <versions>2</versions>\n",
             "    <versions>3</versions>\n",
+            "    <versions>4</versions>\n",
             "  </openSubsonicExtensions>\n",
             "  <openSubsonicExtensions name=\"songLyrics\">\n",
             "    <versions>1</versions>\n",

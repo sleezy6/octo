@@ -3,6 +3,7 @@
 //! building blocks they share.
 
 pub mod admin;
+pub mod apple;
 pub mod charts;
 pub mod common;
 pub mod cover_art;
@@ -24,6 +25,7 @@ pub mod local;
 pub mod lyrics;
 pub mod metadata;
 pub mod notifications;
+pub mod playlists;
 pub mod prefetch;
 pub mod radio;
 pub mod sonic;

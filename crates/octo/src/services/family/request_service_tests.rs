@@ -92,6 +92,8 @@ struct Fetcher {
     pool: Arc<FamilyPool>,
     in_flight: Mutex<HashSet<String>>,
     no_flac: Mutex<bool>,
+    /// Every download fails because Mornye's check is paused.
+    mornye_waits: Mutex<bool>,
     asked: Mutex<Vec<(String, String, RequestQuality)>>,
     upgrades: Mutex<Vec<(String, String)>>,
     imports: Mutex<Vec<(String, String)>>,
@@ -107,6 +109,7 @@ impl Fetcher {
             pool,
             in_flight: Mutex::new(HashSet::new()),
             no_flac: Mutex::new(false),
+            mornye_waits: Mutex::new(false),
             asked: Mutex::new(Vec::new()),
             upgrades: Mutex::new(Vec::new()),
             imports: Mutex::new(Vec::new()),
@@ -142,6 +145,17 @@ impl RequestFetcher for Fetcher {
         if quality == RequestQuality::Flac && *self.no_flac.lock() {
             return Fetched::Failed("No Soulseek FLAC found".into());
         }
+        if *self.mornye_waits.lock() {
+            let pause = octo_core::spotiflac::check::CheckPause {
+                until_utc: chrono::Utc::now() + chrono::Duration::minutes(15),
+                labels: vec!["Example".into()],
+                holding: Vec::new(),
+                url: String::new(),
+            };
+            let error =
+                crate::services::spotiflac::MornyeWaiting::new(pause, false, chrono::Utc::now()).into_error();
+            return fetched_failure(&error);
+        }
         let extension = if quality == RequestQuality::Mp3 {
             "mp3"
         } else {
@@ -166,6 +180,7 @@ impl RequestFetcher for Fetcher {
                 provider,
                 external_id,
                 &[user.to_string()],
+                false,
             )
             .await;
         Fetched::Landed(path)
@@ -305,7 +320,7 @@ async fn a_song_another_member_has_is_added_at_once() {
     setup
         .world
         .pool
-        .placed(&pooled, &song, "test", "7", &["sam".to_string()])
+        .placed(&pooled, &song, "test", "7", &["sam".to_string()], false)
         .await;
 
     let made = setup
@@ -782,7 +797,7 @@ async fn a_member_never_reads_a_path_inside_the_server() {
     setup
         .world
         .pool
-        .placed(&pooled, &song, "test", "36", &["sam".to_string()])
+        .placed(&pooled, &song, "test", "36", &["sam".to_string()], false)
         .await;
     // Alex's own folder cannot be made: a file is in the way.
     std::fs::write(format!("{}/alex", setup.world.members()), b"in the way").expect("a file");
@@ -827,6 +842,42 @@ async fn a_song_shared_where_the_member_cannot_look_is_not_theirs_already() {
         .await
         .expect("made");
     assert_eq!(alexs.outcome, Some(RequestOutcome::AlreadyShared));
+}
+
+#[tokio::test]
+async fn a_flac_request_mornyes_check_kept_says_so_instead_of_no_real_flac() {
+    let world = World::new(None);
+    let navidrome = navidrome_knowing(&world, &[]).await;
+    world.point_at(&navidrome.uri());
+    let setup = setup(world);
+    *setup.fetcher.mornye_waits.lock() = true;
+    let made = setup
+        .service
+        .create("alex", "ext-test-song-6", RequestQuality::Flac, None)
+        .await
+        .expect("made");
+    assert!(eventually(|| state_of(&setup, &made.id) == RequestState::Failed).await);
+    assert_eq!(
+        setup.service.get(&made.id).expect("kept").failure.as_deref(),
+        Some("Mornye could not pass its check for Example, so Octo did not ask it for this song.")
+    );
+}
+
+#[test]
+fn a_failed_download_reads_as_mornyes_check_only_when_it_was() {
+    let pause = octo_core::spotiflac::check::CheckPause {
+        until_utc: chrono::Utc::now(),
+        labels: vec!["Example".into()],
+        holding: Vec::new(),
+        url: String::new(),
+    };
+    let wait = crate::services::spotiflac::MornyeWaiting::new(pause, true, chrono::Utc::now());
+    let shown = wait.shown.clone();
+    assert!(matches!(fetched_failure(&wait.into_error()), Fetched::MornyeCheck(words) if words == shown));
+    assert!(matches!(
+        fetched_failure(&anyhow::anyhow!("No Soulseek FLAC found")),
+        Fetched::Failed(words) if words == "No Soulseek FLAC found"
+    ));
 }
 
 #[tokio::test]
@@ -1551,4 +1602,94 @@ async fn a_removed_members_late_downloads_are_let_go_of_whenever_they_land() {
             );
         }
     }
+}
+
+/// Makes `name` a member whose music goes to the shared library.
+fn music_to_shared(world: &World, name: &str, preset: Preset, library: i64) {
+    let mut shared = member(name, preset, library);
+    shared.edits.insert("MusicGoesTo".into(), json!("Shared"));
+    world.family.upsert_member(shared);
+}
+
+#[tokio::test]
+async fn an_approved_song_of_a_member_whose_music_goes_to_shared_lands_in_the_shared_library() {
+    let world = World::new(None);
+    let navidrome = navidrome_with_shared(&world, "43", &[]).await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    music_to_shared(&world, "alex", Preset::Member, 3);
+    let setup = setup(world);
+    // The fetcher is handed the shared library as the target; it lands the song there.
+    *setup.fetcher.lands_shared.lock() = Some(setup.world.music());
+
+    let made = setup
+        .service
+        .create("alex", "ext-test-song-43", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert_eq!(made.state, RequestState::Approved);
+    assert!(
+        eventually(|| state_of(&setup, &made.id) == RequestState::Done).await,
+        "{:?}",
+        setup.service.get(&made.id)
+    );
+    let done = setup.service.get(&made.id).expect("kept");
+    assert_eq!(done.outcome, Some(RequestOutcome::AlreadyShared));
+    assert_eq!(done.library_song_id.as_deref(), Some("shared-43"));
+    let link = format!("{}/alex/Artist/Album/43.flac", setup.world.members());
+    assert!(
+        std::fs::symlink_metadata(&link).is_err(),
+        "nothing in Alex's own library"
+    );
+    assert!(setup.world.pool.store().list().is_empty(), "nothing in the pool");
+}
+
+#[tokio::test]
+async fn a_member_whose_music_goes_to_shared_takes_the_familys_copy_there_as_one_file() {
+    let world = World::new(None);
+    let navidrome = navidrome_with_shared(&world, "7", &[]).await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("read");
+    music_to_shared(&world, "alex", Preset::Member, 3);
+    let setup = setup(world);
+    // Sam already has the song, in the pool and linked into Sam's own library.
+    let pooled = setup.world.pool_file("Artist/Album/7.flac", 10);
+    let song = setup.catalog.song("test", "7").await.expect("a song");
+    setup
+        .world
+        .pool
+        .placed(&pooled, &song, "test", "7", &["sam".to_string()], false)
+        .await;
+    setup.world.pool.link(&pooled, "sam").await.expect("linked");
+
+    let made = setup
+        .service
+        .create("alex", "ext-test-song-7", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert_eq!(
+        made.state,
+        RequestState::Approved,
+        "the move runs, then it is done"
+    );
+    assert!(
+        eventually(|| state_of(&setup, &made.id) == RequestState::Done).await,
+        "{:?}",
+        setup.service.get(&made.id)
+    );
+    let done = setup.service.get(&made.id).expect("kept");
+    assert_eq!(done.outcome, Some(RequestOutcome::AddedFromFamily));
+    assert_eq!(done.library_song_id.as_deref(), Some("shared-7"));
+    assert!(setup.fetcher.asked.lock().is_empty(), "never downloaded again");
+    assert_eq!(setup.service.quota_used("alex"), 0, "no download, no slot");
+
+    // One file: the pool's moved into the shared library, Sam's link gone with it.
+    let shared = format!("{}/Artist/Album/7.flac", setup.world.music());
+    assert_eq!(std::fs::read(&shared).expect("moved there").len(), 10);
+    assert!(!std::path::Path::new(&pooled).exists());
+    assert!(setup.world.pool.store().list().is_empty());
+    let sams = format!("{}/sam/Artist/Album/7.flac", setup.world.members());
+    assert!(std::fs::symlink_metadata(&sams).is_err());
+    let alexs = format!("{}/alex/Artist/Album/7.flac", setup.world.members());
+    assert!(std::fs::symlink_metadata(&alexs).is_err());
 }

@@ -114,6 +114,7 @@ impl IDownloadService for PlacingDownloads {
         _: &str,
         _: &str,
         _: Option<&str>,
+        _: Option<&crate::services::i_download_service::StreamPlay>,
         _: &CancellationToken,
     ) -> anyhow::Result<Option<DirectStreamInfo>> {
         Ok(None)
@@ -190,6 +191,7 @@ async fn a_member_who_joins_while_it_runs_gets_a_link_too() {
         [Some(AcquisitionPlace {
             pool_members: Some(vec!["alex".into()]),
             flac_only: false,
+            ..Default::default()
         })]
     );
     for user in ["alex", "sam"] {

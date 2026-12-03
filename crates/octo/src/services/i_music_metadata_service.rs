@@ -45,6 +45,18 @@ pub trait IMusicMetadataService: Send + Sync {
         None
     }
 
+    /// Whether another catalog answers this catalog's searches now (Apple's, for a server Deezer
+    /// does not serve): one song search for a query then fills its rows cheaper than a lookup
+    /// per row.
+    fn catalog_searches_stand_in(&self) -> bool {
+        false
+    }
+
+    /// The catalog albums the recordings with these ISRCs are on, each once, with their songs.
+    async fn catalog_albums_by_isrc(&self, _isrcs: &[String]) -> Vec<Album> {
+        Vec::new()
+    }
+
     /// [`Self::enrich_external_songs`] for a search someone is waiting on: one track search
     /// per row, no year. The rest of each row (the other queries for a row that search missed,
     /// the year) is looked up after the answer, for the next answer that lists the row.
@@ -68,6 +80,12 @@ pub trait IMusicMetadataService: Send + Sync {
     /// Remembers the length of a file downloaded for the outside song `external_id`, so rows
     /// that still name the song by that id carry the length it really runs.
     fn remember_file_length(&self, _external_id: &str, _seconds: i32) {}
+
+    /// The video the outside song `external_id` plays for new work (a person's chosen version
+    /// when one stands), when one is known. The default knows none.
+    fn song_video(&self, _external_id: &str) -> Option<String> {
+        None
+    }
 
     /// Resolves the real YouTube video (and its duration) for the top of a search
     /// result so the shown length matches the audio that plays. Bounded + cached;
