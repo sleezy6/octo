@@ -350,6 +350,8 @@ async fn status_lists_no_mornye_while_it_is_off_and_every_other_service_as_befor
         names,
         [
             "catalog",
+            // This fork's Deezer account check.
+            "deezer",
             "lastfm",
             "lidarr",
             "navidrome",
