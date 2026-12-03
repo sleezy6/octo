@@ -247,7 +247,13 @@ async fn a_choice_gone_from_youtube_is_forgotten_and_octos_pick_plays_in_the_sam
     // An earlier choice gone from YouTube goes the same way.
     let earlier = walk.songs[1].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&earlier, "deadvideo-2");
-    walk.registry.lookup(&earlier).expect("known").lock().video_pick = SoulseekRouting::VIDEO_CHOSEN;
+    {
+        let routing = walk.registry.lookup(&earlier).expect("known");
+        let mut r = routing.lock();
+        r.video_pick = SoulseekRouting::VIDEO_CHOSEN;
+        // As long as the search's one video, which this fork's play otherwise turns down.
+        r.duration = Some(180);
+    }
     walk.slskd.state.lock().dead_videos.insert("deadvideo-2".into());
     let answer = open(&walk, &earlier, None, Some(&device("x_phone", None)))
         .await
