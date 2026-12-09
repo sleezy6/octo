@@ -1,6 +1,17 @@
 {
   "octo": {"ok": true, "detail": "Octo is responding", "warning": false, "configured": true},
   "services": {
+    "deezer": {
+      "ok": true,
+      "detail": "Not set up.",
+      "warning": false,
+      "configured": false,
+      "state": "off",
+      "fix": {
+        "tab": "deezer",
+        "label": "Set up"
+      }
+    },
     "navidrome": {"ok": false, "detail": "<any>", "warning": false, "configured": true, "state": "bad",
       "fix": {"tab": "subsonic", "label": "Fix"}},
     "slskd": {"ok": true, "detail": "Turned on. Restart Octo to apply.", "warning": true, "configured": false,

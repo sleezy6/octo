@@ -17,5 +17,7 @@
     "tag": "Without a Last.fm key, a tag station plays the listener's own songs with that tag.",
     "artistGenre": "Without a Last.fm key or a ListenBrainz token, genre stations don't appear and artist stations draw on YouTube Music only.",
     "discovery": "Without a Last.fm key, Discovery Radio doesn't appear."
-  }
+  },
+  "artistBanAfter": 3,
+  "bannedArtists": []
 }

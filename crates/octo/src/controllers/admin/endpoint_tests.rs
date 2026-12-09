@@ -605,7 +605,7 @@ async fn a_native_install_gets_the_release_files_for_its_cpu_and_the_steps() {
     );
     assert_eq!(
         native["download"],
-        json!("https://github.com/winters27/octo/releases/download/2026.10.02.1/")
+        json!("https://github.com/sleezy6/octo/releases/download/2026.10.02.1/")
     );
     let command = native["command"].as_str().unwrap();
     let steps: Vec<&str> = command.lines().collect();
@@ -781,7 +781,7 @@ async fn with_checks_off_the_card_and_the_refusal_match_the_baseline() {
     assert_eq!(
         reply.body,
         format!(
-            r#"{{"enabled":false,"repo":"sleezy6/octo","running":"{running}","latest":null,"newer":[],"updateAvailable":false,"standing":"unknown","checkedUtc":null,"error":null,"helper":{{"installed":false}},"reinstallCommand":"scripts/updater/install-updater.sh","pending":false,"pendingId":null,"unanswered":null,"run":null,"command":"git fetch --tags && git checkout --detach <release> && (docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source) && docker compose up -d","imageCommand":"docker compose pull octo yt-dlp-shim octo-sonic && docker compose up -d octo yt-dlp-shim octo-sonic"}}"#
+            r#"{{"enabled":false,"repo":"sleezy6/octo","running":"{running}","latest":null,"newer":[],"updateAvailable":false,"standing":"unknown","checkedUtc":null,"error":null,"askedByHand":false,"helper":{{"installed":false}},"reinstallCommand":"scripts/updater/install-updater.sh","pending":false,"pendingId":null,"unanswered":null,"run":null,"command":"git fetch --tags && git checkout --detach <release> && (docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source) && docker compose up -d","imageCommand":"docker compose pull octo yt-dlp-shim octo-sonic && docker compose up -d octo yt-dlp-shim octo-sonic","install":"docker"}}"#
         )
     );
     let reply = send(
@@ -1667,11 +1667,13 @@ async fn the_upgrades_gate_names_what_is_missing_and_where_to_fix_it() {
     assert_eq!(none["gate"]["open"], false, "{none}");
     assert_eq!(
         none["gate"]["why"],
-        "Finding higher quality needs Soulseek, Mornye or Lidarr. Set one up first."
+        // This fork's Automatic asks Deezer first.
+        "Finding higher quality needs Deezer, Soulseek, Mornye or Lidarr. Set one up first."
     );
     assert_eq!(
         none["gate"]["fixTabs"],
         json!([
+            { "tab": "deezer", "label": "Set up Deezer" },
             { "tab": "soulseek", "label": "Set up Soulseek" },
             { "tab": "spotiflac", "label": "Set up Mornye" },
             { "tab": "lidarr", "label": "Set up Lidarr" },
@@ -1737,8 +1739,9 @@ async fn the_weekly_upgrade_names_the_first_missing_piece_and_its_tab() {
         (
             "no source",
             |s| s.soulseek = SoulseekSettings::default(),
-            "Better quality has no download source set up. Set up Soulseek, Mornye or Lidarr first.",
-            Some("soulseek"),
+            // This fork's Automatic asks Deezer first, so its page is where to start.
+            "Better quality has no download source set up. Set up Deezer, Soulseek, Mornye or Lidarr first.",
+            Some("deezer"),
         ),
         (
             "library actions off",

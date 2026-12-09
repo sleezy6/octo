@@ -1231,7 +1231,7 @@ async fn heart_sources_follow_the_walk_and_the_link_built_at_startup() {
         .iter()
         .map(|entry| entry["source"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(sources, ["Soulseek", "Mornye", "YouTube", "Lidarr"]);
+    assert_eq!(sources, ["Soulseek", "Mornye", "YouTube", "Lidarr", "Deezer"]);
     let soulseek = source_entry(&body, "Soulseek");
     assert_eq!(soulseek["inUse"], true);
     assert_eq!(soulseek["why"], Value::Null);

@@ -253,6 +253,8 @@ const LIBRARY_TAB: &str = "library";
 const SONG_CHECK_TAB: &str = "checks/acoustid-account";
 const CHECKS_TAB: &str = "checks";
 const RADIO_TAB: &str = "radio";
+/// This fork's Deezer page.
+const DEEZER_TAB: &str = "deezer";
 const NOTIFICATIONS_TAB: &str = "notifications";
 
 /// How a card reads at a glance.
@@ -659,20 +661,31 @@ async fn probe_deezer(state: &AppState) -> ServiceProbe {
             });
     if !settings.deezer.is_configured() {
         return if picked {
-            ServiceProbe::new(true, "selected but no ARL is set").warning(true)
+            ServiceProbe::new(
+                true,
+                "Chosen as a source, but no ARL is set. Add one on the Deezer page.",
+            )
+            .warning(true)
+            .fix(DEEZER_TAB)
         } else {
-            ServiceProbe::new(true, "Not set up. Optional.").unconfigured()
+            ServiceProbe::new(true, "Not set up.")
+                .unconfigured()
+                .fix(DEEZER_TAB)
         };
     }
     let (accounts, _) = state.deezer_resolver.account_health(false).await;
     let streams = settings.subsonic.stream_source == StreamSource::Deezer;
     let report = deezer_account_report::report(&accounts, &settings.deezer, streams);
-    ServiceProbe::new(report.ok, report.detail).warning(report.warning)
+    ServiceProbe::new(report.ok, report.detail)
+        .warning(report.warning)
+        .fix(DEEZER_TAB)
 }
 
 async fn probe_you_tube_shim(state: &AppState) -> ServiceProbe {
     if !state.you_tube_resolver.is_on() {
-        return ServiceProbe::new(true, "Off. Optional.").unconfigured();
+        return ServiceProbe::new(true, "Off.")
+            .unconfigured()
+            .fix(DOWNLOAD_SOURCES_TAB);
     }
     let shim = state
         .settings

@@ -816,7 +816,9 @@ async fn a_four_row_heart_list_equal_to_the_derived_one_writes_no_list() {
         { "Source": "Mornye", "SongEnabled": true, "AlbumEnabled": false },
         { "Source": "Soulseek", "SongEnabled": true, "AlbumEnabled": true },
         { "Source": "YouTube", "SongEnabled": false, "AlbumEnabled": false },
-        { "Source": "Lidarr", "SongEnabled": false, "AlbumEnabled": false }
+        { "Source": "Lidarr", "SongEnabled": false, "AlbumEnabled": false },
+        // This fork's Deezer row, which the derived list ends with.
+        { "Source": "Deezer", "SongEnabled": false, "AlbumEnabled": false }
     ]);
     save(
         &app.app,

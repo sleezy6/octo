@@ -280,7 +280,7 @@ async fn the_report_words_a_check_by_its_real_finding_count() {
     assert_eq!(one["count"], 1);
     assert_eq!(
         one["whoCanFix"],
-        "Finding a higher quality copy needs Soulseek or Lidarr set up on this server."
+        "Finding a higher quality copy needs Deezer or Soulseek or Lidarr set up on this server."
     );
     assert!(
         !one["whoCanFix"]
@@ -306,7 +306,7 @@ async fn the_report_words_a_check_by_its_real_finding_count() {
     assert_eq!(two["count"], 2);
     assert_eq!(
         two["whoCanFix"],
-        "Finding a higher quality copy needs Soulseek or Lidarr set up on this server."
+        "Finding a higher quality copy needs Deezer or Soulseek or Lidarr set up on this server."
     );
     assert!(
         !two["whoCanFix"]

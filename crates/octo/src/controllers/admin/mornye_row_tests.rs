@@ -69,6 +69,7 @@ async fn page(app: &App) -> Value {
     reply.json()
 }
 
+/// The heart list's sources, top to bottom. This fork's Deezer row always stands last.
 fn order(page: &Value) -> Vec<String> {
     page["Subsonic"]["HeartDownloadSources"]
         .as_array()
@@ -134,7 +135,10 @@ async fn mornye_posted_above_soulseek_is_stored_as_posted_apart_from_the_list() 
             .contains("Mornye")
     );
     let page = page(&server.app).await;
-    assert_eq!(order(&page), ["Mornye", "Soulseek", "YouTube", "Lidarr"]);
+    assert_eq!(
+        order(&page),
+        ["Mornye", "Soulseek", "YouTube", "Lidarr", "Deezer"]
+    );
     assert_eq!(
         page["Subsonic"]["HeartDownloadSources"][0],
         json!({"Source": "Mornye", "SongEnabled": true, "AlbumEnabled": false})
@@ -156,7 +160,10 @@ async fn a_posted_asian_scripts_flag_is_stored_as_posted() {
     assert!(file["Spotiflac"].get("HeartStep").is_none());
     let page = page(&server.app).await;
     assert_eq!(page["Spotiflac"]["AsianScriptsFirst"], true);
-    assert_eq!(order(&page), ["Soulseek", "Mornye", "YouTube", "Lidarr"]);
+    assert_eq!(
+        order(&page),
+        ["Soulseek", "Mornye", "YouTube", "Lidarr", "Deezer"]
+    );
     agrees(&server.store);
 }
 
@@ -189,7 +196,7 @@ async fn a_stale_tab_saving_the_list_without_mornye_keeps_the_stored_row() {
     assert_eq!(file["Spotiflac"]["Placement"], "BeforeSoulseek");
     assert_eq!(
         order(&page(&server.app).await),
-        ["YouTube", "Mornye", "Soulseek", "Lidarr"]
+        ["YouTube", "Mornye", "Soulseek", "Lidarr", "Deezer"]
     );
     agrees(&server.store);
 }
@@ -212,7 +219,7 @@ async fn an_address_save_with_nothing_stored_writes_no_row() {
     }
     assert_eq!(
         order(&page(&server.app).await),
-        ["Soulseek", "Mornye", "YouTube", "Lidarr"]
+        ["Soulseek", "Mornye", "YouTube", "Lidarr", "Deezer"]
     );
     agrees(&server.store);
 }
@@ -228,7 +235,7 @@ async fn an_environment_placement_moves_the_stored_row_and_an_unrelated_save_pin
     let (store, app) = server.again(&[("Spotiflac__Placement", "BeforeSoulseek")]);
     assert_eq!(
         order(&page(&app).await),
-        ["Mornye", "Soulseek", "YouTube", "Lidarr"]
+        ["Mornye", "Soulseek", "YouTube", "Lidarr", "Deezer"]
     );
 
     save(&app, json!({"Lidarr": {"BaseUrl": "http://lidarr:8686"}})).await;
@@ -241,7 +248,7 @@ async fn an_environment_placement_moves_the_stored_row_and_an_unrelated_save_pin
     );
     assert_eq!(
         order(&page(&app).await),
-        ["Mornye", "Soulseek", "YouTube", "Lidarr"]
+        ["Mornye", "Soulseek", "YouTube", "Lidarr", "Deezer"]
     );
     agrees(&store);
 }
@@ -258,7 +265,7 @@ async fn a_hand_edited_placement_holds_through_an_address_save() {
     );
     assert_eq!(
         order(&page(&server.app).await),
-        ["Mornye", "Soulseek", "YouTube", "Lidarr"]
+        ["Mornye", "Soulseek", "YouTube", "Lidarr", "Deezer"]
     );
 
     save(
@@ -269,7 +276,7 @@ async fn a_hand_edited_placement_holds_through_an_address_save() {
 
     assert_eq!(
         order(&page(&server.app).await),
-        ["Mornye", "Soulseek", "YouTube", "Lidarr"]
+        ["Mornye", "Soulseek", "YouTube", "Lidarr", "Deezer"]
     );
     let file = server.file();
     assert_eq!(file["Spotiflac"]["Placement"], "BeforeSoulseek");

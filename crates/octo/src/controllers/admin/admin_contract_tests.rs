@@ -1715,7 +1715,12 @@ async fn status_reports_each_service() {
     assert_eq!(body["services"]["lidarr"]["detail"], "Not set up.");
     assert_eq!(body["services"]["lidarr"]["configured"], false);
     // No ARL and not picked as a source: off, and Deezer is never asked.
-    assert_eq!(body["services"]["deezer"]["detail"], "Not set up. Optional.");
+    assert_eq!(body["services"]["deezer"]["detail"], "Not set up.");
+    assert_eq!(body["services"]["deezer"]["state"], "off");
+    assert_eq!(
+        body["services"]["deezer"]["fix"],
+        serde_json::json!({"tab": "deezer", "label": "Set up"})
+    );
     assert_eq!(body["services"]["deezer"]["configured"], false);
     assert_eq!(body["services"]["deezer"]["warning"], false);
     assert_eq!(body["services"]["lidarr"]["state"], "off");

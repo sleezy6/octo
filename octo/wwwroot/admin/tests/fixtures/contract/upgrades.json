@@ -2,7 +2,7 @@
   "noSource": {
     "jobs": [],
     "parallel": "<any>",
-    "source": "Soulseek or Lidarr",
+    "source": "Deezer or Soulseek or Lidarr",
     "sourceReady": false,
     "plan": [],
     "why": "<any>",
@@ -14,8 +14,12 @@
       "dryRun": false,
       "betterQuality": true,
       "open": false,
-      "why": "Finding higher quality needs Soulseek, Mornye or Lidarr. Set one up first.",
+      "why": "Finding higher quality needs Deezer, Soulseek, Mornye or Lidarr. Set one up first.",
       "fixTabs": [
+        {
+          "tab": "deezer",
+          "label": "Set up Deezer"
+        },
         { "tab": "soulseek", "label": "Set up Soulseek" },
         { "tab": "spotiflac", "label": "Set up Mornye" },
         { "tab": "lidarr", "label": "Set up Lidarr" }

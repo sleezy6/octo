@@ -1,12 +1,12 @@
 {
   "enabled": true,
-  "repo": "winters27/octo",
+  "repo": "sleezy6/octo",
   "running": "2026.10.01",
   "latest": {
     "tag": "2026.10.02.1",
     "name": "2026.10.02.1",
     "notes": "<any>",
-    "url": "https://github.com/winters27/octo/releases/tag/2026.10.02.1",
+    "url": "https://github.com/sleezy6/octo/releases/tag/2026.10.02.1",
     "publishedUtc": "<any>"
   },
   "newer": [
@@ -14,14 +14,14 @@
       "tag": "2026.10.02.1",
       "name": "2026.10.02.1",
       "notes": "<any>",
-      "url": "https://github.com/winters27/octo/releases/tag/2026.10.02.1",
+      "url": "https://github.com/sleezy6/octo/releases/tag/2026.10.02.1",
       "publishedUtc": "<any>"
     },
     {
       "tag": "2026.10.02",
       "name": "2026.10.02",
       "notes": "<any>",
-      "url": "https://github.com/winters27/octo/releases/tag/2026.10.02",
+      "url": "https://github.com/sleezy6/octo/releases/tag/2026.10.02",
       "publishedUtc": "<any>"
     }
   ],
