@@ -4,6 +4,7 @@
     "navidrome": {"ok": false, "configured": true},
     "slskd": {"ok": false, "configured": true},
     "lidarr": {"ok": true, "configured": false},
+    "deezer": {"ok": true, "configured": false},
     "ytDlpShim": {"ok": false, "configured": true},
     "sonic": {"ok": false, "configured": true},
     "lastfm": {"ok": true, "configured": false},

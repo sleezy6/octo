@@ -2316,7 +2316,7 @@ async fn with_deezer_streams_get_song_takes_deezers_length() {
         .complete_song_lengths_within(std::slice::from_mut(&mut song), std::time::Duration::from_secs(5))
         .await;
 
-    assert_eq!(song.duration, Some(251));
+    assert_eq!(song.catalog_seconds, Some(251));
     assert!(
         !fixture.requests().iter().any(|r| r.starts_with("shim/")),
         "{:?}",
@@ -2350,7 +2350,7 @@ async fn with_deezer_streams_a_station_answer_waits_for_deezers_lengths() {
         fixture.search("Tyler, The Creator", "EARFQUAKE").await,
         fixture.search("Kid Cudi", "GHOST!").await,
     ];
-    assert_eq!(songs[0].duration, None);
+    assert_eq!(songs[0].catalog_seconds, None);
     fixture.deezer("Tyler, The Creator EARFQUAKE", 190);
     fixture.deezer("Kid Cudi GHOST!", 213);
     let service = fixture.service.clone().with_lengths_from_deezer(true);
@@ -2359,8 +2359,8 @@ async fn with_deezer_streams_a_station_answer_waits_for_deezers_lengths() {
         .complete_song_lengths_within(&mut songs, Duration::from_secs(5))
         .await;
 
-    assert_eq!(songs[0].duration, Some(190));
-    assert_eq!(songs[1].duration, Some(213));
+    assert_eq!(songs[0].catalog_seconds, Some(190));
+    assert_eq!(songs[1].catalog_seconds, Some(213));
 }
 
 #[tokio::test]
@@ -2374,7 +2374,7 @@ async fn with_you_tube_streams_a_station_answer_also_waits_for_lengths() {
         .complete_song_lengths_within(&mut songs, Duration::from_secs(5))
         .await;
 
-    assert_eq!(songs[0].duration, Some(190));
+    assert_eq!(songs[0].catalog_seconds, Some(190));
 }
 
 #[tokio::test]
@@ -2393,7 +2393,7 @@ async fn a_station_answer_looks_every_row_up_not_only_the_first_twenty() {
         .await;
 
     for (i, song) in songs.iter().enumerate() {
-        assert_eq!(song.duration, Some(200 + i as i32), "row {i}");
+        assert_eq!(song.catalog_seconds, Some(200 + i as i32), "row {i}");
     }
 }
 
@@ -2412,7 +2412,7 @@ async fn apple_gives_the_length_deezer_lacks_before_last_fm_is_asked() {
         .complete_song_lengths_within(&mut songs, Duration::from_secs(5))
         .await;
 
-    assert_eq!(songs[0].duration, Some(258));
+    assert_eq!(songs[0].catalog_seconds, Some(258));
     assert_eq!(fixture.shown(&songs[0]), (Some(258), LengthSource::Apple));
     assert!(
         !fixture.requests().iter().any(|r| r.starts_with("lastfm")),
@@ -2432,7 +2432,7 @@ async fn last_fm_still_answers_when_apple_has_no_length() {
         .complete_song_lengths_within(&mut songs, Duration::from_secs(5))
         .await;
 
-    assert_eq!(songs[0].duration, Some(95));
+    assert_eq!(songs[0].catalog_seconds, Some(95));
     assert_eq!(fixture.shown(&songs[0]), (Some(95), LengthSource::LastFm));
     assert!(fixture.requests().iter().any(|r| r.starts_with("apple")));
 }

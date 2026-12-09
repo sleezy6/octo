@@ -611,7 +611,7 @@ async fn a_native_install_gets_the_release_files_for_its_cpu_and_the_steps() {
     let steps: Vec<&str> = command.lines().collect();
     assert_eq!(
         steps[1],
-        "base=https://github.com/winters27/octo/releases/download/2026.10.02.1 &&"
+        "base=https://github.com/sleezy6/octo/releases/download/2026.10.02.1 &&"
     );
     assert_eq!(
         steps[2],

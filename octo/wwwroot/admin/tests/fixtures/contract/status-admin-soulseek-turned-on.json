@@ -67,6 +67,8 @@
     {"source": "YouTube", "stepOn": {"song": false, "album": false}, "inUse": false, "why": "switchedOff",
       "song": null, "album": null},
     {"source": "Lidarr", "stepOn": {"song": false, "album": false}, "inUse": false, "why": "switchedOff",
+      "song": null, "album": null},
+    {"source": "Deezer", "stepOn": {"song": false, "album": false}, "inUse": false, "why": "switchedOff",
       "song": null, "album": null}
   ]
 }

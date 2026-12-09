@@ -155,6 +155,32 @@ impl VideoPicker {
         lane: Lane,
         skip: &[String],
     ) -> VideoPick {
+        self.pick_with(id, routing, pin, lane, skip, true).await
+    }
+
+    /// [`Self::pick`] for a download. This fork: the search hit is taken without the clip guard
+    /// plays use, as before the shared picker: the download's own gate weighs the file's length
+    /// once it lands and refuses another take, which the song then never plays.
+    pub async fn pick_for_download(
+        &self,
+        id: &str,
+        routing: &SharedRouting,
+        pin: Pin,
+        lane: Lane,
+        skip: &[String],
+    ) -> VideoPick {
+        self.pick_with(id, routing, pin, lane, skip, false).await
+    }
+
+    async fn pick_with(
+        &self,
+        id: &str,
+        routing: &SharedRouting,
+        pin: Pin,
+        lane: Lane,
+        skip: &[String],
+        clip_guard: bool,
+    ) -> VideoPick {
         let mut skip: Vec<String> = skip.to_vec();
         for _ in 0..2 {
             let r = routing.snapshot();
@@ -215,10 +241,12 @@ impl VideoPicker {
                     .search_lookup_on(&format!("{artist} {title}"), hint, lane, &avoid)
                     .await
                 {
-                    // This fork: a search hit whose length is far from the song's own, or whose
-                    // title calls it a preview, is a clip of the song, never the song; nothing
-                    // plays rather than it (a 59 s sample in place of a 4 min song).
-                    Lookup::Found(found) if usable(&found.video_id) && !is_the_song(&found, hint) => {
+                    // This fork: for a play, a search hit whose length is far from the song's
+                    // own, or whose title calls it a preview, is a clip of the song, never the
+                    // song; nothing plays rather than it (a 59 s sample in place of a 4 min song).
+                    Lookup::Found(found)
+                        if clip_guard && usable(&found.video_id) && !is_the_song(&found, hint) =>
+                    {
                         warn!(
                             "'{artist} - {title}': video {} ({:?}, {:?} s) is not the song; not taken",
                             found.video_id, found.title, found.duration

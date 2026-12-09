@@ -32,6 +32,7 @@ use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::notifications::NotificationService;
 use crate::services::soulseek::soulseek_client::Timings;
 use crate::services::subsonic::NavidromeIdentityService;
+use octo_core::soulseek::song_length::LengthSource;
 use octo_media::audio::AudioFingerprinter;
 
 /// A folder under the temp directory, removed when the test ends.
@@ -866,8 +867,22 @@ impl Respond for FakeSlskd {
             let Some(video) = video else {
                 return json_answer(&json!({"error": "no_hit"}), 404);
             };
+            // The asked song's own length (the longest title the words hold, so "Hold On, We're
+            // Going Home" is not "Hold On"), else 180: this fork's clip guard refuses a video far
+            // from the song's length.
+            let asked = request
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            let duration = TITLES
+                .iter()
+                .filter(|(title, _)| asked.contains(title))
+                .max_by_key(|(title, _)| title.len())
+                .map_or(180, |(_, seconds)| *seconds);
             return json_answer(
-                &json!({"video_id": video, "title": "Started", "duration": 180,
+                &json!({"video_id": video, "title": "Started", "duration": duration,
                         "size": 12000, "itag": "140", "ext": "m4a", "abr": 129.5}),
                 200,
             );

@@ -1,6 +1,6 @@
 //! The deploy files keep the app port in one place: the compose mapping and the variable the
-//! dashboard reads both come from `OCTO_PORT`, the image names its install kind, and the
-//! installer checks and prints the ports `.env` sets.
+//! dashboard reads both come from `OCTO_PORT` and the image names its install kind. This fork
+//! ships no installer, so upstream's installer test is left out.
 
 use std::path::PathBuf;
 
@@ -81,26 +81,6 @@ fn the_image_names_a_docker_install_in_its_final_stage() {
             .lines()
             .any(|line| line.trim() == "ENV OCTO_INSTALL=docker"),
         "{last_stage}"
-    );
-}
-
-/// T-R1n, the installer. Fails without the change because it names 5274 seven times and checks
-/// readiness on the dashboard's status route.
-#[test]
-fn the_installer_uses_the_ports_env_sets() {
-    let installer = repo_file("install.sh");
-    let fixed: Vec<&str> = installer.lines().filter(|line| line.contains("5274")).collect();
-    assert_eq!(fixed, [r#"OCTO_PORT="$(existing OCTO_PORT 5274)""#]);
-    assert!(installer.contains(r#"ADMIN_PORT="$(existing ADMIN_PORT 0)""#));
-    assert!(
-        !installer
-            .lines()
-            .any(|line| line.contains("http_code") && line.contains("/api/admin/status")),
-        "a readiness check on the dashboard's status route"
-    );
-    assert!(
-        installer.contains(r#""http://localhost:${OCTO_PORT}/rest/ping""#),
-        "the readiness check"
     );
 }
 

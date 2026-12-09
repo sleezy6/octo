@@ -845,7 +845,7 @@ async fn a_four_row_heart_list_equal_to_the_derived_one_writes_no_list() {
         .iter()
         .map(|row| row["Source"].as_str().expect("a source"))
         .collect();
-    assert_eq!(order, ["Mornye", "Soulseek", "YouTube", "Lidarr"]);
+    assert_eq!(order, ["Mornye", "Soulseek", "YouTube", "Lidarr", "Deezer"]);
 }
 
 #[tokio::test]

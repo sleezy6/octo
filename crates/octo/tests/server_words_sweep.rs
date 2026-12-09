@@ -76,6 +76,18 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     ("services/lyrics/kugou_lyrics_source.rs", "HTTP {}", 1, LOG),
     (
+        "services/metadata/deezer_metadata_service_radio.rs",
+        "Deezer's gateway gave no session: HTTP {}",
+        1,
+        LOG,
+    ),
+    (
+        "services/metadata/deezer_metadata_service_radio.rs",
+        "Deezer's gateway {method} answered HTTP {}",
+        1,
+        LOG,
+    ),
+    (
         "services/soulseek/soulseek_client.rs",
         "slskd auth failed: HTTP {}",
         1,

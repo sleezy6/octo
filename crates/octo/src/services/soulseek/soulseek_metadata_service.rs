@@ -520,10 +520,14 @@ impl SoulseekMetadataService {
                 if r.kind != RoutingKind::Song || !r.has_artist_title() {
                     continue;
                 }
-                // A song rebuilt from its id (getSong) carries only the routing's own length,
-                // so a row with none takes the length the registry remembered for display.
-                if song.duration.is_none_or(|d| d <= 0) {
-                    song.duration = SongLength::shown(&r).0.or(r.duration).filter(|&d| d > 0);
+                // This fork: a song with no catalog length of its own takes the one the registry
+                // remembered (a lookup that just came back, Apple's included), which its row
+                // writes as its length.
+                if song.catalog_seconds.is_none_or(|d| d <= 0) {
+                    let apple = r
+                        .shown_duration
+                        .filter(|s| *s > 0 && r.shown_duration_source == LengthSource::Apple);
+                    song.catalog_seconds = ExternalIdRegistry::catalog_of(&r).or(apple);
                 }
                 if SongLength::has_metadata_length(&r) || r.catalog_seconds.is_some() {
                     continue;
@@ -536,7 +540,7 @@ impl SoulseekMetadataService {
                 inner.keep_deezer_track(&song.id, meta);
             }
             if let Some(d) = cached.and_then(|m| m.duration).filter(|&d| d > 0) {
-                song.duration = Some(d);
+                song.catalog_seconds = Some(d);
                 inner
                     .id_registry
                     .remember_length(&song.id, Some(d), LengthSource::Deezer);

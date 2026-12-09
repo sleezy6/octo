@@ -276,10 +276,6 @@ pub struct SoulseekDownloadService {
     pick_flights: std::sync::OnceLock<Arc<crate::services::you_tube::PickFlights>>,
 }
 
-/// How long the song runs, to tell a catalog lookup which recording is meant: the length the
-/// song was listed with, else the one shown for it from a catalog. Never a video's length: that
-/// may be the very clip that played in the song's place (a 59 s preview of a four-minute song),
-/// and would keep the right recording from matching.
 /// Whether yt-dlp's best video is the song and not a clip of it: within
 /// [`VIDEO_LENGTH_TOLERANCE`] of the song's known length, and never one that calls itself a
 /// preview, snippet, teaser or sample. yt-dlp ranks the top results by length but refuses none,
@@ -299,12 +295,22 @@ const VIDEO_LENGTH_TOLERANCE: i32 = 10;
 /// Words in a video's title that say it is a piece of the song, not the song.
 const PREVIEW_WORDS: [&str; 4] = ["preview", "snippet", "teaser", "sample"];
 
+/// How long the song runs, to tell a catalog lookup which recording is meant: the length the
+/// song was listed with (a download's own expectation, read through [`checked_snapshot`]), else
+/// the catalog's ([`ExternalIdRegistry::catalog_of`]), else one shown for it from a catalog or a
+/// file. Never a video's length: that may be the very clip that played in the song's place (a
+/// 59 s preview of a four-minute song), and would keep the right recording from matching.
 pub(crate) fn lookup_seconds(r: &SoulseekRouting) -> Option<i32> {
-    let shown = r
-        .shown_duration
-        .filter(|s| *s > 0)
-        .filter(|_| !matches!(r.shown_duration_source, LengthSource::None | LengthSource::Video));
-    r.duration.filter(|d| *d > 0).or(shown)
+    let shown = r.shown_duration.filter(|s| *s > 0).filter(|_| {
+        matches!(
+            r.shown_duration_source,
+            LengthSource::LastFm | LengthSource::Deezer | LengthSource::Apple | LengthSource::File
+        )
+    });
+    r.duration
+        .filter(|d| *d > 0)
+        .or_else(|| ExternalIdRegistry::catalog_of(r))
+        .or(shown)
 }
 
 impl SoulseekDownloadService {
@@ -854,7 +860,7 @@ impl SoulseekDownloadService {
                 };
                 let hit = match self
                     .picker()
-                    .pick(&track_key, routing, pin, Lane::Interactive, &skip)
+                    .pick_for_download(&track_key, routing, pin, Lane::Interactive, &skip)
                     .await
                 {
                     VideoPick::Picked(hit) if !skip.contains(&hit.video_id) => Some(hit),
@@ -1411,7 +1417,7 @@ impl SoulseekDownloadService {
             )
         });
 
-        let r = routing.snapshot();
+        let r = checked_snapshot(routing, download);
         let (artist, title) = names(&r);
         let Some(mut track_id) = or_canceled(ct, async {
             Ok(self.deezer_track_id(deezer, &track_key, &r).await)
