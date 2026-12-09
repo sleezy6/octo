@@ -1,19 +1,17 @@
 //! The Better quality page: the library's lossy songs and the upgrade queue, which acts as the
-//! Navidrome admin signed in on the page, who must be on the library actions allowed list.
+//! Navidrome admin signed in on the page with the dashboard's Library actions policy, so only a
+//! download source and a Navidrome admin account can hold a replacement back.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
-use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::dotnet::{eq_ignore_case, ordinal_ignore_case_key, to_lower_invariant};
 use octo_core::fingerprint::check_line::{CheckedMatch, checked_match};
 use octo_core::models::download::acquisition_event::acquisition_event_kinds;
 use octo_core::settings::LibraryAction;
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::info;
@@ -23,12 +21,15 @@ use super::request_binding::{
     bind_body, browse_user, error, ok, query, required, sign_in, split, status, utc, utc_opt,
 };
 use crate::app::AppState;
+use crate::controllers::admin::run_caller::AdminRun;
 use crate::http::error::validation_problem;
 use crate::http::routes::RouteSet;
 use crate::services::common::acquisition_tracker::AcquisitionSnapshot;
-use crate::services::library::duplicate_scan_worker::is_lossless_file;
+use crate::services::common::shown_names::shown_one;
+use crate::services::common::song_finder::UpgradeGate;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::library_identity_sweep::CheckedSong;
-use crate::services::library::quality_upgrade_worker::{LibrarySongRow, QualityUpgradeWorker};
+use crate::services::library::quality_upgrade_worker::QualityUpgradeWorker;
 use crate::services::library::upgrade_queue::{
     UpgradeAsk, UpgradeJob, UpgradeQueue, UpgradeResult, UpgradeStates,
 };
@@ -47,13 +48,6 @@ pub fn routes() -> RouteSet {
 pub const MAX_UPGRADES_PER_REQUEST: usize = 2000;
 
 const NO_ADMIN_CREDENTIAL: &str = "Octo needs a Navidrome admin credential to read the whole library.";
-
-/// The library's lossy songs, listed from Navidrome. Walking a big library takes a while, so the
-/// answer is kept a few minutes, shared by every request; "refresh" asks again.
-static LOSSY_CACHE: LazyLock<Mutex<Option<(DateTime<Utc>, Vec<LibrarySongRow>)>>> =
-    LazyLock::new(|| Mutex::new(None));
-
-const LOSSY_FOR: TimeDelta = TimeDelta::minutes(5);
 
 /// The last part of a path already written with forward slashes.
 fn file_name(path: &str) -> &str {
@@ -102,28 +96,10 @@ async fn get_lossy(State(state): State<AppState>, request: Request) -> Response 
     // "1", "true" or "yes": a bool parameter refused "1" with a bare 400 before this ran.
     let fresh = query(&parts.uri, "refresh")
         .is_some_and(|r| matches!(to_lower_invariant(r.trim()).as_str(), "1" | "true" | "yes"));
-    let now = Utc::now();
-    let mut rows: Vec<LibrarySongRow> = {
-        let cache = LOSSY_CACHE.lock();
-        match &*cache {
-            Some((at, rows)) if !fresh && now - *at < LOSSY_FOR => rows.clone(),
-            _ => Vec::new(),
-        }
+    let rows = match state.quality_upgrade_worker.lossy_rows(fresh).await {
+        Ok(rows) => rows,
+        Err(words) => return browse.finish(error(StatusCode::BAD_GATEWAY, &words)),
     };
-    if rows.is_empty() {
-        let (songs, complete) = state.quality_upgrade_worker.list_songs().await;
-        if !complete && songs.is_empty() {
-            return browse.finish(error(
-                StatusCode::BAD_GATEWAY,
-                "Navidrome did not list the library.",
-            ));
-        }
-        rows = songs
-            .into_iter()
-            .filter(|song| !is_lossless_file(&song.suffix, song.bit_rate))
-            .collect();
-        *LOSSY_CACHE.lock() = Some((Utc::now(), rows.clone()));
-    }
 
     // Octo's own record of what it fetched, newest first, matched by file name, then by path:
     // whether it came from YouTube, and what AcoustID said of it.
@@ -223,6 +199,30 @@ fn source_ready(sources: &UpgradeSources) -> bool {
     sources.ready()
 }
 
+/// Why a replacement cannot run without a Navidrome admin account, and where to add one.
+const NO_EXECUTOR: &str = "Octo needs a Navidrome admin account to replace songs. Add one on Music server.";
+
+/// What a Better quality look is missing for a download source: the words, and one Set up button
+/// per source it would accept. None while a source is ready.
+fn missing_source(sources: &UpgradeSources) -> Option<(String, Vec<Value>)> {
+    if source_ready(sources) {
+        return None;
+    }
+    let fixes = sources.missing_fixes();
+    let words: Vec<&str> = fixes.iter().map(|fix| fix.word).collect();
+    let tabs = fixes
+        .iter()
+        .map(|fix| json!({ "tab": fix.tab, "label": format!("Set up {}", fix.word) }))
+        .collect();
+    Some((
+        format!(
+            "Finding higher quality needs {}. Set one up first.",
+            UpgradeSources::join_or(&words)
+        ),
+        tabs,
+    ))
+}
+
 /// An `UpgradeResult` as the controller wrote it (camelCase).
 fn result_json(result: &UpgradeResult) -> Value {
     json!({
@@ -238,7 +238,7 @@ fn result_json(result: &UpgradeResult) -> Value {
 }
 
 /// The upgrade queue, how many run at once and why, Soulseek's state, and the gate.
-async fn get_upgrades(State(state): State<AppState>, request: Request) -> Response {
+async fn get_upgrades(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let browse = browse_user(&state, &parts);
     let Some(user) = browse.user.clone() else {
@@ -256,7 +256,7 @@ async fn get_upgrades(State(state): State<AppState>, request: Request) -> Respon
         reading.as_ref(),
         settings.soulseek.effective_outage_hold_hours(),
     );
-    let actions = settings.library_actions.clone();
+    let policy = LibraryActionPolicy::for_run(&run, &settings.library_actions);
     let jobs: Vec<Value> = state
         .upgrade_queue
         .snapshot()
@@ -267,6 +267,19 @@ async fn get_upgrades(State(state): State<AppState>, request: Request) -> Respon
                 Some(key) if job.state == UpgradeStates::WORKING => live.get(key),
                 _ => None,
             };
+            let asker = shown_one(&settings, Some(job.requested_by.as_str()));
+            // An allowlist skip names the person it acted for; while Show who asked hides them
+            // (a job they queued, or one skipped while it was on), it says so in the words a
+            // hidden asker's skip is written with.
+            let detail = match &job.detail {
+                Some(detail)
+                    if asker.is_none()
+                        && *detail == format!("{} is not on the allowlist.", job.requested_by) =>
+                {
+                    Some(crate::services::library::LibraryActionExecutor::ASKER_NOT_ALLOWED.to_string())
+                }
+                other => other.clone(),
+            };
             json!({
                 "id": job.navidrome_id,
                 "title": job.title,
@@ -274,8 +287,9 @@ async fn get_upgrades(State(state): State<AppState>, request: Request) -> Respon
                 "album": job.album,
                 "suffix": job.suffix,
                 "state": job.state,
-                "detail": job.detail,
-                "requestedBy": job.requested_by,
+                "detail": detail,
+                // Still a string: empty while Show who asked is off.
+                "requestedBy": asker.unwrap_or_default(),
                 "origin": job.origin,
                 "queuedUtc": utc(&job.queued_utc),
                 "updatedUtc": utc(&job.updated_utc),
@@ -292,6 +306,16 @@ async fn get_upgrades(State(state): State<AppState>, request: Request) -> Respon
         .collect();
     let sources = &state.upgrade_sources;
     let plan: Vec<&str> = sources.plan().into_iter().map(UpgradeSources::word).collect();
+    // What holds a replacement back on this server, with the buttons that fix it.
+    let (open, gate_why, fix_tabs) = match missing_source(sources) {
+        Some((why, tabs)) => (false, Some(why), tabs),
+        None if !state.navidrome_identity.has_admin_identity() => (
+            false,
+            Some(NO_EXECUTOR.to_string()),
+            vec![json!({ "tab": "subsonic/navidrome-admin", "label": "Add a Navidrome admin" })],
+        ),
+        None => (true, None, Vec::new()),
+    };
     browse.finish(ok(&json!({
         "jobs": jobs,
         "parallel": state.download_concurrency.current(),
@@ -303,19 +327,15 @@ async fn get_upgrades(State(state): State<AppState>, request: Request) -> Respon
         "soulseek": { "ok": up, "warning": warning, "detail": detail },
         "gate": {
             "user": user,
-            "enabled": actions.enabled,
-            "allowed": actions.is_allowed(Some(&user)),
-            "dryRun": actions.dry_run,
-            "betterQuality": better_quality_on(&actions),
+            "enabled": policy.on(),
+            "allowed": policy.listed(),
+            "dryRun": policy.rehearse(),
+            "betterQuality": policy.action_on(LibraryAction::BetterQuality),
+            "open": open,
+            "why": gate_why,
+            "fixTabs": fix_tabs,
         },
     })))
-}
-
-fn better_quality_on(actions: &octo_core::settings::LibraryActionSettings) -> bool {
-    actions
-        .effective_actions()
-        .iter()
-        .any(|a| a.action == LibraryAction::BetterQuality && a.enabled)
 }
 
 /// The queue body: an optional list of `songs` to upgrade.
@@ -457,9 +477,13 @@ impl FromBody for UpgradeIdsRequest {
     };
 }
 
-/// Queue songs for a higher quality copy, acting as the Navidrome admin signed in on this page.
-/// Refused unless every gate of the Better quality action is open for that person.
-async fn queue_upgrades(State(state): State<AppState>, request: Request) -> Response {
+/// Queue songs for a higher quality copy, acting as the Navidrome admin signed in on this page
+/// with the dashboard's policy. Refused only for no songs, too many, or no download source.
+async fn queue_upgrades(
+    State(state): State<AppState>,
+    AdminRun(run): AdminRun,
+    request: Request,
+) -> Response {
     let (parts, body) = split(request).await;
     let request: UpgradeQueueRequest = match bind_body(&parts, &body) {
         Ok(r) => r,
@@ -484,32 +508,6 @@ async fn queue_upgrades(State(state): State<AppState>, request: Request) -> Resp
     let Some(user) = browse.user.clone() else {
         return browse.finish(sign_in());
     };
-    let settings = state.settings.current().library_actions.clone();
-    if !settings.is_allowed(Some(&user)) {
-        return browse.finish(error(
-            StatusCode::FORBIDDEN,
-            format!(
-                "{user} is not on the library actions allowed list, so Octo will not change files for them."
-            ),
-        ));
-    }
-    let closed = if !source_ready(&state.upgrade_sources) {
-        Some(format!(
-            "Better quality looks for copies on {}, which is not set up here.",
-            state.upgrade_sources.name()
-        ))
-    } else if !settings.enabled {
-        Some("Turn on library actions first.".to_string())
-    } else if !better_quality_on(&settings) {
-        Some("Turn on the Better quality action first.".to_string())
-    } else if settings.dry_run {
-        Some("Library actions only rehearse while dry run is on; turn it off first.".to_string())
-    } else {
-        None
-    };
-    if let Some(closed) = closed {
-        return browse.finish(error(StatusCode::BAD_REQUEST, closed));
-    }
     let songs = request.songs.unwrap_or_default();
     if songs.is_empty() {
         return browse.finish(error(StatusCode::BAD_REQUEST, "No songs picked."));
@@ -519,6 +517,15 @@ async fn queue_upgrades(State(state): State<AppState>, request: Request) -> Resp
             StatusCode::BAD_REQUEST,
             format!("At most {MAX_UPGRADES_PER_REQUEST} songs at a time."),
         ));
+    }
+    // The dashboard's policy passes every Library actions gate; the check stays so a policy that
+    // does not (a caller that is not a dashboard admin) is still refused here.
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = UpgradeGate::refusal(Some(&policy), Some(&user), true, true, "") {
+        return browse.finish(error(StatusCode::FORBIDDEN, refused));
+    }
+    if let Some((why, _)) = missing_source(&state.upgrade_sources) {
+        return browse.finish(error(StatusCode::BAD_REQUEST, why));
     }
     let asks: Vec<UpgradeAsk> = songs
         .into_iter()
@@ -532,7 +539,11 @@ async fn queue_upgrades(State(state): State<AppState>, request: Request) -> Resp
             pick: None,
         })
         .collect();
-    let (jobs, refused) = state.upgrade_queue.add(asks, &user, "page");
+    let via = match &run {
+        RunCaller::Dashboard(admin) => Some(admin),
+        _ => None,
+    };
+    let (jobs, refused) = state.upgrade_queue.add(asks, &user, "page", via);
     info!(
         "{user} queued {} songs for higher quality from the dashboard",
         jobs.len()

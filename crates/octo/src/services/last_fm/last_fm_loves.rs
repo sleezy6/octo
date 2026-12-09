@@ -30,7 +30,15 @@ pub(super) enum LoveSent {
     Retry,
     /// The listener's link is gone or refused: nothing more goes for them.
     Unlinked,
+    /// Last.fm refuses loves for the API key (from 2026-12-01 only scrobbling is free; loving a
+    /// track needs Last.fm Pro on the account that owns the key): nothing more goes for anyone
+    /// until a later try is taken.
+    Refused,
 }
+
+/// Last.fm's answers that refuse loves for the key itself rather than for one song: Pro required
+/// (33, since 2026-12-01), an invalid key (10) and a suspended one (26).
+const LOVE_REFUSALS: [i32; 3] = [33, 10, 26];
 
 /// What the service keeps for loves.
 #[derive(Default)]
@@ -43,6 +51,9 @@ pub(super) struct Loves {
     pub(super) syncing: Mutex<HashSet<String>>,
     /// Listener (lower case) to the latest love or unlove Last.fm took for them.
     pub(super) last: Mutex<HashMap<String, LastFmSentLove>>,
+    /// When Last.fm last refused loves for the key, and its error code. While it is recent no
+    /// love is sent; the first one after [`LastFmScrobbleService::LOVE_RECHECK`] asks again.
+    pub(super) refused: Mutex<Option<(DateTime<Utc>, i32)>>,
 }
 
 impl LastFmScrobbleService {
@@ -53,6 +64,9 @@ impl LastFmScrobbleService {
     /// Between the loves of a listener's existing favorites: Last.fm asks for no more than five
     /// calls a second.
     const LOVE_SPACING: Duration = Duration::from_millis(300);
+    /// How long loves wait after Last.fm refused them for the key before one is tried again.
+    /// Whether the key's owner has Pro changes rarely, so once in a while is enough.
+    const LOVE_RECHECK: chrono::TimeDelta = chrono::TimeDelta::hours(6);
 
     /// Keeps the sessions whose favorites were loved in `path`, read now.
     pub fn set_loves_file(&self, path: PathBuf) {
@@ -84,6 +98,32 @@ impl LastFmScrobbleService {
             favorites_loved: self.loves.synced.lock().get(&lower).map(String::as_str) == Some(session_key),
             loving: self.loves.syncing.lock().contains(&lower),
             last: self.loves.last.lock().get(&lower).cloned(),
+            refused: self
+                .loves_refused()
+                .map(|(_, code)| refusal_words(code).to_string()),
+        }
+    }
+
+    /// When Last.fm refused loves for the key within the last [`Self::LOVE_RECHECK`], and how.
+    pub(super) fn loves_refused(&self) -> Option<(DateTime<Utc>, i32)> {
+        let refused = *self.loves.refused.lock();
+        refused.filter(|(at, _)| self.now() < *at + Self::LOVE_RECHECK)
+    }
+
+    /// Notes that Last.fm refused a love for the key. Every listener's favorites are loved
+    /// again once Last.fm takes a love: the hearts given meanwhile reached it as nothing.
+    fn refuse_loves(&self, code: i32, message: &str) {
+        let first = self.loves.refused.lock().replace((self.now(), code)).is_none();
+        if first {
+            warn!(
+                "Last.fm refused a love ({code}: {message}). {} Scrobbles still go; loves are tried again every {} hours",
+                refusal_words(code),
+                Self::LOVE_RECHECK.num_hours()
+            );
+        }
+        if !self.loves.synced.lock().is_empty() {
+            self.loves.synced.lock().clear();
+            self.save_loves();
         }
     }
 
@@ -159,7 +199,7 @@ impl LastFmScrobbleService {
     /// a caller can ask before reading the favorites.
     pub fn favorites_unloved(&self, username: &str) -> bool {
         let settings = self.last_fm();
-        if !settings.love_favorites || !super::is_ready_with(&settings) {
+        if !settings.love_favorites || !super::is_ready_with(&settings) || self.loves_refused().is_some() {
             return false;
         }
         let Some(session) = self.active_session(&settings, username) else {
@@ -180,7 +220,7 @@ impl LastFmScrobbleService {
             match self.love_with_retries(user, artist, title, true).await {
                 LoveSent::Done => loved += 1,
                 LoveSent::Skipped => {}
-                LoveSent::Retry | LoveSent::Unlinked => {
+                LoveSent::Retry | LoveSent::Unlinked | LoveSent::Refused => {
                     warn!("Loving {user}'s favorites on Last.fm stopped after {loved}; it starts over later");
                     return false;
                 }
@@ -215,6 +255,9 @@ impl LastFmScrobbleService {
         if self.now() < self.gate.lock().paused_until {
             return LoveSent::Retry;
         }
+        if self.loves_refused().is_some() {
+            return LoveSent::Refused;
+        }
         let method = if loved { "track.love" } else { "track.unlove" };
         let reply = self
             .call(
@@ -230,6 +273,9 @@ impl LastFmScrobbleService {
             .await;
         if reply.ok() {
             self.accepted(user, &session.session_key);
+            if self.loves.refused.lock().take().is_some() {
+                info!("Last.fm takes loves again");
+            }
             let now = self.now();
             self.remember_love(user, artist, title, loved, now);
             return LoveSent::Done;
@@ -242,6 +288,10 @@ impl LastFmScrobbleService {
             let now = self.now();
             self.gate.lock().pause(now, self.tuning.rate_limit_pause);
             return LoveSent::Retry;
+        }
+        if LOVE_REFUSALS.contains(&reply.error) {
+            self.refuse_loves(reply.error, &reply.message);
+            return LoveSent::Refused;
         }
         if reply.retryable {
             return LoveSent::Retry;
@@ -285,4 +335,13 @@ pub fn starred_songs(body: &[u8]) -> Option<Vec<(String, String)>> {
         })
         .collect();
     Some(songs)
+}
+
+/// Why Last.fm refuses loves, in words for the log and the dashboard.
+pub(super) fn refusal_words(code: i32) -> &'static str {
+    match code {
+        33 => "Loving tracks needs Last.fm Pro on the account that owns the API key.",
+        26 => "Last.fm has suspended the API key.",
+        _ => "Last.fm does not accept the API key.",
+    }
 }

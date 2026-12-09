@@ -614,14 +614,14 @@ impl Factory {
         let health = &self.state.library_health;
         assert!(
             health
-                .start_fix("Fixing copies", Some(HealthCheck::Duplicates), steps, "alice")
+                .app_start_fix("Fixing copies", Some(HealthCheck::Duplicates), steps, "alice")
                 .is_none()
         );
         self.finished().await
     }
 
     async fn undo(&self) -> Arc<HealthRun> {
-        assert_eq!(self.state.library_health.start_undo("alice"), None);
+        assert_eq!(self.state.library_health.app_start_undo("alice"), None);
         self.finished().await
     }
 
@@ -758,6 +758,105 @@ async fn undo_puts_both_copies_and_their_playlist_places_back() {
     assert_eq!(tag(&a_path, "genre").as_deref(), Some("best copy"));
     assert_eq!(tag(&a_path, "title").as_deref(), Some("Teardrop (2019 Remaster)"));
     assert_eq!(f.navidrome.tracks("p1"), ["x", "A", "y"]);
+}
+
+#[tokio::test]
+async fn put_back_still_puts_back_a_file_whose_time_the_mount_cut_to_the_second() {
+    use crate::services::library::stamp_written::Stamper;
+    let f = Factory::new().await;
+    // The moved-in file keeps the time its copy was written at, a fraction of a second.
+    f.keep()
+        .use_stamper(Stamper::default().setting_with(Arc::new(|_: &std::fs::File, _| {
+            Err(std::io::Error::other("refused"))
+        })));
+    let a = f.copy(
+        "A",
+        "Massive Attack/Mezzanine (Deluxe)/07 Teardrop.flac",
+        &BEST,
+        24,
+        20,
+        false,
+    );
+    let b = f.copy(
+        "B",
+        "Massive Attack/Mezzanine/03 Teardrop.flac",
+        &MARKED,
+        16,
+        1,
+        true,
+    );
+    let (_, steps) = f.plan(&[a, b]).await;
+    f.run(steps).await;
+    let b_path = f.root.join("Massive Attack/Mezzanine/03 Teardrop.flac");
+    let moved_in = std::fs::metadata(&b_path)
+        .and_then(|m| m.modified())
+        .expect("a time");
+    let since = moved_in
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970");
+    assert_ne!(since.subsec_nanos(), 0, "the time has a fraction");
+    // Uploaded since: the mount shows the whole second.
+    std::fs::File::options()
+        .write(true)
+        .open(&b_path)
+        .and_then(|file| {
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(since.as_secs()))
+        })
+        .expect("touched");
+
+    let undo = f.undo().await;
+
+    let outcome = undo.progress().outcome.expect("an outcome");
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    assert_eq!(tag(&b_path, "genre").as_deref(), Some("marked copy"));
+}
+
+#[tokio::test]
+async fn the_sound_moved_in_is_stamped_after_the_replaced_files_time_and_remembered() {
+    let f = Factory::new().await;
+    let a = f.copy(
+        "A",
+        "Massive Attack/Mezzanine (Deluxe)/07 Teardrop.flac",
+        &BEST,
+        24,
+        20,
+        false,
+    );
+    let b = f.copy(
+        "B",
+        "Massive Attack/Mezzanine/03 Teardrop.flac",
+        &MARKED,
+        16,
+        1,
+        true,
+    );
+    let b_path = f.root.join("Massive Attack/Mezzanine/03 Teardrop.flac");
+    // Octo wrote the marked copy a moment ago: its time is this very second.
+    let replaced = std::time::SystemTime::now();
+    std::fs::File::options()
+        .write(true)
+        .open(&b_path)
+        .and_then(|file| file.set_modified(replaced))
+        .expect("touched");
+    let (_, steps) = f.plan(&[a, b]).await;
+
+    let run = f.run(steps).await;
+
+    let outcome = run.progress().outcome.expect("an outcome");
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    let seconds =
+        |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    let after = seconds(
+        std::fs::metadata(&b_path)
+            .and_then(|m| m.modified())
+            .expect("a time"),
+    );
+    assert_eq!(after.subsec_nanos(), 0, "a whole second");
+    assert!(
+        after.as_secs() > seconds(replaced).as_secs(),
+        "later than the replaced file"
+    );
+    assert!(f.state.edit_written.holds("B"));
 }
 
 #[tokio::test]
@@ -1046,7 +1145,7 @@ async fn moving_the_sound_waits_while_a_job_writes_the_music_folder() {
         .expect("free");
 
     let keep = f.keep();
-    let moving = tokio::spawn(async move { keep.move_sound("B", "A", "alice", &IndexMap::new()).await });
+    let moving = tokio::spawn(async move { keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!moving.is_finished(), "the sound moved during a job");
     assert_eq!(tag(&b_path, "genre").as_deref(), Some("marked copy"));
@@ -1078,13 +1177,13 @@ async fn a_move_navidrome_does_not_keep_is_never_put_back_over_newer_content() {
     );
     let b_path = f.root.join("Massive Attack/Mezzanine/03 Teardrop.flac");
     let keep = f.keep();
-    let answer = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     assert_eq!(answer.state, "applied", "{answer:?}");
 
     // Something newer lands at the path before the run's check, which Navidrome then fails.
     std::fs::write(&b_path, b"newer").expect("written");
     f.navidrome.blind.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (failed, _) = keep.finish_run(&["B".to_string()], &[]).await;
+    let (failed, _) = keep.finish_run(&["B".to_string()]).await;
 
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(failed[0].1.contains("changed since"), "{}", failed[0].1);
@@ -1145,7 +1244,7 @@ async fn moving_the_sound_waits_for_no_library_action_on_either_copy() {
         .library_action_executor
         .claim_songs(&[&a_path.to_string_lossy()])
         .expect("free");
-    let answer = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     assert_eq!(answer.state, "skipped", "{answer:?}");
     assert_eq!(
         answer.detail.as_deref(),
@@ -1155,7 +1254,7 @@ async fn moving_the_sound_waits_for_no_library_action_on_either_copy() {
     assert!(a_path.exists());
 
     drop(action);
-    let answer = keep.move_sound("B", "A", "alice", &IndexMap::new()).await;
+    let answer = keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await;
     assert_eq!(answer.state, "applied", "{answer:?}");
     // The move held both copies only while it ran.
     assert!(
@@ -1810,7 +1909,6 @@ impl Factory {
             Arc::clone(&self.state.library_action_executor),
             Arc::clone(&self.state.library_action_journal),
             Arc::clone(&self.state.library_action_quarantine),
-            Arc::clone(&self.state.navidrome_song_path_resolver),
             self.state.navidrome_identity.clone(),
             Arc::clone(&self.state.navidrome_playlist_api),
             Arc::clone(&self.state.settings),
@@ -1875,13 +1973,13 @@ async fn the_fix_duplicates_star_takes_its_own_rating_off_so_it_never_keeps_the_
         ("t".into(), "token".into()),
         ("s".into(), "salt".into()),
     ];
-    let request = LibraryActionRequest::new(LibraryAction::FixDuplicates, "B", "alice").with_credential(
+    let request = LibraryActionRequest::app(LibraryAction::FixDuplicates, "B", "alice").with_credential(
         octo_subsonic::SubsonicCredential::from(sign_in.iter().map(|(k, v)| (k, v))),
     );
     let outcome = f
         .state
         .library_action_executor
-        .apply(request)
+        .apply_app(request)
         .await
         .expect("an outcome");
     assert_eq!(outcome.state, LibraryActionState::Applied, "{outcome:?}");
@@ -1905,7 +2003,7 @@ async fn fix_duplicates_on_a_song_whose_copies_are_all_rated_keeps_them_and_answ
     let outcome = f
         .state
         .library_action_executor
-        .apply(LibraryActionRequest::new(
+        .apply_app(LibraryActionRequest::app(
             LibraryAction::FixDuplicates,
             "A",
             "alice",
@@ -1930,12 +2028,12 @@ async fn fix_duplicates_needs_delete_on_and_a_second_copy() {
     f.fix_from_apps(None);
     let a = f.copy("A", A_BEST, &BEST, 24, 20, false);
     f.library(&[a]);
-    let ask = || LibraryActionRequest::new(LibraryAction::FixDuplicates, "A", "alice");
+    let ask = || LibraryActionRequest::app(LibraryAction::FixDuplicates, "A", "alice");
 
     let alone = f
         .state
         .library_action_executor
-        .apply(ask())
+        .apply_app(ask())
         .await
         .expect("an outcome");
     assert_eq!(alone.state, LibraryActionState::Skipped);
@@ -1953,7 +2051,7 @@ async fn fix_duplicates_needs_delete_on_and_a_second_copy() {
     let off = f
         .state
         .library_action_executor
-        .apply(ask())
+        .apply_app(ask())
         .await
         .expect("an outcome");
     assert_eq!(off.state, LibraryActionState::Skipped);
@@ -1963,3 +2061,6 @@ async fn fix_duplicates_needs_delete_on_and_a_second_copy() {
             .is_some_and(|d| d.contains("turn on the Delete action"))
     );
 }
+
+#[path = "keep_marks_undo_tests.rs"]
+mod undo;

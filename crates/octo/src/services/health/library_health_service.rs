@@ -1,6 +1,7 @@
 //! Library health on the server, for the dashboard.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -13,18 +14,22 @@ use octo_core::common::Clock;
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::settings::{LibraryAction, SettingsStore};
 use octo_subsonic::SubsonicCredential;
+use octo_subsonic::subsonic_response_builder::{MAX_SPLIT_NOTES, SPLIT_NOTE_CROSS_LIBRARY, SplitNote};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
-use super::health_fixes::{self as fixes, FixAnswer, FixOutcome, FixStep, TagChange, fix_actions as actions};
-use super::health_words::{self as words, count_text};
+use super::health_fixes::{
+    self as fixes, FixAnswer, FixOutcome, FixStep, RunSorted, TagChange, fix_actions as actions,
+};
+use super::health_words::{self as words, ActionOff, Blockers, Refusal, count_text};
 use super::keep_marks::{self, KeepMarks};
 use super::library_health::{self as health, HealthCheck, HealthReport, IHealthFields};
 use super::server_song_fields::ServerSongFields;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::library::duplicate_fixer::{DuplicateFixAnswer, DuplicateFixer};
+use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
 use crate::services::library::{
     LibraryActionExecutor, LibraryActionRequest, LibraryActionState, LibraryAlbumIndex, LibraryEditOutcome,
@@ -33,6 +38,16 @@ use crate::services::library::{
 
 /// One song of the library as the report holds it.
 pub type Row = Arc<LibrarySongRow>;
+
+/// Whether a split album's songs are in two or more libraries, so no join can make it one album.
+pub fn cross_library(album: &health::SplitAlbum<Row>) -> bool {
+    let libraries: HashSet<i64> = album
+        .parts
+        .iter()
+        .flat_map(|part| part.songs.iter().filter_map(|song| song.library_id))
+        .collect();
+    libraries.len() > 1
+}
 
 /// The report on the library as last read, with the songs fixed here left out.
 #[derive(Clone)]
@@ -66,6 +81,11 @@ pub struct RunProgress {
     pub error: Option<String>,
 }
 
+/// Why a dashboard admin cannot fix anything from Library health: the server has no Navidrome
+/// admin account to change files with.
+pub const CANNOT_CHANGE_FILES: &str =
+    "Octo needs a Navidrome admin account to change files. Add one on Music server.";
+
 /// A run of fixes or lookups, and how it is going or went.
 #[derive(Debug)]
 pub struct HealthRun {
@@ -81,6 +101,8 @@ pub struct HealthRun {
     /// Added to while the run goes.
     lookups: Mutex<Vec<HealthLookup>>,
     stop_asked: AtomicBool,
+    /// What a fix or undo run may do; None for a lookup, which changes no file.
+    pub policy: Option<LibraryActionPolicy>,
 }
 
 impl HealthRun {
@@ -91,6 +113,7 @@ impl HealthRun {
         user: &str,
         total: usize,
         now: DateTime<Utc>,
+        policy: Option<LibraryActionPolicy>,
     ) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         HealthRun {
@@ -111,6 +134,7 @@ impl HealthRun {
             }),
             lookups: Mutex::new(Vec::new()),
             stop_asked: AtomicBool::new(false),
+            policy,
         }
     }
 
@@ -154,7 +178,59 @@ pub struct HealthAbilities {
     pub upgrade: bool,
     pub dry_run: bool,
     pub keep_days: i32,
+    /// The banner over the findings: what an admin has to turn on to fix anything from the page.
     pub why: Option<String>,
+    /// Library actions are on.
+    pub enabled: bool,
+    /// The admin is on the allowed list.
+    pub allowed: bool,
+    /// The Delete action is on.
+    pub delete_on: bool,
+    /// The Better quality action is on.
+    pub better_quality_on: bool,
+    /// A source Better quality looks in is set up, and where it looks, in words.
+    pub source_ready: bool,
+    pub upgrade_sources: String,
+}
+
+impl HealthAbilities {
+    /// What an admin has to change under Library actions for a check whose fix needs `action`.
+    pub fn blockers(&self, action: Option<ActionOff>) -> Blockers {
+        Blockers {
+            off: !self.enabled,
+            action: match action {
+                Some(ActionOff::Delete) if !self.delete_on => Some(ActionOff::Delete),
+                Some(ActionOff::BetterQuality) if !self.better_quality_on => Some(ActionOff::BetterQuality),
+                _ => None,
+            },
+            not_listed: !self.allowed,
+            rehearsal: self.dry_run,
+        }
+    }
+
+    /// Why the admin on the page cannot fix `check` from it, or None when they can.
+    pub fn refusal(&self, check: HealthCheck) -> Option<Refusal> {
+        let action = match check {
+            HealthCheck::Duplicates => Some(ActionOff::Delete),
+            HealthCheck::NoLength => Some(ActionOff::BetterQuality),
+            _ => None,
+        };
+        let blockers = self.blockers(action);
+        if !blockers.is_empty() {
+            return Some(Refusal::AdminBlockers(blockers));
+        }
+        match check {
+            HealthCheck::Duplicates if !self.remove => Some(Refusal::CannotRemove),
+            HealthCheck::NoLength if !self.source_ready => Some(Refusal::no_source(&self.upgrade_sources)),
+            HealthCheck::NoCover if !self.add_cover => Some(Refusal::CannotCovers),
+            HealthCheck::SplitAlbums if !self.join_albums => Some(Refusal::CannotTags),
+            HealthCheck::NoTrackNumber if !self.look_up => Some(Refusal::CannotTags),
+            HealthCheck::NoAlbumArtist | HealthCheck::NoYear | HealthCheck::NoGenre if !self.edit => {
+                Some(Refusal::CannotTags)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The services a run uses, each optional: the tests run with none of them.
@@ -202,7 +278,89 @@ struct State {
     settled: IndexMap<HealthCheck, HashMap<String, DateTime<Utc>>>,
     removed: HashMap<String, DateTime<Utc>>,
     run: Option<Arc<HealthRun>>,
-    undo: Option<(String, Vec<FixStep>, String)>,
+    undo: Option<UndoOffer>,
+}
+
+/// The page's Undo the last change: who ran the fix, the steps that put it back (the last
+/// first) and the run's id.
+type UndoOffer = (String, Vec<FixStep>, String);
+
+/// How an undo step answers when its change was already put back another way, or its trash is
+/// gone: it is skipped and the run goes on.
+const NOTHING_TO_PUT_BACK: &str = "There is nothing to put back.";
+
+/// `<config>/health-undo.json`: the page's Undo the last change, kept across a restart.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SavedUndo {
+    user: String,
+    run_id: String,
+    steps: Vec<SavedStep>,
+}
+
+/// One step of a saved offer, as [`FixStep`] holds it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SavedStep {
+    action: String,
+    id: String,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    with: Option<IndexMap<String, String>>,
+}
+
+/// Writes `offer` to `path` atomically, or removes `path` when there is none.
+fn save_offer(path: &Path, offer: Option<&UndoOffer>) -> std::io::Result<()> {
+    let Some((user, steps, run_id)) = offer else {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    let saved = SavedUndo {
+        user: user.clone(),
+        run_id: run_id.clone(),
+        steps: steps
+            .iter()
+            .map(|step| SavedStep {
+                action: step.action.clone(),
+                id: step.id.clone(),
+                title: step.title.clone(),
+                with: step.with.clone(),
+            })
+            .collect(),
+    };
+    let text = serde_json::to_vec_pretty(&saved).map_err(std::io::Error::other)?;
+    crate::services::state_file::write_atomic(path, &text)
+}
+
+/// The offer saved at `path`: None when there is no file or it holds no step, Err with why when
+/// it cannot be read or parsed.
+fn read_offer(path: &Path) -> Result<Option<UndoOffer>, String> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let saved: SavedUndo = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    let steps: Vec<FixStep> = saved
+        .steps
+        .into_iter()
+        .map(|step| FixStep {
+            action: step.action,
+            id: step.id,
+            title: step.title,
+            with: step.with,
+        })
+        .collect();
+    Ok((!steps.is_empty()).then_some((saved.user, steps, saved.run_id)))
+}
+
+/// A save of the offer held, for tests: it tells `reached` and waits for `release`.
+#[cfg(test)]
+struct SaveHold {
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 /// Library health on the server, for the dashboard: the same checks as the Octo app over the
@@ -224,6 +382,13 @@ pub struct LibraryHealthService {
     state: Mutex<State>,
     /// Fixes asked for from a star or an action playlist, waiting for the run going now.
     pending: Mutex<Vec<PendingFix>>,
+    /// Where the page's Undo the last change is kept across a restart; None keeps it in memory
+    /// only.
+    undo_file: Option<PathBuf>,
+    /// Held by each write or removal of `undo_file`, which reads the offer only once it holds it.
+    undo_file_lock: Mutex<()>,
+    #[cfg(test)]
+    save_hold: Mutex<Option<SaveHold>>,
 }
 
 /// One song's copies to fix, asked for from a star or an action playlist.
@@ -232,6 +397,7 @@ struct PendingFix {
     title: String,
     copies: Vec<String>,
     steps: Vec<FixStep>,
+    policy: LibraryActionPolicy,
 }
 
 impl LibraryHealthService {
@@ -258,7 +424,26 @@ impl LibraryHealthService {
             seams: Mutex::new(HealthSeams::default()),
             state: Mutex::new(State::default()),
             pending: Mutex::new(Vec::new()),
+            undo_file: None,
+            undo_file_lock: Mutex::new(()),
+            #[cfg(test)]
+            save_hold: Mutex::new(None),
         }
+    }
+
+    /// Keeps the page's Undo the last change in `path` across a restart, and offers what it holds
+    /// now. A file that cannot be read offers nothing, warns, and is left as it is until the next
+    /// change of the offer replaces it.
+    pub fn with_undo_file(mut self, path: PathBuf) -> Self {
+        match read_offer(&path) {
+            Ok(offer) => self.state.get_mut().undo = offer,
+            Err(why) => warn!(
+                "Library health could not read {} ({why}), so it offers no undo until the next fix.",
+                path.display()
+            ),
+        }
+        self.undo_file = Some(path);
+        self
     }
 
     /// Sets the test seams.
@@ -297,6 +482,11 @@ impl LibraryHealthService {
             .undo
             .as_ref()
             .map_or(0, |(_, steps, _)| steps.len())
+    }
+
+    /// Why the library could not be read, as a sentence, when the last read failed.
+    pub fn failure_words(&self) -> Option<String> {
+        self.snapshot.failure_words()
     }
 
     /// The report, checking the library first when it changed since: `fresh` reads it again
@@ -437,59 +627,73 @@ impl LibraryHealthService {
 
     // ---- who may, and what ------------------------------------------------------------------
 
-    /// What the server lets this admin do from the page, the same flags the app reads.
-    pub fn abilities(&self, user: &str) -> HealthAbilities {
-        let settings = self.settings.current().library_actions.clone();
-        let enabled: HashSet<LibraryAction> = settings
-            .effective_actions()
-            .into_iter()
-            .filter(|action| action.enabled)
-            .map(|action| action.action)
-            .collect();
+    /// What `policy`'s run may do from the page, the same flags the app reads. A dashboard
+    /// policy is on, listed and never rehearses, so only what the server can do limits it.
+    pub fn abilities(&self, policy: &LibraryActionPolicy) -> HealthAbilities {
         let edits = self.services.edits.as_ref();
-        let allowed = settings.is_allowed(Some(user));
-        let real = settings.enabled && allowed && !settings.dry_run;
+        let allowed = policy.listed();
+        let real = policy.may_run() && !policy.rehearse();
         let upgrade_ready = self
             .services
             .upgrade_sources
             .as_ref()
             .is_some_and(|sources| sources.ready());
-        let why = if !settings.enabled {
-            Some("Library actions are off, so nothing can be fixed from here. Turn them on under Library actions.".to_string())
-        } else if !allowed {
-            Some(format!(
-                "{user} is not on the library actions allowed list, so Octo will not change files for them."
-            ))
-        } else if settings.dry_run {
-            Some("Library actions are in rehearsal mode, so a fix would only be rehearsed. Turn rehearsal off under Library actions.".to_string())
+        let banner = Blockers {
+            off: !policy.on(),
+            action: None,
+            not_listed: !allowed,
+            rehearsal: policy.rehearse(),
+        };
+        let why = if !banner.is_empty() {
+            Some(words::banner_text(&banner))
         } else if edits.is_none() {
-            Some("This server cannot change library files.".to_string())
+            Some(if policy.from_dashboard() {
+                CANNOT_CHANGE_FILES.to_string()
+            } else {
+                words::refusal_text(&Refusal::CannotTags, words::fix_verb(None))
+            })
         } else {
             None
         };
+        // A dashboard upgrade is replaced by the executor; the app path keeps its own checks.
+        let executor_ready = !policy.from_dashboard() || self.services.executor.is_some();
         HealthAbilities {
-            remove: real && enabled.contains(&LibraryAction::Delete) && self.services.executor.is_some(),
+            remove: real && policy.action_on(LibraryAction::Delete) && self.services.executor.is_some(),
             edit: real && edits.is_some(),
             join_albums: real && edits.is_some(),
             look_up: real && edits.is_some(),
             add_cover: real && edits.is_some_and(|edits| edits.has_cover_finder()),
             restore: real && edits.is_some(),
-            upgrade: settings.enabled
-                && allowed
-                && !settings.dry_run
-                && enabled.contains(&LibraryAction::BetterQuality)
-                && upgrade_ready,
-            dry_run: settings.dry_run,
-            keep_days: settings.effective_quarantine_retention_days(),
+            upgrade: real
+                && policy.action_on(LibraryAction::BetterQuality)
+                && upgrade_ready
+                && executor_ready,
+            dry_run: policy.rehearse(),
+            keep_days: self
+                .settings
+                .current()
+                .library_actions
+                .effective_quarantine_retention_days(),
             why,
+            enabled: policy.on(),
+            allowed,
+            delete_on: policy.action_on(LibraryAction::Delete),
+            better_quality_on: policy.action_on(LibraryAction::BetterQuality),
+            source_ready: upgrade_ready,
+            upgrade_sources: self
+                .services
+                .upgrade_sources
+                .as_ref()
+                .map(|sources| sources.name())
+                .unwrap_or_default(),
         }
     }
 
-    /// Why this caller may not change files, or None when they may: the app path's checks.
-    pub fn refusal(&self, user: Option<&str>) -> Option<String> {
+    /// Why `policy`'s run may not change files, or None when it may.
+    pub fn refusal(&self, policy: &LibraryActionPolicy) -> Option<String> {
         match &self.services.edits {
             None => Some("This server cannot change library files.".to_string()),
-            Some(edits) => edits.refusal(user, true),
+            Some(edits) => edits.refusal(policy, true),
         }
     }
 
@@ -573,18 +777,22 @@ impl LibraryHealthService {
         check: Option<HealthCheck>,
         steps: Vec<FixStep>,
         user: &str,
+        policy: LibraryActionPolicy,
     ) -> Option<Arc<HealthRun>> {
-        self.start_fix_as(label, check, steps, user, false)
+        self.start_fix_as(label, check, steps, user, None, policy)
     }
 
+    /// `undo_of`: for an undo run, the id of the run whose offer it puts back.
     fn start_fix_as(
         self: &Arc<Self>,
         label: &str,
         check: Option<HealthCheck>,
         steps: Vec<FixStep>,
         user: &str,
-        is_undo: bool,
+        undo_of: Option<String>,
+        policy: LibraryActionPolicy,
     ) -> Option<Arc<HealthRun>> {
+        let is_undo = undo_of.is_some();
         let run = {
             let mut state = self.state.lock();
             if let Some(busy) = state.run.as_ref().filter(|run| run.is_running()) {
@@ -598,6 +806,7 @@ impl LibraryHealthService {
                 user,
                 steps.len(),
                 self.clock.now(),
+                Some(policy.clone()),
             ));
             state.run = Some(Arc::clone(&run));
             if is_undo {
@@ -611,13 +820,20 @@ impl LibraryHealthService {
         );
         let service = Arc::clone(self);
         tokio::spawn(async move {
+            // The saved offer goes before any step runs, so a restart during this run never
+            // offers an undo of a library the run has changed since. Memory keeps a fix run's
+            // older offer while it runs, and the run's end saves what memory holds then.
+            service.remove_saved_undo().await;
             let job = tokio::spawn({
                 let service = Arc::clone(&service);
                 let run = Arc::clone(&run);
-                async move { service.fix(run, steps, check).await }
+                async move { service.fix(run, steps, check, undo_of, policy).await }
             });
             if let Err(e) = job.await {
                 error!("Library health run \"{}\" failed: {e}", run.label);
+                // The run ended before its own save: the file goes back to what memory holds,
+                // while the run still reads as running, so no later run's start can race it.
+                service.save_undo().await;
                 let _state = service.state.lock();
                 let mut progress = run.progress.lock();
                 progress.outcome = Some(FixOutcome {
@@ -657,6 +873,7 @@ impl LibraryHealthService {
                 user,
                 songs.len(),
                 self.clock.now(),
+                None,
             ));
             state.run = Some(Arc::clone(&run));
             run
@@ -681,19 +898,104 @@ impl LibraryHealthService {
     }
 
     /// Puts back everything the last finished run did. None when it started; else why not.
-    pub fn start_undo(self: &Arc<Self>, user: &str) -> Option<String> {
-        let undo = {
+    pub fn start_undo(self: &Arc<Self>, user: &str, policy: LibraryActionPolicy) -> Option<String> {
+        let (undo, run_id) = {
             let state = self.state.lock();
             if state.run.as_ref().is_some_and(|run| run.is_running()) {
                 return Some("A fix is still running. Undo once it is done.".to_string());
             }
-            let Some((_, steps, _)) = &state.undo else {
+            let Some((_, steps, run_id)) = &state.undo else {
                 return Some("There is nothing to undo.".to_string());
             };
-            steps.clone()
+            (steps.clone(), run_id.clone())
         };
-        self.start_fix_as("Undoing the last change", None, undo, user, true)
+        self.start_fix_as("Undoing the last change", None, undo, user, Some(run_id), policy)
             .map(|_| "A fix is still running.".to_string())
+    }
+
+    /// Whether a step of an undo run still has something to put back: the steps of an offer are
+    /// what to try, never proof, since a change can be put back another way (the Trash page, an
+    /// app) or its trash swept. A Restore needs its song in the trash, a Move back its move, an
+    /// Undo the run's own edit as the song's newest one not undone. A Remove runs as it is and
+    /// answers for itself, and so does a step whose service this server lacks.
+    async fn still_to_undo(&self, step: &FixStep, run_id: &str) -> bool {
+        match step.action.as_str() {
+            actions::RESTORE => match &self.services.edits {
+                Some(edits) => edits.in_trash(&step.id).await,
+                None => true,
+            },
+            actions::MOVE_BACK => match &self.services.keep_marks {
+                Some(keep) => keep.has_move(&step.id).await,
+                None => true,
+            },
+            actions::UNDO => self
+                .services
+                .edits
+                .as_ref()
+                .is_none_or(|edits| edits.has_undo(&step.id, run_id)),
+            _ => true,
+        }
+    }
+
+    /// Writes the offer as memory holds it now into the undo file, or removes the file when there
+    /// is none. Each save reads the offer only once it holds the file's lock, so the file ends on
+    /// the newest offer whatever order two saves run in. A failed write only warns: the offer
+    /// stays in memory.
+    async fn save_undo(self: &Arc<Self>) {
+        self.write_undo_file(true).await;
+    }
+
+    /// Removes the undo file, whatever memory holds.
+    async fn remove_saved_undo(self: &Arc<Self>) {
+        self.write_undo_file(false).await;
+    }
+
+    async fn write_undo_file(self: &Arc<Self>, keep_offer: bool) {
+        let Some(path) = self.undo_file.clone() else {
+            return;
+        };
+        let service = Arc::clone(self);
+        let written = tokio::task::spawn_blocking(move || {
+            let _file = service.undo_file_lock.lock();
+            let offer = if keep_offer {
+                service.state.lock().undo.clone()
+            } else {
+                None
+            };
+            #[cfg(test)]
+            service.hold_save();
+            save_offer(&path, offer.as_ref())
+        })
+        .await;
+        let failed = match written {
+            Ok(result) => result.err().map(|e| e.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = failed {
+            warn!("Library health could not save its undo of the last change ({why}).");
+        }
+    }
+
+    /// Holds the next save of the offer once it has read it: answers the receiver that hears it
+    /// is held, and the sender that lets it go on.
+    #[cfg(test)]
+    fn hold_next_save(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, heard) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.save_hold.lock() = Some(SaveHold {
+            reached,
+            release: released,
+        });
+        (heard, release)
+    }
+
+    #[cfg(test)]
+    fn hold_save(&self) {
+        let hold = self.save_hold.lock().take();
+        if let Some(hold) = hold {
+            let _ = hold.reached.send(());
+            let _ = hold.release.recv_timeout(std::time::Duration::from_secs(60));
+        }
     }
 
     /// Ends the run going now after the song it is on.
@@ -708,13 +1010,16 @@ impl LibraryHealthService {
         }
     }
 
-    async fn fix(self: Arc<Self>, run: Arc<HealthRun>, steps: Vec<FixStep>, check: Option<HealthCheck>) {
-        let mut done: Vec<FixStep> = Vec::new();
-        let mut unchanged: Vec<FixStep> = Vec::new();
-        let mut failed: Vec<(FixStep, String)> = Vec::new();
-        let mut rehearsed = false;
+    async fn fix(
+        self: Arc<Self>,
+        run: Arc<HealthRun>,
+        steps: Vec<FixStep>,
+        check: Option<HealthCheck>,
+        undo_of: Option<String>,
+        policy: LibraryActionPolicy,
+    ) {
+        let mut sorted = RunSorted::default();
         let mut stopped = false;
-        let mut kept_rated = 0;
         if let Some(keep) = &self.services.keep_marks {
             keep.begin_run();
         }
@@ -726,53 +1031,41 @@ impl LibraryHealthService {
                     break;
                 }
                 run.step(Some(step.title.clone()));
-                let answer = match self.send(&step, &run.user).await {
-                    Ok(answer) => answer,
-                    Err(e) => FixAnswer::new("failed", Some(&e.to_string())),
+                let stale = match undo_of.as_deref() {
+                    Some(run_id) => !self.still_to_undo(&step, run_id).await,
+                    None => false,
                 };
-                let kept = matches!(
-                    answer.detail.as_deref(),
-                    Some(keep_marks::RATED_SINCE | keep_marks::MARKS_UNREAD)
-                );
-                match answer.state.as_str() {
-                    "applied" => done.push(step),
-                    "rehearsed" => rehearsed = true,
-                    "skipped" if kept => {
-                        kept_rated += 1;
-                        unchanged.push(step);
+                let answer = if stale {
+                    FixAnswer {
+                        unchanged: true,
+                        ..FixAnswer::new("skipped", Some(NOTHING_TO_PUT_BACK))
                     }
-                    "skipped" if fixes::is_nothing_to_do(answer.detail.as_deref()) => unchanged.push(step),
-                    state => {
-                        let why = answer
-                            .detail
-                            .clone()
-                            .filter(|words| !words.is_empty())
-                            .unwrap_or_else(|| format!("the server said {state}"));
-                        failed.push((step, why));
+                } else {
+                    match self.send(&step, &run.user, &run.id, &policy).await {
+                        Ok(answer) => answer,
+                        Err(e) => FixAnswer::new("failed", Some(&e.to_string())),
                     }
-                }
+                };
+                sorted.sort(step, &answer);
                 run.one_done();
             }
         }
-        let mut notes = self.finish_moves(&run, &mut done, &mut failed).await;
-        if kept_rated > 0 {
+        let mut notes = self
+            .finish_moves(&run, &mut sorted.done, &mut sorted.failed)
+            .await;
+        if sorted.kept_rated > 0 {
             notes.insert(
                 0,
                 format!(
                     "Kept {} someone starred or rated since the preview, or whose marks could not be read.",
-                    words::count_text(kept_rated, "copy", "copies")
+                    words::count_text(sorted.kept_rated, "copy", "copies")
                 ),
             );
         }
-        let any_done = !done.is_empty();
-        let outcome = FixOutcome {
-            done,
-            unchanged,
-            failed,
-            rehearsed,
-            stopped,
-            notes,
-        };
+        let any_done = !sorted.done.is_empty();
+        // Songs a join gave the album's tags and that still show apart: not settled out of the report.
+        let still_apart = std::mem::take(&mut sorted.still_apart);
+        let outcome = sorted.outcome(stopped, notes);
         let now = self.clock.now();
         {
             let mut state = self.state.lock();
@@ -797,6 +1090,7 @@ impl LibraryHealthService {
                 let ids = state.settled.entry(check).or_default();
                 for step in outcome.done.iter().filter(|step| {
                     [actions::RETAG, actions::JOIN_ALBUM, actions::COVER].contains(&step.action.as_str())
+                        && !still_apart.contains(&step.id)
                 }) {
                     ids.insert(step.id.clone(), now);
                 }
@@ -813,6 +1107,13 @@ impl LibraryHealthService {
             if run.kind != "undo" && !undo.is_empty() {
                 state.undo = Some((run.user.clone(), undo, run.id.clone()));
             }
+        }
+        // The saved offer ends on what memory holds (this run's, or the older one when it had
+        // nothing to undo) while the run still reads as running, so no later run's start can
+        // remove the file before this save lands.
+        self.save_undo().await;
+        {
+            let _state = self.state.lock();
             let mut progress = run.progress.lock();
             progress.outcome = Some(outcome.clone());
             progress.state = if stopped { "stopped" } else { "done" }.to_string();
@@ -854,8 +1155,8 @@ impl LibraryHealthService {
         if !moved.is_empty() || !back.is_empty() {
             run.step(Some(keep_marks::CHECKING.to_string()));
         }
-        // Also puts back the playlist places of copies put back, and says what the carries left.
-        let (put_back, notes) = keep.finish_run(&moved, &back).await;
+        // Also waits for the playlist places of copies put back, and says what the carries left.
+        let (put_back, notes) = keep.finish_run(&moved).await;
         for (id, why) in put_back {
             if let Some(at) = done
                 .iter()
@@ -879,6 +1180,7 @@ impl LibraryHealthService {
         song_id: &str,
         user: &str,
         credential: Option<&SubsonicCredential>,
+        policy: &LibraryActionPolicy,
     ) -> DuplicateFixAnswer {
         let waiting = self
             .pending
@@ -898,7 +1200,8 @@ impl LibraryHealthService {
         let Some(found) = self.report(false).await else {
             return DuplicateFixAnswer::said(
                 LibraryActionState::Failed,
-                "Octo could not read your library from Navidrome.",
+                self.failure_words()
+                    .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string()),
             );
         };
         let Some(set) = found
@@ -912,7 +1215,7 @@ impl LibraryHealthService {
                 "Octo does not see another copy of this song.",
             );
         };
-        let can = self.abilities(user);
+        let can = self.abilities(policy);
         if !can.remove {
             return DuplicateFixAnswer::said(
                 LibraryActionState::Skipped,
@@ -966,6 +1269,7 @@ impl LibraryHealthService {
             title: title.clone(),
             copies: copies.clone(),
             steps,
+            policy: policy.clone(),
         });
         self.start_pending();
         DuplicateFixAnswer {
@@ -1004,6 +1308,7 @@ impl LibraryHealthService {
             taken
         };
         let user = taken[0].user.clone();
+        let policy = taken[0].policy.clone();
         let label = match taken.as_slice() {
             [one] => format!("Fixing the copies of {}", one.title),
             many => format!(
@@ -1013,7 +1318,7 @@ impl LibraryHealthService {
         };
         let steps: Vec<FixStep> = taken.iter().flat_map(|fix| fix.steps.clone()).collect();
         if self
-            .start_fix(&label, Some(HealthCheck::Duplicates), steps, &user)
+            .start_fix(&label, Some(HealthCheck::Duplicates), steps, &user, policy)
             .is_some()
         {
             // Another run started first: these wait for its end.
@@ -1077,16 +1382,39 @@ impl LibraryHealthService {
     }
 
     /// One step: the test seam when set, else the same service the app's libraryAction uses.
-    async fn send(&self, step: &FixStep, user: &str) -> anyhow::Result<FixAnswer> {
+    async fn send(
+        &self,
+        step: &FixStep,
+        user: &str,
+        run_id: &str,
+        policy: &LibraryActionPolicy,
+    ) -> anyhow::Result<FixAnswer> {
         let seam = self.seams.lock().send.clone();
         match seam {
             Some(send) => send(step.clone(), user.to_string()).await,
-            None => self.send_through_services(step, user).await,
+            None => self.send_in_run(step, user, Some(run_id), policy).await,
         }
     }
 
     /// One step, through the same service the app's libraryAction uses.
-    pub async fn send_through_services(&self, step: &FixStep, user: &str) -> anyhow::Result<FixAnswer> {
+    pub async fn send_through_services(
+        &self,
+        step: &FixStep,
+        user: &str,
+        policy: &LibraryActionPolicy,
+    ) -> anyhow::Result<FixAnswer> {
+        self.send_in_run(step, user, None, policy).await
+    }
+
+    /// [`Self::send_through_services`], for a step of the run `run_id`: its tag edits carry the
+    /// run's id, so the run's Undo the last change undoes only the run's own edits.
+    async fn send_in_run(
+        &self,
+        step: &FixStep,
+        user: &str,
+        run_id: Option<&str>,
+        policy: &LibraryActionPolicy,
+    ) -> anyhow::Result<FixAnswer> {
         if step.action == actions::MOVE_SOUND || step.action == actions::MOVE_BACK {
             let Some(keep) = &self.services.keep_marks else {
                 return Ok(FixAnswer::new(
@@ -1095,10 +1423,16 @@ impl LibraryHealthService {
                 ));
             };
             return Ok(if step.action == actions::MOVE_SOUND {
-                keep.move_sound(&step.id, step.param("from").unwrap_or(""), user, &step.params())
-                    .await
+                keep.move_sound(
+                    &step.id,
+                    step.param("from").unwrap_or(""),
+                    user,
+                    &step.params(),
+                    policy,
+                )
+                .await
             } else {
-                keep.move_back(&step.id, user).await
+                keep.move_back(&step.id, user, policy).await
             });
         }
         if step.action == actions::REMOVE {
@@ -1120,14 +1454,24 @@ impl LibraryHealthService {
             if only_unrated && let Some(why) = marks.as_deref().and_then(keep_marks::kept_because) {
                 return Ok(FixAnswer::new("skipped", Some(why)));
             }
-            let mut request = LibraryActionRequest::new(LibraryAction::Delete, step.id.clone(), user);
+            let mut request =
+                LibraryActionRequest::new(LibraryAction::Delete, step.id.clone(), user, policy.clone());
             request.only_a_copy = copy;
             let outcome = executor.apply(request).await?;
             // The executor never asks for a scan itself; the run's one scan covers it.
             if outcome.state == LibraryActionState::Applied {
                 self.rescan.soon();
                 if let (Some(keep), Some(into), Some(marks)) = (keep, into, marks.as_deref()) {
-                    keep.carry(&step.id, &step.title, into, marks).await;
+                    // The carry's undo goes in the removed copy's trash note.
+                    keep.carry(
+                        &step.id,
+                        &step.title,
+                        into,
+                        marks,
+                        outcome.quarantine_path.as_deref(),
+                        policy,
+                    )
+                    .await;
                 }
             }
             let state = match outcome.state {
@@ -1137,10 +1481,7 @@ impl LibraryHealthService {
                 LibraryActionState::Unresolved => "unresolved",
                 _ => "failed",
             };
-            return Ok(FixAnswer {
-                state: state.to_string(),
-                detail: outcome.detail,
-            });
+            return Ok(FixAnswer::new(state, outcome.detail.as_deref()));
         }
         let Some(edits) = &self.services.edits else {
             return Ok(FixAnswer::new(
@@ -1161,33 +1502,89 @@ impl LibraryHealthService {
                         (tag, Some(value))
                     })
                     .collect();
-                edits
-                    .retag_unchanged(&step.id, user, changes, expected_stamp.as_deref())
-                    .await
+                match run_id {
+                    Some(run_id) => {
+                        edits
+                            .retag_in_run(&step.id, user, changes, expected_stamp.as_deref(), run_id, policy)
+                            .await
+                    }
+                    None => {
+                        edits
+                            .retag_unchanged(&step.id, user, changes, expected_stamp.as_deref(), policy)
+                            .await
+                    }
+                }
             }
             actions::JOIN_ALBUM => {
-                edits
-                    .join_album(&step.id, step.param("like").unwrap_or(""), user)
-                    .await
-            }
-            actions::COVER => edits.add_cover(&step.id, user, false).await,
-            actions::UNDO => edits.undo(&step.id, user).await,
-            actions::RESTORE => {
-                let restored = edits.restore(&step.id, user).await;
-                // A copy back again takes off the copy that stayed what its removal put there.
-                if restored.state == "applied"
-                    && let Some(keep) = &self.services.keep_marks
-                {
-                    keep.uncarry(&step.id, &step.title).await;
+                // The page reads what a join says of the albums, so it asks for the join by tags.
+                let like = step.param("like").unwrap_or("");
+                match run_id {
+                    Some(run_id) => {
+                        edits
+                            .join_album_in_run(&step.id, like, user, true, run_id, policy)
+                            .await
+                    }
+                    None => edits.join_album(&step.id, like, user, true, policy).await,
                 }
-                restored
             }
+            actions::COVER => match run_id {
+                Some(run_id) => edits.add_cover_in_run(&step.id, user, run_id, policy).await,
+                None => edits.add_cover(&step.id, user, false, policy).await,
+            },
+            actions::UNDO => edits.undo(&step.id, user, policy).await,
+            // A copy back again takes off the copy that stayed what its removal put there: the
+            // restore hands the removed copy's trash note to keep-marks, from every route.
+            actions::RESTORE => edits.restore(&step.id, user, policy).await,
             other => LibraryEditOutcome::new("failed", format!("Unknown change \"{other}\".")),
         };
         Ok(FixAnswer {
             state: result.state,
             detail: result.detail,
+            unchanged: result.unchanged,
+            merges: result.merges,
+            merge_reason: result.merge_reason,
         })
+    }
+
+    /// The split albums of the last finished check whose songs are in two or more Navidrome
+    /// libraries, so they cannot become one album there: each with every song's id. Songs fixed
+    /// here since are left out, as the page leaves them out. Never starts a check or waits for one;
+    /// None until one has finished. At most [`MAX_SPLIT_NOTES`].
+    pub fn split_notes(&self) -> Option<Vec<SplitNote>> {
+        let found = {
+            let state = self.state.lock();
+            let known = state.checked.as_ref()?;
+            HealthSnapshot {
+                report: HealthReport {
+                    checked: known.report.checked,
+                    duplicates: Vec::new(),
+                    split_albums: known.report.split_albums.clone(),
+                    no_length: Vec::new(),
+                    missing: Default::default(),
+                },
+                songs: Vec::new(),
+                fields: Arc::clone(&known.fields),
+                read_utc: known.read_utc,
+            }
+        };
+        let settled = self.settled(&found);
+        Some(
+            settled
+                .report
+                .split_albums
+                .iter()
+                .filter(|album| cross_library(album))
+                .take(MAX_SPLIT_NOTES)
+                .map(|album| SplitNote {
+                    songs: album
+                        .parts
+                        .iter()
+                        .flat_map(|part| part.songs.iter().map(|song| song.id.clone()))
+                        .collect(),
+                    reason: SPLIT_NOTE_CROSS_LIBRARY.to_string(),
+                })
+                .collect(),
+        )
     }
 
     /// A read of the library a little after Navidrome's scan, so the page catches up by itself.
@@ -1219,10 +1616,11 @@ impl DuplicateFixer for HealthDuplicateFixer {
         navidrome_id: &'a str,
         user: &'a str,
         credential: Option<&'a SubsonicCredential>,
+        policy: &'a LibraryActionPolicy,
     ) -> BoxFuture<'a, DuplicateFixAnswer> {
         Box::pin(async move {
             match self.0.upgrade() {
-                Some(health) => health.fix_copies_of(navidrome_id, user, credential).await,
+                Some(health) => health.fix_copies_of(navidrome_id, user, credential, policy).await,
                 None => DuplicateFixAnswer::said(
                     LibraryActionState::Skipped,
                     "This server cannot fix duplicates.",
@@ -1266,5 +1664,44 @@ impl Drop for CheckDone<'_> {
 }
 
 #[cfg(test)]
+impl LibraryHealthService {
+    /// The policy a music app's request for `user` has, over the settings as they are now.
+    pub(crate) fn app_policy(&self, user: &str) -> LibraryActionPolicy {
+        LibraryActionPolicy::for_run(
+            &crate::services::library::library_action_policy::RunCaller::App {
+                user: Some(user.to_string()),
+            },
+            &self.settings.current().library_actions,
+        )
+    }
+
+    pub(crate) fn app_abilities(&self, user: &str) -> HealthAbilities {
+        self.abilities(&self.app_policy(user))
+    }
+
+    pub(crate) fn app_start_fix(
+        self: &Arc<Self>,
+        label: &str,
+        check: Option<HealthCheck>,
+        steps: Vec<FixStep>,
+        user: &str,
+    ) -> Option<Arc<HealthRun>> {
+        self.start_fix(label, check, steps, user, self.app_policy(user))
+    }
+
+    pub(crate) fn app_start_undo(self: &Arc<Self>, user: &str) -> Option<String> {
+        self.start_undo(user, self.app_policy(user))
+    }
+}
+
+#[cfg(test)]
 #[path = "library_health_server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "library_health_split_notes_tests.rs"]
+mod split_notes_tests;
+
+#[cfg(test)]
+#[path = "library_health_undo_file_tests.rs"]
+mod undo_file_tests;

@@ -12,11 +12,13 @@
 //! from its few open endpoints. The endpoints that read files also need a Navidrome admin's own
 //! sign-in, never the recovery code ([`plumbing::BrowseUser`]).
 
+pub mod acoustid;
 pub mod activity;
 pub mod ambient;
 pub mod animated_art;
 pub mod browse;
 pub mod charts;
+pub mod connection_checks;
 pub mod cover_upgrade;
 pub mod downloads;
 pub mod explicit_backfill;
@@ -29,14 +31,18 @@ pub mod lastfm;
 pub mod layout;
 pub mod library_actions;
 pub mod listening;
+pub mod logs;
 pub mod lyrics_admin;
 pub mod plumbing;
 pub mod prefetch;
 pub mod radio_admin;
 pub mod raw_config;
 pub mod request_binding;
+pub mod run_caller;
 pub mod secrets;
 pub mod settings;
+pub mod settings_file;
+pub mod song_versions;
 pub mod soulseek_sharing;
 pub mod spotiflac;
 pub mod system;
@@ -90,12 +96,23 @@ pub fn admin_controller_routes() -> RouteSet {
             delete(lastfm::lift_artist_ban),
         )
         // Discovery, the library chain, the browse sign-in and the files.
+        // The AcoustID account.
+        .route(
+            "/api/admin/acoustid/link",
+            get(acoustid::get_link).post(acoustid::connect),
+        )
+        .route("/api/admin/acoustid/link/cancel", post(acoustid::cancel))
+        .route("/api/admin/acoustid/link/disconnect", post(acoustid::disconnect))
+        .route("/api/admin/acoustid/link/clear", post(acoustid::clear))
         .route("/api/admin/discover-servers", get(system::discover_servers))
         .route("/api/admin/library-status", get(system::library_status))
         .route("/api/admin/browse/auth", post(browse::browse_auth))
         .route("/api/admin/auth/recovery", post(browse::recovery_sign_in))
         .route("/api/admin/browse", get(browse::browse))
-        .route("/api/admin/test-notification", post(system::test_notification))
+        .route(
+            "/api/admin/test-notification",
+            post(connection_checks::test_notification),
+        )
         .route("/api/admin/browse/session", get(browse::browse_session))
         .route("/api/admin/browse/signout", post(browse::browse_sign_out))
         .route("/api/admin/downloads", get(system::downloads))
@@ -111,9 +128,19 @@ pub fn admin_controller_routes() -> RouteSet {
             "/api/admin/raw-config",
             get(raw_config::get_raw_config).put(raw_config::put_raw_config),
         )
+        .route(
+            "/api/admin/settings-file",
+            get(settings_file::get_settings_file).put(settings_file::put_settings_file),
+        )
+        .route(
+            "/api/admin/settings-file/unpin",
+            post(settings_file::unpin_settings_file),
+        )
         .route("/api/admin/config-sources", get(raw_config::get_config_sources))
         // Status and process control.
         .route("/api/admin/status", get(system::get_status))
+        .route("/api/admin/logs", get(logs::get_logs))
+        .route("/api/admin/logs/for-issue", get(logs::get_for_issue))
         .route("/api/admin/charts", get(charts::get_charts))
         .route(
             "/api/admin/charts/listeners",
@@ -127,6 +154,11 @@ pub fn admin_controller_routes() -> RouteSet {
             get(system::get_deezer_cache).delete(system::clear_deezer_cache),
         )
         .route("/api/admin/deezer/requests", get(system::get_deezer_requests))
+        .route(
+            "/api/admin/navidrome/test",
+            post(connection_checks::test_navidrome),
+        )
+        .route("/api/admin/soulseek/test", post(connection_checks::test_soulseek))
         .route("/api/admin/spotiflac/test", post(spotiflac::test_spotiflac))
         .route("/api/admin/spotiflac/status", get(spotiflac::spotiflac_status))
         .route("/api/admin/spotiflac/assist", get(spotiflac::assist_state))
@@ -156,8 +188,8 @@ pub fn routes() -> RouteSet {
 
 /// The library and job routes: the library actions, questions and checks, Recently removed,
 /// Library health, the Better quality page, genre normalization, the cover upgrade, the
-/// explicit marking, the lyrics tools, the update card, the download log and Find songs, the
-/// Sharing card, and Sounds alike and radio outcomes.
+/// explicit marking, the lyrics tools, the update card, the download log and Find songs, Try
+/// another version, the Sharing card, and Sounds alike and radio outcomes.
 pub fn library_and_job_routes() -> RouteSet {
     RouteSet::new()
         .merge(library_actions::routes())
@@ -172,6 +204,7 @@ pub fn library_and_job_routes() -> RouteSet {
         .merge(lyrics_admin::routes())
         .merge(update::routes())
         .merge(downloads::routes())
+        .merge(song_versions::routes())
         .merge(soulseek_sharing::routes())
         .merge(radio_admin::routes())
         .merge(prefetch::routes())
@@ -199,6 +232,10 @@ mod admin_contract_tests;
 mod health_tags_tests;
 
 #[cfg(test)]
+#[path = "health_split_tests.rs"]
+mod health_split_tests;
+
+#[cfg(test)]
 #[path = "library_action_allow_download_tests.rs"]
 mod library_action_allow_download_tests;
 
@@ -211,8 +248,20 @@ mod lastfm_admin_tests;
 mod admin_sign_in_tests;
 
 #[cfg(test)]
+#[path = "app_address_tests.rs"]
+mod app_address_tests;
+
+#[cfg(test)]
 #[path = "admin_secret_tests.rs"]
 mod admin_secret_tests;
+
+#[cfg(test)]
+#[path = "recovery_session_tests.rs"]
+mod recovery_session_tests;
+
+#[cfg(test)]
+#[path = "mornye_row_tests.rs"]
+mod mornye_row_tests;
 
 #[cfg(test)]
 #[path = "admin_downloads_tests.rs"]
@@ -229,3 +278,14 @@ mod download_checks_tests;
 #[cfg(test)]
 #[path = "held_downloads_tests.rs"]
 mod held_downloads_tests;
+
+#[cfg(test)]
+#[path = "settings_file_tests.rs"]
+mod settings_file_tests;
+
+#[cfg(test)]
+#[path = "status_setup_tests.rs"]
+mod status_setup_tests;
+
+#[cfg(test)]
+pub(crate) mod contract_fixtures;

@@ -407,6 +407,7 @@ fn judged<'a>(
         rejected: None,
         remembers_rejections: false,
         artist,
+        scope: None,
     }
 }
 
@@ -718,7 +719,7 @@ async fn a_look_searches_every_source_that_is_on_and_orders_the_copies() {
     });
 
     let started = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look");
     let done = finder.wait(&started.id, TEN).await.expect("the look");
@@ -744,7 +745,7 @@ async fn deezers_copy_leads_the_first_choices() {
     });
 
     let started = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look");
     let done = finder.wait(&started.id, TEN).await.expect("the look");
@@ -819,7 +820,7 @@ async fn a_source_that_fails_says_so_and_the_other_still_answers() {
     });
 
     let id = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look")
         .id;
@@ -857,7 +858,7 @@ async fn with_every_source_off_a_look_fails_at_once_and_says_why() {
     });
 
     let look = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look");
 
@@ -897,7 +898,7 @@ async fn find_songs_counts_slskd_by_its_link_as_better_quality_does() {
             })
         });
         let look = finder
-            .start("id", "alice", &CancellationToken::new())
+            .app_start("id", "alice", &CancellationToken::new())
             .await
             .expect("a look");
         // The Soulseek row, and its text.
@@ -963,15 +964,15 @@ async fn a_pick_goes_to_fetch_with_the_copy_at_that_place() {
         s.fetch = fetching(fetched.clone());
     });
     let id = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look")
         .id;
     let look = finder.wait(&id, TEN).await.expect("the look");
 
-    assert_eq!(finder.pick_at(&look.id, 5, "alice").await.state, "skipped");
-    assert_eq!(finder.pick_at(&look.id, 1, "bob").await.state, "skipped");
-    assert_eq!(finder.pick_at(&look.id, 1, "alice").await.state, "queued");
+    assert_eq!(finder.app_pick_at(&look.id, 5, "alice").await.state, "skipped");
+    assert_eq!(finder.app_pick_at(&look.id, 1, "bob").await.state, "skipped");
+    assert_eq!(finder.app_pick_at(&look.id, 1, "alice").await.state, "queued");
     assert_eq!(
         fetched
             .lock()
@@ -1006,7 +1007,7 @@ async fn a_pick_waits_for_the_search_to_end_and_a_copy_keeps_its_id_and_order_wh
         s.fetch = fetching(fetched.clone());
     });
     let id = finder
-        .start("id", "alice", &CancellationToken::new())
+        .app_start("id", "alice", &CancellationToken::new())
         .await
         .expect("a look")
         .id;
@@ -1023,11 +1024,14 @@ async fn a_pick_waits_for_the_search_to_end_and_a_copy_keeps_its_id_and_order_wh
     assert_eq!(files(&early.copies), ["two.flac", "other.flac"]);
     assert_ne!(early.copies[0].id, early.copies[1].id);
     assert_eq!(
-        finder.pick_at(&id, 0, "alice").await.detail,
+        finder.app_pick_at(&id, 0, "alice").await.detail,
         SongFinder::STILL_SEARCHING_TEXT
     );
     assert_eq!(
-        finder.pick_by_id(&id, &early.copies[1].id, "alice").await.detail,
+        finder
+            .app_pick_by_id(&id, &early.copies[1].id, "alice")
+            .await
+            .detail,
         SongFinder::STILL_SEARCHING_TEXT
     );
     assert!(fetched.lock().is_none());
@@ -1042,7 +1046,10 @@ async fn a_pick_waits_for_the_search_to_end_and_a_copy_keeps_its_id_and_order_wh
         done.copies[1..].iter().map(|c| c.id.clone()).collect::<Vec<_>>()
     );
     assert_eq!(
-        finder.pick_by_id(&id, &early.copies[1].id, "alice").await.state,
+        finder
+            .app_pick_by_id(&id, &early.copies[1].id, "alice")
+            .await
+            .state,
         "queued"
     );
     assert_eq!(
@@ -1054,7 +1061,7 @@ async fn a_pick_waits_for_the_search_to_end_and_a_copy_keeps_its_id_and_order_wh
         Some("other.flac")
     );
     assert_eq!(
-        finder.pick_by_id(&id, "c99", "alice").await.detail,
+        finder.app_pick_by_id(&id, "c99", "alice").await.detail,
         "That copy is not on the list."
     );
 }
@@ -1243,6 +1250,7 @@ fn a_pick_waiting_in_the_upgrade_queue_outlives_a_restart() {
         }],
         "alice",
         "find",
+        None,
     );
     assert!(
         !std::fs::read_to_string(&path)
@@ -1283,6 +1291,7 @@ pub(crate) fn upgrade_worker(
         soulseek_offline: Arc::new(|| async { false }.boxed()),
         mornye_hold_over: Arc::new(|_| async { false }.boxed()),
         source_name: Arc::new(|| "Soulseek".to_string()),
+        acoust_id_on: Arc::new(|| true),
     };
     Arc::new(UpgradeWorker::with_seams(queue.clone(), seams, tracker, None, None).with_picks(Some(picks)))
 }
@@ -1312,6 +1321,7 @@ async fn an_upgrade_with_a_pick_fetches_only_that_copy_and_logs_the_verdict() {
         }],
         "alice",
         "find",
+        None,
     );
     let asked: Arc<Mutex<Option<Option<DownloadSource>>>> = Arc::default();
     let taken: Arc<Mutex<Option<Arc<PickedCopy>>>> = Arc::default();
@@ -1361,6 +1371,126 @@ async fn an_upgrade_with_a_pick_fetches_only_that_copy_and_logs_the_verdict() {
             "The replacement was the wrong recording, so nothing changed."
         )),
         "The copy you picked did not replace yours: it was the wrong recording. Your copy was kept."
+    );
+}
+
+/// An upgrade whose replacement is queued and whose job then reads `outcome`, with nothing landed:
+/// the replacement's row as it stands once the job ends.
+async fn upgrade_row_after(
+    outcome: LibraryActionOutcome,
+) -> crate::services::common::acquisition_tracker::AcquisitionSnapshot {
+    let queue = Arc::new(UpgradeQueue::new());
+    let tracker = new_tracker();
+    queue.add(
+        vec![UpgradeAsk {
+            title: Some("Sexy Boy".into()),
+            artist: Some("Air".into()),
+            suffix: Some("mp3".into()),
+            ..UpgradeAsk::new("nd-1")
+        }],
+        "alice",
+        "find",
+        None,
+    );
+    let worker = upgrade_worker(
+        &queue,
+        Some(tracker.clone()),
+        Arc::new(DownloadPicks::default()),
+        move |request| {
+            (request.on_replacement_queued.as_ref().expect("a follower"))("soulseek", "ext1");
+            outcome.clone()
+        },
+    );
+
+    worker.tick(&CancellationToken::new()).await;
+    worker.drain().await;
+
+    tracker.detail("soulseek:ext1", Some("alice")).expect("the row")
+}
+
+/// An upgrade waiting for Soulseek leaves its replacement's row open with that line, never failed.
+#[tokio::test]
+async fn an_upgrade_waiting_for_soulseek_leaves_its_row_open_with_that_line() {
+    let row = upgrade_row_after(LibraryActionOutcome {
+        code: Some(LibraryActionCodes::SOULSEEK_OFFLINE.to_string()),
+        ..LibraryActionOutcome::new(LibraryActionState::Failed, Some("offline".into()))
+    })
+    .await;
+
+    assert_ne!(row.state, AcquisitionState::Failed, "{row:?}");
+    assert_eq!(row.note.as_deref(), Some("Waiting for Soulseek"));
+}
+
+/// An upgrade that found nothing fails its replacement's row with the verdict's words.
+#[tokio::test]
+async fn an_upgrade_that_found_nothing_fails_its_row_with_the_verdict() {
+    let row = upgrade_row_after(LibraryActionOutcome {
+        code: Some(LibraryActionCodes::NO_REPLACEMENT.to_string()),
+        ..LibraryActionOutcome::new(LibraryActionState::Failed, Some("nothing".into()))
+    })
+    .await;
+
+    assert_eq!(row.state, AcquisitionState::Failed, "{row:?}");
+    assert_eq!(
+        row.error.as_deref(),
+        Some("No lossless copy of this song on Soulseek right now. Your copy is unchanged.")
+    );
+}
+
+/// An upgrade of Alice's copy fetches a song Bob's heart is fetching too: the upgrade's verdict ends
+/// Alice's want of the replacement's row, never Bob's.
+#[tokio::test]
+async fn an_upgrades_verdict_ends_its_own_persons_want_and_no_one_elses() {
+    let queue = Arc::new(UpgradeQueue::new());
+    let tracker = new_tracker();
+    queue.add(
+        vec![UpgradeAsk {
+            title: Some("Sexy Boy".into()),
+            artist: Some("Air".into()),
+            suffix: Some("mp3".into()),
+            ..UpgradeAsk::new("nd-1")
+        }],
+        "alice",
+        "find",
+        None,
+    );
+    let worker = {
+        let tracker = tracker.clone();
+        upgrade_worker(
+            &queue,
+            Some(tracker.clone()),
+            Arc::new(DownloadPicks::default()),
+            move |request| {
+                tracker.begin(
+                    "soulseek",
+                    "ext1",
+                    None,
+                    Some("bob"),
+                    Some("Air"),
+                    Some("Sexy Boy"),
+                    None,
+                );
+                (request.on_replacement_queued.as_ref().expect("a follower"))("soulseek", "ext1");
+                LibraryActionOutcome {
+                    code: Some(LibraryActionCodes::NO_REPLACEMENT.to_string()),
+                    ..LibraryActionOutcome::new(LibraryActionState::Failed, Some("nothing".into()))
+                }
+            },
+        )
+    };
+
+    worker.tick(&CancellationToken::new()).await;
+    worker.drain().await;
+
+    assert_eq!(
+        tracker.open_wants("soulseek", "ext1"),
+        ["bob"],
+        "Alice's want ended; Bob's did not"
+    );
+    assert_ne!(
+        tracker.state_of("soulseek", "ext1"),
+        Some(AcquisitionState::Failed),
+        "Bob's heart still fetches it"
     );
 }
 

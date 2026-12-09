@@ -3,10 +3,9 @@
 //! song path resolver.
 //!
 //! Session-gated, because these list filenames and usernames. Every /api/admin endpoint sits
-//! behind the dashboard sign-in, and the rule for anything that changes library files on demand
-//! is: a Navidrome admin's own sign-in (never the recovery code), acting as that person, who must
-//! pass the same gates as in the apps (library actions on, on the allowed list, dry run only
-//! rehearses). Nothing here ever deletes a quarantined file; the retention sweep alone does.
+//! behind the dashboard sign-in. The page shows the Library actions settings as they are stored,
+//! and the scans and sweeps it starts run unattended, so each keeps every Library actions gate.
+//! Nothing here ever deletes a quarantined file; the retention sweep alone does.
 
 use std::path::Path;
 
@@ -14,6 +13,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
+use octo_core::common::dotnet::is_blank;
 use serde_json::{Value, json};
 
 use serde::Deserialize;
@@ -24,7 +24,9 @@ use super::request_binding::{
 };
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
+use crate::services::common::shown_names::shown_one;
 use crate::services::library::library_action_journal::action_name;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::navidrome_song_path_resolver::PathSource;
 use crate::services::library::notice_queue::NamedEnum;
 
@@ -85,6 +87,10 @@ async fn get_library_actions(State(state): State<AppState>, request: Request) ->
         return browse.finish(sign_in());
     }
     let settings = state.settings.current().library_actions.clone();
+    let display = LibraryActionPolicy::for_run(&RunCaller::Display, &settings);
+    let shown = display
+        .shown()
+        .expect("a Display policy always shows the stored values");
     let entries: Vec<Value> = state
         .library_action_journal
         .recent(200)
@@ -100,6 +106,8 @@ async fn get_library_actions(State(state): State<AppState>, request: Request) ->
                 "state": entry.state.name(),
                 "detail": entry.detail,
                 "dryRun": entry.dry_run,
+                // "dashboard" for a run a dashboard admin started, null for the apps' own.
+                "via": entry.via,
                 "sourcePath": entry.source_path,
                 "quarantinePath": entry.quarantine_path,
                 "resolution": entry.resolution.map(path_source_name),
@@ -112,10 +120,10 @@ async fn get_library_actions(State(state): State<AppState>, request: Request) ->
         })
         .collect();
     browse.finish(ok(&json!({
-        "enabled": settings.enabled,
-        "dryRun": settings.dry_run,
+        "enabled": shown.on,
+        "dryRun": shown.rehearsal,
         "hasAdminIdentity": state.navidrome_identity.has_admin_identity(),
-        "allowedUsers": settings.allowed_users,
+        "allowedUsers": shown.people,
         "quarantine": path_combine(
             &state.navidrome_song_path_resolver.music_root(),
             &settings.effective_quarantine_directory()
@@ -195,14 +203,27 @@ async fn get_notices(State(state): State<AppState>, request: Request) -> Respons
     if !browse.signed_in() {
         return browse.finish(sign_in());
     }
+    let settings = state.settings.current();
     let entries: Vec<Value> = state
         .notice_queue
         .recent(200)
         .iter()
         .map(|entry| {
+            // Who asked for a download shows only as Show who asked shows them; a question's
+            // person for anything else (a library check's keeper, the allowlist asked because
+            // nobody on it asked, Duplicates) always shows. `nameHidden` marks a name held back.
+            let (username, name_hidden) = if entry.names_who_asked() {
+                match shown_one(&settings, Some(entry.username.as_str())) {
+                    Some(name) => (name, false),
+                    None => (String::new(), !is_blank(&entry.username)),
+                }
+            } else {
+                (entry.username.clone(), false)
+            };
             let mut json = json!({
                 "kind": entry.kind.name(),
-                "username": entry.username,
+                "username": username,
+                "nameHidden": name_hidden,
                 "artist": entry.artist,
                 "title": entry.title,
                 "album": entry.album,
@@ -250,10 +271,11 @@ async fn get_notices(State(state): State<AppState>, request: Request) -> Respons
 /// guard is enough; the walk runs in the background and the result shows with the questions.
 async fn scan_duplicates(State(state): State<AppState>) -> Response {
     let settings = state.settings.current().library_actions.clone();
-    if !settings.enabled || !settings.duplicates_enabled {
+    let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+    if !policy.on() || !settings.duplicates_enabled {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on library actions and the Duplicates playlist first.",
+            "Turn on library actions and the Duplicates playlist, and save, first.",
         );
     }
     if !state.navidrome_identity.has_admin_identity() {
@@ -326,10 +348,11 @@ async fn get_review_sweep(State(state): State<AppState>) -> Response {
 
 async fn start_review_sweep(State(state): State<AppState>) -> Response {
     let settings = state.settings.current().library_actions.clone();
-    if !settings.enabled || !settings.review_enabled || settings.effective_review_sweep_per_hour() == 0 {
+    let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+    if !policy.on() || !settings.review_enabled || settings.effective_review_sweep_per_hour() == 0 {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on library actions and Review, and set how many songs an hour to check, first.",
+            "Turn on library actions and Review, set how many songs an hour to check, and save, first.",
         );
     }
     state.library_review_sweep_worker.set_paused(false);
@@ -352,10 +375,11 @@ async fn reset_review_sweep(State(state): State<AppState>) -> Response {
 /// stay answered.
 async fn recheck_octo_downloads(State(state): State<AppState>) -> Response {
     let settings = state.settings.current().library_actions.clone();
-    if !settings.enabled || !settings.review_enabled {
+    let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+    if !policy.on() || !settings.review_enabled {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on library actions and Review first.",
+            "Turn on library actions and Review, and save, first.",
         );
     }
     let files = state.library_review_sweep_worker.recheck_octo().await;
@@ -392,18 +416,18 @@ async fn get_youtube_check(State(state): State<AppState>) -> Response {
 async fn start_youtube_check(State(state): State<AppState>) -> Response {
     let current = state.settings.current();
     let settings = &current.library_actions;
-    let keeper = crate::services::library::LibraryReviewSweepWorker::keeper(
-        settings,
-        current.subsonic.admin_username.as_deref(),
-    );
-    if !settings.enabled
+    let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, settings);
+    let keeper = policy
+        .roster()
+        .and_then(|roster| roster.keeper(current.subsonic.admin_username.as_deref()));
+    if !policy.on()
         || !settings.review_enabled
         || settings.effective_youtube_check_per_hour() == 0
         || keeper.is_none()
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "Turn on library actions and Review, set how many songs an hour to check, and put someone on the allowed list, first.",
+            "Turn on library actions and Review, set how many songs an hour to check, put someone on the allowed list, and save, first.",
         );
     }
     state.library_youtube_check.start();
@@ -428,10 +452,13 @@ async fn get_quality_upgrade(State(state): State<AppState>) -> Response {
     ok(&json!({
         "perWeek": s.per_week,
         "off": s.off,
+        "offTab": s.off_tab,
         "lastRunUtc": utc_opt(&s.last_run_utc),
         "lastOutcome": s.last_outcome,
         "nextDueUtc": utc_opt(&s.next_due_utc),
+        "reason": s.reason,
         "tried": s.tried,
+        "rehearsing": s.rehearsing,
     }))
 }
 

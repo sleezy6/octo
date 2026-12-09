@@ -863,7 +863,7 @@ async fn check_last_fm_down_is_unreachable_not_invalid() {
     );
     assert_eq!(
         check.message.as_deref(),
-        Some("Last.fm could not be reached: HTTP 503")
+        Some("Last.fm had an error. Try again in a while.")
     );
 }
 
@@ -1123,4 +1123,80 @@ async fn the_dashboard_shows_where_a_listeners_loves_stand() {
     assert!(!shown.loving);
     let last = shown.last.expect("the last love is shown");
     assert_eq!((last.title.as_str(), last.loved), ("Near Dark", false));
+}
+
+/// From 2026-12-01 Last.fm loves a track only for a key whose owner has Last.fm Pro, and refuses
+/// any other with error 33. One refused love stops loves for everyone: nothing more is sent, the
+/// dashboard says why, and a listener's favorites are not read to be loved. The first try after
+/// the wait goes; once Last.fm takes it, the favorites are loved again, since the hearts given
+/// meanwhile reached it as nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_love_refused_for_the_key_stops_loves_until_a_later_try_goes() {
+    let f = Fixture::new().await;
+    let favorites = || async { Some(vec![("Burial".to_string(), "Archangel".to_string())]) };
+    let settled = |f: &Fixture| {
+        let service = Arc::clone(&f.service);
+        move || !service.favorites_unloved("alice") && service.loves.syncing.lock().is_empty()
+    };
+    let loves = |f: &Fixture| {
+        f.service
+            .users(Vec::<String>::new())
+            .into_iter()
+            .find(|row| row.user == "alice")
+            .and_then(|row| row.loves)
+            .expect("alice's loves are shown")
+    };
+    f.service.love_favorites_once("alice", favorites());
+    until(settled(&f)).await;
+    assert_eq!(f.last_fm.calls_to("track.love").len(), 1);
+
+    f.last_fm.fail_next(33);
+    f.service.love("alice", "Burial", "Near Dark", true);
+    let service = Arc::clone(&f.service);
+    until(move || service.loves_refused().is_some()).await;
+    assert_eq!(
+        f.last_fm.calls_to("track.love").len(),
+        2,
+        "the refused one was sent"
+    );
+    f.service.love("alice", "Bladee", "Be Nice 2 Me", true);
+    f.service.love("alice", "Burial", "Near Dark", false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(f.last_fm.calls().len(), 2, "nothing more goes while refused");
+    assert!(!f.service.favorites_unloved("alice"), "favorites wait too");
+    let shown = loves(&f);
+    assert!(
+        shown
+            .refused
+            .as_deref()
+            .is_some_and(|why| why.contains("Last.fm Pro")),
+        "{shown:?}"
+    );
+    assert!(!shown.favorites_loved);
+
+    // Past the wait, the favorites are tried again; Last.fm takes them now.
+    *f.service.loves.refused.lock() = Some((Utc::now() - TimeDelta::hours(7), 33));
+    assert!(f.service.favorites_unloved("alice"));
+    f.service.love_favorites_once("alice", favorites());
+    until(settled(&f)).await;
+    assert_eq!(f.last_fm.calls_to("track.love").len(), 3);
+    assert_eq!(*f.service.loves.refused.lock(), None);
+    let shown = loves(&f);
+    assert_eq!(shown.refused, None);
+    assert!(shown.favorites_loved);
+}
+
+/// A refusal of one song (an unknown track, error 6) is that song's alone: loves go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_love_refused_for_one_song_leaves_the_others_going() {
+    let f = Fixture::new().await;
+    f.last_fm.fail_next(6);
+    f.service.love("alice", "Nobody", "Nothing", true);
+    let last_fm = Arc::clone(&f.last_fm);
+    until(move || last_fm.calls_to("track.love").len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.service.loves_refused(), None);
+    f.service.love("alice", "Burial", "Archangel", true);
+    let last_fm = Arc::clone(&f.last_fm);
+    until(move || last_fm.calls_to("track.love").len() == 2).await;
 }

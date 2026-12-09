@@ -1,14 +1,32 @@
 // Octo admin UI. Vanilla JS, no build step.
 
+// ── Errors
+// What a person reads when a call to Octo fails. A failed call becomes words a person can act on,
+// never engine text: the server's own sentence when it is fit to read, otherwise one fixed
+// sentence from the call site that says what failed and what to try.
+const NO_ANSWER = "Octo didn't answer. If it's restarting, wait a moment and try again.";
+
+// Text only an engine says: an HTTP status, a stack trace, a library or file-system message, a
+// bare number, or a JSON or markup body.
+const ENGINE_TEXT = /\bHTTP\s*\d{3}\b|^\d{3}\b|\b(Exception|Traceback|panicked|stack backtrace)\b|\bat \w+\.\w+\(|\b(reqwest|hyper|serde|tokio|sqlx)\b|error sending request|os error \d+|No such file|Permission denied|invalid JSON:|^empty body$|^[{<\[]/i;
+
 // Every call to Octo's admin API goes through here. Writes carry X-Octo-Admin, which a page on
 // another origin cannot add without a preflight Octo refuses. A 401 that asks for a sign-in shows
-// the sign-in screen, and the call is sent again once someone has signed in.
+// the sign-in screen, and the call is sent again once someone has signed in. A call nothing
+// answers rejects with `noAnswer` set (Octo is down or restarting), or with `aborted` set when
+// the page cancelled it; `failureWords` turns either into words.
 async function api(url, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
-  const send = () => {
+  const send = async () => {
     const headers = new Headers(options.headers || {});
     if (method !== 'GET' && method !== 'HEAD') headers.set('X-Octo-Admin', '1');
-    return fetch(url, { credentials: 'same-origin', ...options, headers });
+    try {
+      return await fetch(url, { credentials: 'same-origin', ...options, headers });
+    } catch (error) {
+      if (error?.name === 'AbortError') error.aborted = true;
+      else error.noAnswer = true;
+      throw error;
+    }
   };
   // A write may have started work somewhere (a scan, a re-tag, a download), so the activity
   // cards look again soon instead of at their idle pace.
@@ -29,12 +47,85 @@ async function api(url, options = {}) {
   return again;
 }
 
+// The error for a refused call (a response that is not ok). The body is read once, and its
+// `error` text is used only when it reads as a sentence for a person; otherwise `fallback` is. A
+// 502, 503 or 504 whose body is not JSON came from a proxy in front of a restarting Octo, so it
+// also sets `noAnswer`. `status` keeps the HTTP status for code that branches on 409 or 404.
+async function failure(response, fallback) {
+  const body = await response.json().catch(() => null);
+  const unanswered = body === null && [502, 503, 504].includes(response.status);
+  const error = new Error(unanswered ? NO_ANSWER : serverWords(body, fallback));
+  error.people = true;
+  error.status = response.status;
+  if (unanswered) error.noAnswer = true;
+  return error;
+}
+
+// The server's own sentence when it is fit for a person to read, otherwise `fallback`. Never the
+// problem-details `title`.
+function serverWords(body, fallback) {
+  return peopleText(body?.error) || fallback;
+}
+
+// The words to show for any caught error: a refused call's own words, nothing for a cancelled
+// call, `NO_ANSWER` for a call nothing answered, else `fallback`. The raw error goes to the
+// console for whoever is debugging.
+function failureWords(error, fallback) {
+  console.warn(error);
+  if (error?.people) return error.message || fallback;
+  if (error?.aborted) return '';
+  if (error?.noAnswer) return NO_ANSWER;
+  return fallback;
+}
+
+// `text` as a sentence for people: 1 to 400 characters once a trailing "(HTTP 500 ...)" is
+// dropped. False when it is not text, is empty or too long, or reads like engine text.
+function peopleText(text) {
+  if (typeof text !== 'string') return false;
+  const words = text.replace(/\s*\(\s*HTTP\s*\d{3}[^)]*\)\s*$/i, '').trim();
+  return words.length >= 1 && words.length <= 400 && !ENGINE_TEXT.test(words) ? words : false;
+}
+// ── end Errors
+
+// The session body the page last read (browse/session): whether a Navidrome address is saved,
+// the install kind and the hint for finding the recovery code.
+let lastSession = null;
+
+// The recovery view's words, from the session's recoveryHint: whether a Navidrome address is
+// saved decides whose sign-in the code stands in for, and whether the install can show the code
+// by a command decides the second sentence. Returned as markup; every value is escaped.
+function recoveryWords(session) {
+  const hint = session?.recoveryHint || {};
+  const code = text => `<code>${escapeHtml(text)}</code>`;
+  const file = hint.file ? code(hint.file) : 'Octo\'s config folder';
+  if (session?.navidromeSet === false) {
+    const where = hint.logCommand
+      ? `It's at the end of Octo's log (${code(hint.logCommand)}) and in the file ${file}.`
+      : `It's at the end of Octo's log and in the file ${file}.`;
+    return `Octo hasn't found your Navidrome server yet, so sign in this first time with the one-time code. ${where}`;
+  }
+  return hint.catCommand
+    ? `Your recovery code is in the file ${file}. To show it: ${code(hint.catCommand)}. Each code works once.`
+    : `Your recovery code is in the file ${file}. Each code works once.`;
+}
+
+// The session for the sign-in screen: the one the page already read, else read it now (a call
+// that was refused with a 401 raises the screen before any session was read).
+async function sessionForGate() {
+  if (lastSession) return lastSession;
+  lastSession = await fetch('/api/admin/browse/session', { credentials: 'same-origin' })
+    .then(response => response.json()).catch(() => ({}));
+  return lastSession;
+}
+
 // The sign-in screen. However many calls ask at once there is one screen, and they all wait on
-// the same promise. Navidrome admin by default; the recovery code for when Navidrome cannot vouch.
+// the same promise. Navidrome admin by default; the recovery code when Navidrome cannot vouch,
+// and it is the only way in while no Navidrome address is saved.
 let gatePromise = null;
+let firstSignInLanding = false;
 function signInGate() {
   if (gatePromise) return gatePromise;
-  gatePromise = new Promise(resolve => {
+  gatePromise = sessionForGate().then(session => new Promise(resolve => {
     const gate = document.getElementById('signin-gate');
     const app = document.querySelector('.app');
     const user = document.getElementById('gate-user');
@@ -42,7 +133,11 @@ function signInGate() {
     const code = document.getElementById('gate-code');
     const err = document.getElementById('gate-error');
     const toggle = document.getElementById('gate-use-code');
-    let useCode = false;
+    // No saved Navidrome address: the code is the only way in, so the way back is not offered.
+    const navidromeUnset = session.navidromeSet === false;
+    let useCode = navidromeUnset;
+    document.getElementById('gate-recovery-text').innerHTML = recoveryWords(session);
+    toggle.hidden = navidromeUnset;
     const show = () => {
       document.getElementById('gate-navidrome').hidden = useCode;
       document.getElementById('gate-recovery').hidden = !useCode;
@@ -71,7 +166,8 @@ function signInGate() {
         body: JSON.stringify(payload),
       }).catch(() => null);
       const data = r ? await r.json().catch(() => ({})) : {};
-      if (!r || !r.ok) { err.textContent = data.error || 'Octo did not answer.'; return; }
+      if (!r) { err.textContent = NO_ANSWER; return; }
+      if (!r.ok) { err.textContent = serverWords(data, "Couldn't sign in. Try again in a moment."); return; }
       // A browser that refuses the cookie would loop back to this screen on every call; say why instead.
       const kept = await fetch('/api/admin/browse/session', { credentials: 'same-origin' }).then(x => x.json()).catch(() => ({}));
       if (!kept.signedIn) {
@@ -83,21 +179,32 @@ function signInGate() {
       gate.hidden = true;
       if (app) app.inert = false;
       showSignedIn(data.user, data.recovery);
+      // The first sign-in with the code, before any Navidrome address is saved, lands on Music
+      // server (where the address goes), unless the person followed a link to somewhere else.
+      firstSignInLanding = useCode && data.navidromeSet === false;
       gatePromise = null;
       resolve();
     };
-  });
+  }));
   return gatePromise;
 }
+
+// The Navidrome user this browser is signed in as; null with the recovery code, which is nobody's.
+let signedInAs = null;
 
 // Asked once at load: already signed in, sign-in switched off, or the sign-in screen first.
 async function ensureSignedIn() {
   let body = {};
   try { body = await (await fetch('/api/admin/browse/session', { credentials: 'same-origin' })).json(); } catch { }
+  lastSession = body;
   document.getElementById('signin-off-banner').hidden = !body.signInOff;
   if (body.signedIn) { showSignedIn(body.user, body.recovery); return; }
   if (body.signInOff) return;
   await signInGate();
+  if (firstSignInLanding) {
+    firstSignInLanding = false;
+    if (location.hash === '' || location.hash === '#status') openTab('subsonic');
+  }
 }
 const ready = ensureSignedIn();
 
@@ -129,6 +236,15 @@ if (sidebarStrip && 'ResizeObserver' in window) {
   }).observe(sidebarStrip);
 }
 
+// Panes whose own page reads the part of the address after the pane's name (#crashes/<sig>).
+// A pane listed here keeps that address when it opens and is told when it changes.
+const paneRoutes = {
+  crashes: spot => typeof routeCrashes === 'function' && routeCrashes(spot),
+  libraryactions: spot => pageViews.route('libraryactions', spot),
+  tags: spot => pageViews.route('tags', spot),
+  raw: spot => pageViews.route('raw', spot),
+};
+
 // focus: true when the user chose the pane, so keyboard and screen-reader focus follows them
 // to its heading instead of being left on a sidebar button that no longer describes the page.
 function activateTab(name, { focus = false } = {}) {
@@ -149,28 +265,38 @@ function activateTab(name, { focus = false } = {}) {
   });
   panes.forEach(p => p.classList.toggle('active', p.dataset.pane === name));
   if (typeof activityTick === 'function' && activityCards) activityTick();
-  if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
+  const keepsAddress = Object.hasOwn(paneRoutes, name) && location.hash.startsWith(`#${name}/`);
+  if (location.hash !== `#${name}` && !keepsAddress) history.replaceState(null, '', `#${name}`);
+  // A page split into views shows the view the address names, or the one last shown.
+  if (typeof pageViews === 'object') pageViews.paneOpened(name);
   // Segmented thumbs can only be measured once their pane is visible.
   if (typeof syncSegments === 'function') syncSegments(false);
   // Panes that show live data reload whenever they are opened, so they are never stale.
   if (name === 'fetched' && typeof loadFetched === 'function') loadFetched();
   if ((name === 'status' || name === 'fetched') && typeof loadAmbient === 'function') loadAmbient();
   if (name === 'lossy' && typeof loadLossy === 'function') loadLossy();
+  if (name === 'lossy' && typeof loadQualityUpgrade === 'function') loadQualityUpgrade();
   if (name === 'health' && typeof loadHealth === 'function') loadHealth();
   if (name === 'imports' && typeof loadImports === 'function') loadImports();
-  if (name === 'raw' && typeof loadRawConfig === 'function') loadRawConfig();
-  if (name === 'sources' && typeof loadConfigSources === 'function') loadConfigSources();
-  if (name === 'lastfm' && typeof loadRadioStatus === 'function') loadRadioStatus();
-  if (name === 'lastfm' && typeof loadSonic === 'function') loadSonic();
-  if (name === 'lastfm' && typeof loadRadioOutcomes === 'function') loadRadioOutcomes();
+  if (name === 'radio' && typeof loadRadioStatus === 'function') loadRadioStatus();
+  if (name === 'radio' && typeof loadSonic === 'function') loadSonic();
+  if (name === 'radio' && typeof loadRadioOutcomes === 'function') loadRadioOutcomes();
   if (name === 'lastfm' && typeof loadLastFmScrobbling === 'function') loadLastFmScrobbling();
   if (name === 'lastfm' && typeof loadLastFmAccount === 'function') loadLastFmAccount();
+  if (name === 'mixes' && typeof loadRadioKeyState === 'function') loadRadioKeyState();
+  if (name === 'listenbrainz' && typeof loadListenBrainzListeners === 'function') loadListenBrainzListeners();
+  if (name === 'checks' && typeof loadAcoustIdLink === 'function') loadAcoustIdLink();
   if (name === 'about' && typeof loadUpdate === 'function') loadUpdate();
+  if (name === 'soulseek' && typeof refreshStatus === 'function') refreshStatus();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
+  if (name === 'spotiflac' && typeof refreshStatus === 'function') refreshStatus();
+  if (name === 'spotiflac' && typeof syncAsianScriptsHold === 'function') syncAsianScriptsHold();
   if (name === 'spotiflac' && typeof loadMornyeNow === 'function') loadMornyeNow();
+  if (name === 'lidarr' && typeof refreshStatus === 'function') refreshStatus();
   if (typeof showListening === 'function') showListening(name === 'listening');
+  if (typeof showCrashes === 'function') showCrashes(name === 'crashes');
   if (focus) {
     window.scrollTo({ top: 0 });
     const heading = document.querySelector(`section[data-pane="${name}"] h1`);
@@ -181,39 +307,265 @@ function activateTab(name, { focus = false } = {}) {
   }
 }
 
-// A pane change is a history entry, so Back returns to the previous pane.
-function openTab(name) {
-  if (!document.querySelector(`section[data-pane="${name}"]`)) return;
-  if (location.hash !== `#${name}`) history.pushState(null, '', `#${name}`);
-  activateTab(name, { focus: true });
+// ── Tabs
+// An old address (a pane, or pane/spot) mapped to where that page or control lives now.
+const TAB_MOVES = {
+  sources: 'raw/values',
+  'status/public-address': 'subsonic/public-address',
+};
+
+// What a pane id or a spot may be before it reaches a selector.
+const TAB_WORD = /^[\w-]+$/;
+
+function splitTab(address) {
+  const slash = address.indexOf('/');
+  return slash < 0 ? [address, ''] : [address.slice(0, slash), address.slice(slash + 1)];
 }
+
+// An address (#pane, #pane/spot, #tab=pane/spot, with or without the #) to the pane to open and
+// the spot to show on it, or null when it names no pane. Old addresses hop through TAB_MOVES (at
+// most 4 hops). A spot that is a data-spot on another pane moves the address to that pane. A pane
+// in paneRoutes keeps its spot as written, because its own page reads it (a crash signature, a
+// view); on any other pane a spot that is no data-spot is dropped.
+function resolveTab(address) {
+  const text = String(address ?? '').replace(/^#/, '').replace(/^tab=/, '');
+  let [pane, spot] = splitTab(text);
+  for (let hops = 0; ; hops++) {
+    const whole = spot ? `${pane}/${spot}` : '';
+    let target = null;
+    let keepsSpot = false;
+    if (whole && Object.hasOwn(TAB_MOVES, whole)) target = TAB_MOVES[whole];
+    else if (Object.hasOwn(TAB_MOVES, pane)) { target = TAB_MOVES[pane]; keepsSpot = true; }
+    if (target === null) break;
+    if (hops === 4) return null;
+    const [movedPane, movedSpot] = splitTab(target);
+    pane = movedPane;
+    spot = movedSpot || (keepsSpot ? spot : '');
+  }
+  if (!TAB_WORD.test(pane) || !document.querySelector(`section[data-pane="${pane}"]`)) return null;
+  if (!spot) return { pane, spot: null };
+  const place = TAB_WORD.test(spot) ? document.querySelector(`[data-spot="${spot}"]`) : null;
+  if (place) return { pane: place.closest('section[data-pane]')?.dataset.pane ?? pane, spot };
+  return { pane, spot: Object.hasOwn(paneRoutes, pane) ? spot : null };
+}
+
+// A pane change is a history entry, so Back returns to the previous pane. Every caller that is
+// handed an address (a link, a card, a sidebar row) goes through here, so an address that names
+// no pane does nothing.
+function openTab(address) {
+  const found = resolveTab(address);
+  if (!found) return;
+  const { pane, spot } = found;
+  const target = spot ? `#${pane}/${spot}` : `#${pane}`;
+  if (location.hash !== target) history.pushState(null, '', target);
+  activateTab(pane, { focus: !spot });
+  if (spot && !Object.hasOwn(paneRoutes, pane)) showSpot(spot);
+}
+
+// Back/forward, and a typed or linked #pane. Both events can fire for one change, and
+// activating the active pane again is harmless. An old address is replaced by where its page
+// lives now, in one replaceState; an address that names no pane falls back to Status; an empty
+// address opens Status and leaves the address alone.
+function followHash() {
+  const address = location.hash;
+  const { pane, spot } = resolveTab(address) ?? { pane: 'status', spot: null };
+  const route = Object.hasOwn(paneRoutes, pane) ? paneRoutes[pane] : null;
+  const canonical = route && spot ? `#${pane}/${spot}` : `#${pane}`;
+  if (address && address !== canonical) history.replaceState(null, '', canonical);
+  const section = document.querySelector(`section[data-pane="${pane}"]`);
+  if (!section) return;
+  if (!section.classList.contains('active')) activateTab(pane);
+  else if (route) route(spot);
+  if (spot && !route) showSpot(spot);
+}
+// ── end Tabs
 
 navItems.forEach(btn => btn.addEventListener('click', () => openTab(btn.dataset.tab)));
 
-// Back/forward, and a typed or linked #pane. Both events can fire for one change, and
-// activating the active pane again is harmless.
-function followHash() {
-  const [target, spot] = (location.hash.slice(1) || 'status').split('/');
-  const pane = document.querySelector(`section[data-pane="${target}"]`);
-  if (pane && !pane.classList.contains('active')) activateTab(target);
-  else if (pane && spot) history.replaceState(null, '', `#${target}`);
-  if (pane && spot) showSpot(spot);
+// ── Folds
+// A fold is a <details>. Code opens or closes one only while the person has left it alone: a
+// fold they toggled carries data-user-toggled and code stops touching it. Browsers report every
+// change of a fold with a queued `toggle` event, so each open or close made here is remembered in
+// codeOpens, and the one toggle listener below skips an event for a fold found there.
+const codeOpens = new WeakSet();
+
+// The spot a Health link named before the report was drawn. showSpot sets it; renderHealth shows
+// the spot once after its first draw and clears it, and loadHealth clears it when the load fails.
+let healthPendingSpot = null;
+
+// Opens a closed fold when shouldOpen is true. Never closes one.
+function openFoldOnce(details, shouldOpen) {
+  if (!details || !shouldOpen || details.open || 'userToggled' in details.dataset) return;
+  codeOpens.add(details);
+  details.open = true;
 }
 
+// Closes an open fold the person has not toggled.
+function closeFoldOnce(details) {
+  if (!details || !details.open || 'userToggled' in details.dataset) return;
+  codeOpens.add(details);
+  details.open = false;
+}
+
+document.addEventListener('toggle', event => {
+  const fold = event.target;
+  if (!fold || fold.tagName !== 'DETAILS') return;
+  if (codeOpens.delete(fold)) return;
+  fold.dataset.userToggled = '1';
+}, true);
+
 // #pane/spot scrolls to one control on the pane and puts the keyboard on it:
-// #status/public-address is the outside address the Family page links to.
+// #status/public-address is the outside address the Family page links to. Following a link is
+// asking to see the control, so every closed fold around it opens, even one the person closed.
 function showSpot(spot) {
   const place = document.querySelector(`[data-spot="${spot}"]`);
   if (!place) return;
+  if (place.closest('section[data-pane="health"]') && !healthReport) healthPendingSpot = spot;
+  for (let fold = place.closest('details'); fold; fold = fold.parentElement?.closest('details')) {
+    if (fold.open) continue;
+    codeOpens.add(fold);
+    fold.open = true;
+  }
   requestAnimationFrame(() => {
     const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     place.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
-    place.querySelector('input, button')?.focus({ preventScroll: true });
+    place.querySelector('input, select, button')?.focus({ preventScroll: true });
   });
 }
+// ── end Folds
 window.addEventListener('popstate', followHash);
 window.addEventListener('hashchange', followHash);
 // The #pane in the address on load is honoured at Boot, once every pane's loader exists.
+
+// ── Page views
+// A page split into views (Library actions, Tags & genres, Settings file) shows one view at a
+// time under its row of view buttons. The address names the view (#tags/library), so a link,
+// Back and a reload land on it, and each pane remembers the view it last showed.
+// A page that shows a job on one of its views: the job's activity card hides only while that
+// view is on screen, and the card's Open goes to it.
+const ACTIVITY_PAGE_VIEW = { tags: 'library', libraryactions: 'checks' };
+const viewMemory = new Map();
+const viewHooks = new Map();
+
+function viewBar(pane) {
+  return document.querySelector(`.page-views[data-views="${pane}"]`);
+}
+
+function viewPanels(pane) {
+  return Array.from(document.querySelectorAll(`section[data-pane="${pane}"] .page-view[data-view]`));
+}
+
+function shownView(pane) {
+  return viewPanels(pane).find(panel => !panel.hidden)?.dataset.view ?? null;
+}
+
+// Shows one view of a pane and returns true, or returns false when the pane has no such view.
+// The view's hooks run on every show, also when it was already the shown view, so a view of
+// live data reloads each time it is opened.
+function showView(pane, id, { address = true } = {}) {
+  const panels = viewPanels(pane);
+  if (!id || !panels.some(panel => panel.dataset.view === id)) return false;
+  panels.forEach(panel => { panel.hidden = panel.dataset.view !== id; });
+  viewBar(pane)?.querySelectorAll('[data-view-tab]').forEach(tab => {
+    const on = tab.dataset.viewTab === id;
+    tab.classList.toggle('on', on);
+    tab.setAttribute('aria-selected', on ? 'true' : 'false');
+    tab.tabIndex = on ? 0 : -1;
+  });
+  viewMemory.set(pane, id);
+  if (address && location.hash !== `#${pane}/${id}`) history.replaceState(null, '', `#${pane}/${id}`);
+  // Segmented thumbs can only be measured once their view is visible.
+  if (typeof syncSegments === 'function') syncSegments(false);
+  for (const hook of viewHooks.get(`${pane}/${id}`) ?? []) {
+    try {
+      const done = hook();
+      if (done && typeof done.catch === 'function') done.catch(error => console.warn(error));
+    } catch (error) {
+      console.warn(error);
+    }
+  }
+  if (typeof activityTick === 'function' && activityCards) activityTick();
+  return true;
+}
+
+function onViewShow(pane, id, fn) {
+  const key = `${pane}/${id}`;
+  if (!viewHooks.has(key)) viewHooks.set(key, []);
+  viewHooks.get(key).push(fn);
+}
+
+const pageViews = {
+  // When a pane opens, the part of the address after #pane/ picks its view.
+  paneOpened(pane) {
+    const prefix = `#${pane}/`;
+    pageViews.route(pane, location.hash.startsWith(prefix) ? location.hash.slice(prefix.length) : null);
+  },
+  // A view id shows that view. A spot inside one of the views shows that view, then the spot,
+  // and the address keeps the spot. Anything else shows the view last shown, else the first.
+  route(pane, spot) {
+    const panels = viewPanels(pane);
+    if (!viewBar(pane) || !panels.length) return;
+    if (spot && showView(pane, spot)) return;
+    const holder = spot && /^[a-z0-9-]+$/.test(spot)
+      ? panels.find(panel => panel.querySelector(`[data-spot="${spot}"]`))
+      : null;
+    if (holder) {
+      showView(pane, holder.dataset.view, { address: false });
+      showSpot(spot);
+      return;
+    }
+    if (!showView(pane, viewMemory.get(pane))) showView(pane, panels[0].dataset.view);
+  },
+  current: shownView,
+  onShow: onViewShow,
+};
+
+// What a button inside a view did: said beside the button, or in a toast when its view was left
+// before the answer came.
+function noteOrToast(button, text, kind = 'ok') {
+  if (text && button?.closest('[hidden]')) toast(text, kind === 'error' ? 'error' : 'ok');
+  else note(button, text, kind);
+}
+
+document.addEventListener('click', event => {
+  const tab = event.target.closest?.('.page-views [data-view-tab]');
+  if (tab) {
+    showView(tab.closest('.page-views').dataset.views, tab.dataset.viewTab);
+    return;
+  }
+  // A link to a control on the page already open: the address may already say where it goes, so
+  // no hashchange comes. It shows the control's view, then scrolls to the control and puts the
+  // keyboard on it.
+  const link = event.target.closest?.('a[data-focus-to]');
+  const href = link?.getAttribute('href') ?? '';
+  const [pane, spot = null] = href.slice(1).split('/');
+  if (!link || !href.startsWith('#') || !document.querySelector(`section[data-pane="${pane}"].active`)) return;
+  event.preventDefault();
+  if (location.hash !== href) history.replaceState(null, '', href);
+  pageViews.route(pane, spot);
+  const target = document.getElementById(link.dataset.focusTo);
+  if (!target) return;
+  const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  target.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
+  target.focus({ preventScroll: true });
+});
+
+// Left and Right move along the view buttons and wrap; Home and End go to the first and the
+// last. The view follows the keyboard, as tabs do.
+document.addEventListener('keydown', event => {
+  const tab = event.target.closest?.('.page-views [data-view-tab]');
+  if (!tab || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  const bar = tab.closest('.page-views');
+  const tabs = Array.from(bar.querySelectorAll('[data-view-tab]'));
+  const at = tabs.indexOf(tab);
+  const next = event.key === 'Home' ? tabs[0]
+    : event.key === 'End' ? tabs[tabs.length - 1]
+      : tabs[(at + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+  event.preventDefault();
+  showView(bar.dataset.views, next.dataset.viewTab);
+  next.focus();
+});
+// ── end Page views
 
 // ────────────────────────────────────────────────────────────────
 // Activity: live progress of Octo's background work
@@ -259,14 +611,27 @@ function activityKey(item) {
   return item.kind === 'imports' ? item.id.split(':').slice(0, 2).join(':') : item.kind;
 }
 
+// A job's card hides while the page that shows the job in full is on screen: the page open and,
+// for a page split into views, the view that holds the job (ACTIVITY_PAGE_VIEW) shown. A page
+// that has no view row yet counts as open on any view.
 function activityPageOpen(page) {
-  return document.querySelector(`section[data-pane="${page}"]`)?.classList.contains('active') ?? false;
+  const pane = resolveTab(page)?.pane;
+  if (!pane) return false;
+  const open = document.querySelector(`section[data-pane="${pane}"]`)?.classList.contains('active') ?? false;
+  const view = Object.hasOwn(ACTIVITY_PAGE_VIEW, pane) ? ACTIVITY_PAGE_VIEW[pane] : null;
+  return open && (!view || !viewPanels(pane).length || shownView(pane) === view);
+}
+
+// Where a card's Open goes: the page, and for a page split into views, the view that holds the job.
+function activityOpenAddress(page) {
+  return Object.hasOwn(ACTIVITY_PAGE_VIEW, page) ? `${page}/${ACTIVITY_PAGE_VIEW[page]}` : page;
 }
 
 // The card's mark is the icon its page has in the sidebar, so a card reads as that page.
 function activityIcon(item) {
   if (item.kind === 'scan') return icon('b-navidrome');
-  const use = document.querySelector(`.sidebar-nav-item[data-tab="${item.page}"] use`);
+  const pane = resolveTab(item.page)?.pane;
+  const use = pane ? document.querySelector(`.sidebar-nav-item[data-tab="${pane}"] use`) : null;
   return icon(use?.getAttribute('href')?.replace('#', '') || 'i-pulse');
 }
 
@@ -311,7 +676,7 @@ function activityCardHtml(item) {
       ? '<div class="act-bar indeterminate" aria-hidden="true"><span></span></div>'
       : `<div class="act-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(fraction * 100)}"><span style="width:${(fraction * 100).toFixed(1)}%"></span></div>`;
   const pct = !ended && fraction !== null ? `<span class="act-pct">${Math.round(fraction * 100)}%</span>` : '';
-  return `<button type="button" class="act-body" data-act-open="${escapeHtml(item.page)}" aria-label="${escapeHtml(item.title)}. Open its page.">
+  return `<button type="button" class="act-body" data-act-open="${escapeHtml(activityOpenAddress(item.page))}" aria-label="${escapeHtml(item.title)}. Open its page.">
       <span class="act-mark">${mark}</span>
       <span class="act-text"><span class="act-title">${escapeHtml(item.title)}</span><span class="act-line">${escapeHtml(activityLine(item))}</span></span>
       ${pct}
@@ -340,7 +705,7 @@ function renderActivity(items) {
     const changedState = !seen || seen.id !== item.id || seen.state !== item.state;
 
     // The page that shows this job in full is refreshed when it starts or ends.
-    if (changedState && activityPageOpen(item.page)) ACTIVITY_PAGE_REFRESH[item.page]?.();
+    if (changedState && activityPageOpen(item.page)) ACTIVITY_PAGE_REFRESH[resolveTab(item.page)?.pane]?.();
 
     activitySeen.set(key, {
       id: item.id,
@@ -396,7 +761,7 @@ function renderActivity(items) {
     // Gone from the list: whatever it was is over. A page showing it catches up once.
     activitySeen.delete(key);
     activityDismissed.delete(key);
-    if (seen.page && activityPageOpen(seen.page)) ACTIVITY_PAGE_REFRESH[seen.page]?.();
+    if (seen.page && activityPageOpen(seen.page)) ACTIVITY_PAGE_REFRESH[resolveTab(seen.page)?.pane]?.();
   }
 }
 
@@ -431,7 +796,7 @@ activityCards?.addEventListener('click', e => {
     return;
   }
   const page = e.target.closest('[data-act-open]')?.dataset.actOpen;
-  if (page && document.querySelector(`section[data-pane="${page}"]`)) {
+  if (page && resolveTab(page)) {
     openTab(page);
     activityRemove(card.dataset.actKey);
   }
@@ -498,42 +863,100 @@ function stateBlock(kind, message) {
 const statusBadge      = document.querySelector('[data-status-badge]');
 const statusLastChecked = document.getElementById('status-last-checked');
 
+// Reads are numbered: a read draws only when it started after the last one that drew, so a slow
+// poll never paints over a newer answer and an old failure never marks the cards down after a
+// newer success.
+let statusReadSeq = 0;
+let statusDrawnSeq = 0;
+// Whether the cards now show a failed read.
+let statusShowsFailure = false;
+// The version the page saw on its first drawn read. A later read that differs means Octo was
+// updated while this page stayed open.
+let pageVersion = null;
+
 async function refreshStatus() {
+  const mine = ++statusReadSeq;
+  const fallback = "Couldn't read Octo's status. Try Refresh.";
+  let data = null;
+  let words = null;
   try {
     const r = await api('/api/admin/status');
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-
-    statusCards(data).forEach(([k, v]) => setStatusCard(k, v));
-    renderLidarrFollows(data.services?.lidarr?.follows);
-    renderDownloadChecks(data.downloads);
-    renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
-
-    // Update sidebar badge with bad count, if any. An optional service nobody set up reports
-    // ok, so it never counts here.
-    const all = [data.octo, ...Object.values(data.services || {})];
-    const badCount = all.filter(s => !s?.ok).length;
-    setStatusBadge(badCount > 0 ? String(badCount) : '',
-      `${badCount} service${badCount === 1 ? '' : 's'} need${badCount === 1 ? 's' : ''} attention`);
-    if (statusLastChecked) {
-      statusLastChecked.textContent = new Date().toLocaleTimeString();
-    }
-    lastStatus = data;
-    renderSetupChecklist();
-    detectFamily();
-  } catch (e) {
-    document.querySelectorAll('.status-card').forEach(card => {
-      card.classList.add('bad');
-      card.classList.remove('off');
-      const dot = card.querySelector('.status-dot');
-      const body = card.querySelector('.status-card-body');
-      if (dot) dot.className = 'status-dot bad';
-      if (body) body.textContent = `Octo did not answer: ${e.message}`;
-      card.querySelectorAll('[data-status-action]').forEach(action => { action.hidden = true; });
-    });
-    setStatusBadge('!', 'Octo did not answer the status check');
+    if (!r.ok) throw await failure(r, fallback);
+    data = await r.json();
+  } catch (error) {
+    words = failureWords(error, fallback);
+    if (words === '') return;
+  }
+  if (mine <= statusDrawnSeq) return;
+  statusDrawnSeq = mine;
+  if (words !== null) {
+    drawStatusFailure(words);
+    return;
+  }
+  try {
+    drawStatus(data);
+  } catch (error) {
+    drawStatusFailure(failureWords(error, fallback));
   }
 }
+
+// Every card says the same thing when Octo cannot be read: the words, no button.
+function drawStatusFailure(words) {
+  statusShowsFailure = true;
+  document.querySelectorAll('.status-card').forEach(card => {
+    card.classList.add('bad');
+    card.classList.remove('off', 'warn');
+    const dot = card.querySelector('.status-dot');
+    const body = card.querySelector('.status-card-body');
+    const state = card.querySelector('.status-card-state');
+    const action = card.querySelector('.status-card-action');
+    if (dot) dot.className = 'status-dot bad';
+    if (body) body.textContent = words;
+    if (state) state.textContent = stateWord('bad', null, false);
+    if (action) action.hidden = true;
+  });
+  setStatusBadge('!', 'Octo did not answer the status check');
+}
+
+// Draws one status answer everywhere it shows.
+function drawStatus(data) {
+  statusShowsFailure = false;
+  lastStatus = data;
+  statusCards(data).forEach(([k, v]) => setStatusCard(k, v));
+  renderLidarrFollows(data.services?.lidarr?.follows);
+  renderDownloadChecks(data.downloads);
+  renderSourceUse(data);
+  syncHeartSourcePaused(data);
+  renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
+  renderAcoustIdNeeds(data.acoustIdUsable);
+  renderAcoustIdLink(data.acoustIdLink);
+  setCrashesBadge(data.crashes?.new);
+
+  // The sidebar badge counts the probes that are not ok. A service nobody set up reports ok, so
+  // it never counts here.
+  const all = [data.octo, ...Object.values(data.services || {})];
+  const badCount = all.filter(s => !s?.ok).length;
+  setStatusBadge(badCount > 0 ? String(badCount) : '',
+    `${badCount} service${badCount === 1 ? '' : 's'} need${badCount === 1 ? 's' : ''} attention`);
+  if (statusLastChecked) {
+    statusLastChecked.textContent = new Date().toLocaleTimeString();
+  }
+  renderSetupChecklist();
+  renderOctoAddresses();
+  renderUpdatedLine(data.version);
+  syncFetchedEmpty(data.setup?.summary?.missing);
+  detectFamily();
+}
+
+// "Octo was updated": the first drawn read keeps its version; a later one that differs shows the
+// notice. A status with no version never shows it.
+function renderUpdatedLine(version) {
+  const notice = document.getElementById('octo-updated');
+  if (!notice || typeof version !== 'string' || !version) return;
+  if (pageVersion === null) pageVersion = version;
+  notice.hidden = version === pageVersion;
+}
+document.getElementById('octo-updated-reload')?.addEventListener('click', () => location.reload());
 
 function setStatusBadge(text, label) {
   if (!statusBadge) return;
@@ -543,58 +966,142 @@ function setStatusBadge(text, label) {
   else statusBadge.removeAttribute('aria-label');
 }
 
+// The words hidden beside a state's mark, so the state is not told by color alone.
+function stateWord(state, fix, pendingRestart = false) {
+  if (state === 'ok') return 'Done';
+  if (state === 'warn') return pendingRestart ? 'Restart needed' : 'Recommended';
+  if (state === 'bad') return 'Needs attention';
+  if (state === 'off') return fix?.label === 'Set up' ? 'Not set up' : 'Off';
+  return 'Checking';
+}
+
+// The button for a checklist row: the fix's label, going to the fix's page. "Fix" is the one
+// primary button; the others are quieter.
+function fixButton(fix, title) {
+  if (!fix?.tab || !fix.label) return '';
+  const style = fix.label === 'Fix' ? 'btn-primary' : 'btn-ghost';
+  return `<button type="button" class="btn ${style} btn-sm" data-open-tab="${escapeHtml(fix.tab)}" aria-label="${escapeHtml(`${fix.label} ${title}`)}">${escapeHtml(fix.label)}${icon('i-caret-right')}</button>`;
+}
+
+// One service card: the dot and hidden label by `state` (a probe with none keeps the old rule),
+// the server's `detail` as the body, and one button: Pass Mornye's check, else the fix.
 function setStatusCard(svc, probe) {
   const card = document.querySelector(`.status-card[data-svc="${svc}"]`);
   if (!card) return;
-  const state = probe.warning ? 'warn' : probe.configured === false ? 'off' : probe.ok ? 'ok' : 'bad';
+  const state = probe.state
+    ?? (probe.warning ? 'warn' : probe.configured === false ? 'off' : probe.ok ? 'ok' : 'bad');
   card.classList.toggle('bad', state === 'bad');
   card.classList.toggle('warn', state === 'warn');
   card.classList.toggle('off', state === 'off');
   const dot = card.querySelector('.status-dot');
   const body = card.querySelector('.status-card-body');
+  const label = card.querySelector('.status-card-state');
   if (dot)  dot.className  = `status-dot ${state}`;
   if (body) body.textContent = probe.detail || (probe.ok ? 'online' : 'unreachable');
-  // Mornye's card leads to its page when a person can pass its check there.
-  const action = card.querySelector('[data-status-action]');
-  if (action) action.hidden = probe.action !== 'pass';
+  if (label) label.textContent = stateWord(state, probe.fix, probe.pendingRestart === true);
+  const button = card.querySelector('.status-card-action');
+  if (!button) return;
+  const title = card.querySelector('.status-card-title')?.textContent || '';
+  const pass = probe.action === 'pass';
+  const fix = pass ? { tab: 'spotiflac', label: "Pass Mornye's check" } : probe.fix;
+  const show = !!(fix?.tab && fix.label);
+  button.hidden = !show;
+  if (!show) return;
+  button.textContent = fix.label;
+  button.className = `btn btn-sm status-card-action ${fix.label === 'Fix' ? 'btn-primary' : 'btn-ghost'}`;
+  button.dataset.openTab = fix.tab;
+  button.setAttribute('aria-label', `${fix.label} ${title}`);
 }
 
-document.querySelectorAll('[data-status-action]').forEach(button => {
-  button.addEventListener('click', () => openTab(button.dataset.statusAction));
-});
-
-// What a blank AcoustID key means on this server: Octo's own key when this build carries one
-// (the published images do), else AcoustID off until a key is added. Unknown (an older server)
-// leaves the page's own words.
+// What a blank AcoustID application key means on this server: Octo's own when this build carries
+// one (the published images do), else AcoustID off until one is added, with the disclosure that
+// holds the field open. Unknown (an older server) leaves the page's own words.
 const ACOUSTID_KEY_HELP = {
-  builtIn: 'Left blank, Octo uses its own key; your own key takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.',
-  none: 'This server has no key of Octo\'s own, so AcoustID is off until you add one: a free key of your own turns it on. Type off to keep it off; the length check and its memory of rejected files still work.',
+  builtIn: 'Left blank, Octo uses its own application key; yours takes its place. Type off to turn AcoustID off; the length check and its memory of rejected files still work.',
+  none: 'This server was built without Octo\'s own application key, so AcoustID is off until you add one here. Type off to keep it off; the length check and its memory of rejected files still work.',
 };
 function renderAcoustIdKeyHelp(builtIn) {
   const help = document.getElementById('acoustid-key-help');
   if (!help || typeof builtIn !== 'boolean') return;
   help.textContent = builtIn ? ACOUSTID_KEY_HELP.builtIn : ACOUSTID_KEY_HELP.none;
+  if (!builtIn) openOwnAppOnce();
+}
+// Opens the application key's disclosure once per page: closed by the person, it stays closed
+// through every status refresh.
+function openOwnAppOnce() {
+  const disclosure = document.getElementById('acoustid-own-app');
+  if (!disclosure || disclosure.dataset.openedOnce === 'true') return;
+  disclosure.open = true;
+  disclosure.dataset.openedOnce = 'true';
+}
+
+// Tag from MusicBrainz and Name files from the match name a MusicBrainz recording, which only an
+// AcoustID lookup can do. Their "Needs an AcoustID account" labels show while AcoustID cannot
+// answer, and stay hidden when it can or an older server does not say.
+function renderAcoustIdNeeds(usable) {
+  document.querySelectorAll('[data-needs-acoustid]').forEach(label => { label.hidden = usable !== false; });
 }
 
 // The downloads card: what Octo's checks of downloads by their sound cannot do right now, one
 // line each, from the status read. A line that names a setting (imported downloads going
-// unchecked) carries a switch that saves it on, as the Verify downloads card's switch does.
+// unchecked) carries a switch that saves it on, as the Verify downloads card's switch does; the
+// AcoustID account's line carries Connect, or, while a link waits, the page to approve it on. A
+// line's note is a quieter line under its title.
 function renderDownloadChecks(lines) {
   const wrap = document.getElementById('download-checks');
   const list = document.getElementById('download-checks-list');
   if (!wrap || !list) return;
-  const shown = Array.isArray(lines) ? lines.filter(line => line?.text) : [];
+  const shown = Array.isArray(lines) ? lines.filter(line => line?.text && !ACOUSTID_ON_CHECKLIST.has(line.id)) : [];
   const markup = shown.map(line => `<div class="set-row${line.warning ? ' is-warning' : ''}" data-check="${escapeHtml(line.id || '')}">
-      <div class="set-info"><div class="set-info-t">${icon(line.warning ? 'i-warning-circle' : 'i-info')}<span>${escapeHtml(line.text)}</span></div></div>
+      <div class="set-info"><div class="set-info-t">${icon(line.warning ? 'i-warning-circle' : 'i-info')}<span>${escapeHtml(line.text)}</span></div>${line.note ? `<div class="set-info-d">${escapeHtml(line.note)}</div>` : ''}</div>
       ${line.turnOn ? `<label class="switch"><input type="checkbox" data-turn-on="${escapeHtml(line.turnOn)}" aria-label="${escapeHtml(line.text)}" /><span class="sw-track"></span><span class="sw-thumb"></span></label>` : ''}
+      ${line.connect ? '<button type="button" class="btn btn-primary btn-sm" data-acoustid="connect">Connect AcoustID</button>' : ''}
+      ${line.url && !line.connect ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(line.url)}" target="_blank" rel="noopener">Open AcoustID</a>` : ''}
     </div>`).join('');
-  // Only when something changed, so a refresh does not undo a switch being turned.
+  // Only when something changed, so a refresh does not undo a switch being turned, and never
+  // during a press: a button replaced between the press and the release loses its click.
   if (list.dataset.rendered !== markup) {
+    if (!pressGuard(list, () => renderDownloadChecks(lines))) return;
     list.innerHTML = markup;
     list.dataset.rendered = markup;
   }
   wrap.hidden = shown.length === 0;
 }
+
+// The lines the setup checklist's song check row already says (a server older than this page
+// still sends them), so the card never says them twice.
+const ACOUSTID_ON_CHECKLIST = new Set(['acoustIdNeedsKey', 'acoustIdConnect', 'acoustIdPending', 'acoustIdOtherApp', 'acoustIdOff', 'submissionKeyRefused']);
+
+// A button replaced between its press and its release loses its click. A list that redraws on a
+// timer asks first: pressGuard(holder, redraw) answers true when nothing is pressed inside the
+// holder (draw now), else keeps `redraw` and runs it once the press ends, and answers false.
+const pressGuards = new WeakMap();
+function pressGuard(holder, redraw) {
+  let guard = pressGuards.get(holder);
+  if (!guard) {
+    guard = { pressing: false, owed: null };
+    pressGuards.set(holder, guard);
+    const ended = () => {
+      if (!guard.pressing) return;
+      guard.pressing = false;
+      const owed = guard.owed;
+      guard.owed = null;
+      if (owed) setTimeout(owed, 0);
+    };
+    holder.addEventListener?.('pointerdown', () => { guard.pressing = true; });
+    for (const kind of ['pointerup', 'pointercancel']) document.addEventListener?.(kind, ended);
+    // A button let go outside the window is only seen when the pointer is back with none held.
+    document.addEventListener?.('pointermove', event => { if (event.buttons === 0) ended(); });
+  }
+  if (guard.pressing) {
+    guard.owed = redraw;
+    return false;
+  }
+  guard.owed = null;
+  return true;
+}
+
+const TURN_ON_CHECK_FAILED = 'Try again in a moment.';
 
 // The switch on a line: saves its setting on, then reads the status again, which drops the line.
 async function turnOnDownloadCheck(input) {
@@ -608,20 +1115,26 @@ async function turnOnDownloadCheck(input) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ [section]: { [key]: true } }),
     });
-    const result = await r.json().catch(() => ({}));
-    if (!r.ok) error = result.error || `HTTP ${r.status}`;
+    if (!r.ok) throw await failure(r, TURN_ON_CHECK_FAILED);
   } catch (e) {
-    error = e?.message || 'no answer';
+    error = e;
   }
   if (error) {
     input.checked = false;
     input.disabled = false;
-    note(input.closest('.set-row') || input, `Not saved: ${error}`, 'error');
+    const words = failureWords(error, TURN_ON_CHECK_FAILED);
+    note(input.closest('.set-row') || input, words && `Not saved: ${words}`, 'error');
     return;
   }
   if (currentSettings) currentSettings[section] = { ...(currentSettings[section] || {}), [key]: true };
   // The settings page's own switch for it says the same.
-  document.querySelectorAll(`[name="${section}.${key}"]`).forEach(box => { box.checked = true; });
+  document.querySelectorAll(`[name="${section}.${key}"]`).forEach(box => {
+    box.checked = true;
+    // The switch was just saved from here, so its card keeps whatever else it had unsaved and
+    // does not turn unsaved because of this one.
+    const form = box.closest('form[data-section]');
+    if (form) rebaseSaved(form, box);
+  });
   await refreshStatus();
 }
 document.getElementById('download-checks-list')?.addEventListener('change', event => {
@@ -634,6 +1147,249 @@ ready.then(refreshStatus);
 // No point probing every service while nobody is looking; catch up when the tab returns.
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 30_000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus(); });
+
+// ────────────────────────────────────────────────────────────────
+// AcoustID account (Download checks)
+// ────────────────────────────────────────────────────────────────
+// The account row draws the server's view of the link, one state at a time, with its buttons.
+// Connect opens a tab inside the click (a tab opened later is blocked) and points it at AcoustID's
+// page once Octo has the code; while the link waits the row is read every 3 s, and once connected
+// the tab is closed. Every button sits inside the settings form, so each is type="button".
+const ACOUSTID_SAVE_FAILED = 'Octo could not save this connection, so it ends when Octo restarts. Check that Octo can write to its config folder.';
+const ACOUSTID_NO_ANSWER = "AcoustID didn't answer. Try again in a moment.";
+// The note under a Soulseek source line while its switch waits for a restart. Equal to the
+// server's SOULSEEK_TURNED_ON and SOULSEEK_TURNED_OFF.
+const SOULSEEK_RESTART_WORDS = {
+  on: 'Turned on. Restart Octo to apply.',
+  off: 'Turned off. Restart Octo to apply.',
+};
+
+// The sentence under the Last.fm page header; it is the same text as `LASTFM_KEY_WORDS` in the
+// server's system.rs.
+const LASTFM_KEY_WORDS = 'A working key adds Last.fm to radio, artist mixes and search, and lets Octo scrobble. Since December 1, 2026 a key needs Last.fm Pro.';
+
+function fillLastFmKeyWords() {
+  const span = document.getElementById('lastfm-key-words');
+  if (span) span.textContent = LASTFM_KEY_WORDS;
+}
+fillLastFmKeyWords();
+
+const ACOUSTID_CONNECT_WORDS = {
+  before: "Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording.",
+  after: "Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording.",
+};
+// Every state carries a dot (so its words never move sideways between states): ok with a key in
+// use, warn for something to do soon, bad for a refusal, pending while AcoustID's word is awaited,
+// off for nothing in use.
+function acoustIdRowParts(view) {
+  const connect = label => ({ action: 'connect', label, kind: 'primary' });
+  const quiet = (action, label) => ({ action, label, kind: 'ghost' });
+  const again = [connect('Connect again'), quiet('clear', 'Clear')];
+  switch (view.state) {
+    case 'idle':
+      return { dot: 'off', text: view.deadlinePassed ? ACOUSTID_CONNECT_WORDS.after : ACOUSTID_CONNECT_WORDS.before, actions: [connect('Connect AcoustID')] };
+    case 'pending':
+      return {
+        dot: 'pending',
+        text: 'Open AcoustID and approve Octo, or go to acoustid.org/link on any device and enter',
+        code: view.code,
+        until: view.expiresUtc,
+        actions: [{ action: 'open', label: 'Open AcoustID', kind: 'primary', href: view.url }, quiet('copy', 'Copy code'), quiet('cancel', 'Cancel')],
+      };
+    case 'checking':
+      // The code stays, a step quieter, so the row does not collapse while the person comes back.
+      return { dot: 'pending', text: 'Waiting for AcoustID to confirm.', code: view.code, used: true, actions: [quiet('cancel', 'Cancel')] };
+    case 'connected':
+      return { dot: view.saved === false ? 'warn' : 'ok', text: 'Connected to your AcoustID account', actions: [quiet('disconnect', 'Disconnect')] };
+    case 'notTaking':
+      return { dot: 'warn', text: 'Connected, but AcoustID is not taking this connection yet. Octo tries again in a few minutes.', actions: [quiet('disconnect', 'Disconnect')] };
+    case 'pasted':
+      return { dot: 'ok', text: 'Using the user key you pasted.', actions: [] };
+    case 'pastedRefused':
+      return { dot: 'bad', text: 'AcoustID does not accept the user key you pasted.', actions: [connect('Connect AcoustID')] };
+    case 'declined':
+      return { dot: 'off', text: 'You declined on acoustid.org.', actions: again };
+    case 'expired':
+      return { dot: 'off', text: view.wasApproved ? 'AcoustID ended the connection after a year without use.' : 'The code ran out before it was used.', actions: again };
+    case 'revoked':
+    case 'unknown':
+      return { dot: 'bad', text: 'AcoustID no longer accepts this connection.', actions: again };
+    case 'otherApp':
+      return { dot: 'warn', text: 'This connection was made through a different application key than Octo uses now.', actions: [connect('Connect again')] };
+    case 'off':
+      return { dot: 'off', text: 'AcoustID is off because its application key says off. Clear it under Use your own AcoustID application to turn AcoustID on.', actions: [] };
+    case 'noAppKey':
+      return { dot: 'bad', text: 'This server was built without an AcoustID application for Octo. Add one under Use your own AcoustID application, then connect your account.', actions: [] };
+    case 'appKeyRefused':
+      return { dot: 'bad', text: 'AcoustID refused every application key Octo has.', actions: [] };
+    default:
+      return null;
+  }
+}
+function acoustIdUntil(utc) {
+  const at = new Date(utc);
+  return Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+function acoustIdMarkup(view) {
+  const parts = acoustIdRowParts(view);
+  if (!parts) return '';
+  const until = parts.code && !parts.used ? acoustIdUntil(parts.until) : '';
+  const button = part => part.href
+    ? `<a class="btn btn-${part.kind}" href="${escapeHtml(part.href)}" target="_blank" rel="noopener" data-acoustid="${part.action}">${escapeHtml(part.label)}</a>`
+    : `<button type="button" class="btn btn-${part.kind}" data-acoustid="${part.action}">${escapeHtml(part.label)}</button>`;
+  return `<div class="acoustid-state" data-state="${escapeHtml(view.state)}">
+      <p class="acoustid-words">${parts.dot ? `<span class="status-dot ${parts.dot}" aria-hidden="true"></span>` : ''}<span>${escapeHtml(parts.text)}</span></p>
+      ${parts.code ? `<p class="acoustid-code${parts.used ? ' is-used' : ''}">${escapeHtml(parts.code)}</p>${until ? `<p class="acoustid-until">The code works until ${escapeHtml(until)}.</p>` : ''}` : ''}
+      ${view.saved === false ? `<p class="field-error field-warn">${escapeHtml(ACOUSTID_SAVE_FAILED)}</p>` : ''}
+    </div>
+    ${parts.actions.length ? `<div class="acoustid-actions">${parts.actions.map(button).join('')}</div>` : ''}`;
+}
+
+let acoustIdView = null;
+let acoustIdTab = null;
+let acoustIdTimer = null;
+let acoustIdPressing = false;
+let acoustIdOwed = null;
+const ACOUSTID_WAITING = new Set(['pending', 'checking']);
+const ACOUSTID_ENDED = new Set(['declined', 'expired', 'revoked', 'unknown']);
+
+function acoustIdCloseTab() {
+  try { acoustIdTab?.close(); } catch { /* not ours to close any more */ }
+  acoustIdTab = null;
+}
+
+// Draws the account row from the server's view (the status read or the link route), and reads the
+// link every 3 s while it waits. Never during a press on one of its buttons.
+function renderAcoustIdLink(view) {
+  const holder = document.getElementById('acoustid-link');
+  if (!holder || !view || typeof view.state !== 'string') return;
+  const before = acoustIdView?.state;
+  acoustIdView = view;
+  if (ACOUSTID_WAITING.has(before) && view.state === 'connected') {
+    acoustIdCloseTab();
+    toast('Connected to your AcoustID account.', 'ok');
+    refreshStatus();
+  } else if (ACOUSTID_WAITING.has(before) && ACOUSTID_ENDED.has(view.state)) {
+    acoustIdCloseTab();
+  }
+  acoustIdWatch(view);
+  const markup = acoustIdMarkup(view);
+  if (holder.dataset.rendered !== markup) {
+    if (acoustIdPressing) {
+      acoustIdOwed = view;
+      return;
+    }
+    holder.innerHTML = markup;
+    holder.dataset.rendered = markup;
+  }
+  const refused = document.getElementById('acoustid-pasted-refused');
+  const pasted = document.querySelector('[name="Soulseek.AcoustIdUserApiKey"]');
+  if (refused) refused.hidden = !view.pastedRefused;
+  if (pasted) {
+    if (view.pastedRefused) pasted.setAttribute('aria-invalid', 'true');
+    else pasted.removeAttribute('aria-invalid');
+  }
+  const paste = document.getElementById('acoustid-paste');
+  if (paste && view.pastedRefused && paste.dataset.openedForRefusal !== 'true') {
+    paste.open = true;
+    paste.dataset.openedForRefusal = 'true';
+  } else if (paste && !view.pastedRefused) {
+    delete paste.dataset.openedForRefusal;
+  }
+  if (view.ownAppKeySet || view.state === 'off' || view.state === 'noAppKey') openOwnAppOnce();
+}
+
+function acoustIdWatch(view) {
+  const waiting = ACOUSTID_WAITING.has(view?.state);
+  if (waiting && !acoustIdTimer) {
+    acoustIdTimer = setInterval(loadAcoustIdLink, 3_000);
+  } else if (!waiting && acoustIdTimer) {
+    clearInterval(acoustIdTimer);
+    acoustIdTimer = null;
+  }
+}
+
+async function loadAcoustIdLink() {
+  try {
+    const r = await api('/api/admin/acoustid/link', { cache: 'no-store' });
+    if (r.ok) renderAcoustIdLink(await r.json());
+  } catch { /* read again on the next tick */ }
+}
+
+function acoustIdPressEnded() {
+  if (!acoustIdPressing) return;
+  acoustIdPressing = false;
+  if (!acoustIdOwed) return;
+  const owed = acoustIdOwed;
+  acoustIdOwed = null;
+  setTimeout(() => renderAcoustIdLink(owed), 0);
+}
+
+// Connect, Cancel, Disconnect (after a confirm) and Clear, from the account row or a downloads
+// line; Copy code copies the waiting code. Open AcoustID is a plain link.
+async function acoustIdAction(action, button) {
+  if (action === 'open') return;
+  if (action === 'copy') {
+    const code = acoustIdView?.code;
+    if (!code) return;
+    try { await navigator.clipboard.writeText(code); toast('Code copied.', 'ok'); }
+    catch { await askDialog({ title: 'Copy this code', message: 'Enter it at acoustid.org/link.', confirm: 'Done', cancel: null, input: { value: code, readOnly: true } }); }
+    return;
+  }
+  const device = acoustIdView?.device;
+  if (action === 'disconnect'
+      && !(await askConfirm('Disconnect AcoustID?', 'From January 1, 2027 Octo cannot name the exact recording of each download without it.', 'Disconnect', true))) return;
+  // The tab has to open inside the click or the browser blocks it; AcoustID's page goes into it
+  // once Octo has the code.
+  let tab = null;
+  if (action === 'connect') {
+    tab = window.open('', 'acoustid-link');
+    try {
+      tab?.document.write('<title>AcoustID</title><p style="font:15px system-ui;padding:32px;color:#555">Opening AcoustID…</p>');
+    } catch { /* already showing AcoustID */ }
+  }
+  if (button) button.disabled = true;
+  try {
+    const path = action === 'connect' ? '/api/admin/acoustid/link' : `/api/admin/acoustid/link/${action}`;
+    const body = action === 'connect' ? { returnUrl: `${location.origin}/admin/#checks/acoustid-account` } : {};
+    const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw await failure(r, ACOUSTID_NO_ANSWER);
+    const view = await r.json().catch(() => ({}));
+    if (action === 'connect') {
+      if (view.state === 'pending' && view.url && tab && !tab.closed) {
+        // AcoustID's page gets no hold on this one.
+        try { tab.opener = null; } catch { /* ignore */ }
+        tab.location.href = view.url;
+        acoustIdTab = tab;
+      } else {
+        try { tab?.close(); } catch { /* ignore */ }
+        if (view.state === 'pending' && !tab) toast('Your browser kept the AcoustID tab from opening. Use Open AcoustID.', 'error');
+      }
+    } else if (action === 'cancel') {
+      acoustIdCloseTab();
+    } else if (action === 'disconnect' && view.state === 'idle') {
+      toast(device ? `Disconnected. Also remove "${device}" at acoustid.org/my-keys.` : 'Disconnected. Also remove Octo at acoustid.org/my-keys.', 'ok');
+    }
+    renderAcoustIdLink(view);
+    await refreshStatus();
+  } catch (e) {
+    try { tab?.close(); } catch { /* ignore */ }
+    const words = failureWords(e, ACOUSTID_NO_ANSWER);
+    if (words) toast(words, 'error');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+for (const id of ['acoustid-link', 'download-checks-list', 'setup-checklist']) {
+  document.getElementById(id)?.addEventListener('click', event => {
+    const target = event.target.closest?.('[data-acoustid]');
+    if (target) acoustIdAction(target.dataset.acoustid, target.tagName === 'BUTTON' ? target : null);
+  });
+}
+document.getElementById('acoustid-link')?.addEventListener('pointerdown', () => { acoustIdPressing = true; });
+for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, acoustIdPressEnded);
+document.addEventListener?.('pointermove', event => { if (event.buttons === 0) acoustIdPressEnded(); });
 
 // Lidarr's card: each follow Octo cannot settle (a download of Octo's left Lidarr's queue while its
 // client lists nothing else, so nothing proves it gone) has its line and the admin's Put Lidarr
@@ -661,6 +1417,8 @@ function renderLidarrFollows(follows) {
   if (shown.length && dot?.classList.contains('ok')) dot.className = 'status-dot warn';
 }
 
+const PUT_BACK_FAILED = "Couldn't put Lidarr back for this follow. Try again in a moment.";
+
 // Put Lidarr back for one follow, as a Navidrome admin's own sign-in (asked for when missing),
 // then the status read again: a follow put back leaves the card. A refusal says why under the
 // button, which can be pressed again.
@@ -673,9 +1431,9 @@ async function putLidarrBack(button) {
   status.classList?.remove('is-error');
   try {
     const response = await parityFetch('/api/admin/lidarr/put-back', parityJson({ follow }), status);
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, PUT_BACK_FAILED);
   } catch (error) {
-    status.textContent = error.message;
+    status.textContent = failureWords(error, PUT_BACK_FAILED);
     status.classList?.add('is-error');
     button.disabled = false;
     return;
@@ -696,28 +1454,27 @@ let lastLibraryStatus = null;
 
 // Without the saved values every form still holds its HTML defaults, and saving one would write
 // blanks and false over real settings. So when they cannot be loaded, saving is switched off.
-function setSettingsAvailable(ok, reason = '') {
+function setSettingsAvailable(ok, words = '') {
   const banner = document.getElementById('settings-unavailable');
   if (banner) {
     banner.hidden = ok;
     const msg = banner.querySelector('.msg');
-    if (msg) msg.textContent = ok ? '' : `Octo could not load its settings (${reason}).`;
+    if (msg) msg.textContent = ok ? '' : words;
   }
   document.querySelectorAll('form[data-section] button[type="submit"], #raw-form button[type="submit"]')
     .forEach(button => { button.disabled = !ok; });
 }
 document.getElementById('settings-retry')?.addEventListener('click', () => loadSettings());
 
+const SETTINGS_UNREADABLE = "Octo couldn't read its settings. Reload the page to try again.";
+
 async function loadSettings() {
   let r;
   try {
     r = await api('/api/admin/settings', { cache: 'no-store' });
-  } catch (e) {
-    setSettingsAvailable(false, e.message || 'no answer');
-    return;
-  }
-  if (!r.ok) {
-    setSettingsAvailable(false, `HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, SETTINGS_UNREADABLE);
+  } catch (error) {
+    setSettingsAvailable(false, failureWords(error, SETTINGS_UNREADABLE) || SETTINGS_UNREADABLE);
     return;
   }
   currentSettings = await r.json();
@@ -726,6 +1483,7 @@ async function loadSettings() {
   if (invalid) invalid.hidden = currentSettings?._meta?.ConfigFileValid !== false;
 
   ensureKeepDaysChoice(currentSettings?.Listening?.KeepDays);
+  ensureTagRateChoice(currentSettings?.LibraryActions?.TagCheckPerHour);
   // Populate every <input>/<select> whose name="Section.Key" matches.
   document.querySelectorAll('[name]').forEach(el => {
     if (!el.name?.includes('.')) return;
@@ -738,19 +1496,32 @@ async function loadSettings() {
   });
 
   syncPlaybackSourceControl();
+  syncSaveSongsInControl();
+  syncLibraryOptionsFold();
   syncMornyeNotifyRow();
+  syncNotificationsPage();
   updateStreamSettings();
-  updateRadioPublicationSettings();
-  updateDownloadOnPlaySettings();
   renderHeartSourceOrder(currentSettings?.Subsonic?.HeartDownloadSources);
+  updateYouTubeFormat();
   renderLyricsSources(currentSettings?.Metadata?.LyricsSources ?? '');
   renderRadioDiscovery(currentSettings?.LastFm?.DiscoveryStations);
   renderRejectedPeerCount();
   renderGenreMappings(currentSettings?.Genre?.Mappings);
   renderGenreBlocklist(currentSettings?.Genre?.Blocklist);
   syncGenreUnknownRow();
+  syncLanguagePick();
   renderLibraryActions(currentSettings?.LibraryActions?.Actions);
   renderLibraryActionUsers(currentSettings?.LibraryActions?.AllowedUsers);
+  syncLibraryActionsNotice();
+  renderListenBrainzTokens(currentSettings?.ListenBrainz?.UserTokens);
+  renderNewShareMirror();
+  syncLbReach();
+  fillLastFmKeyWords();
+  syncMinSizeMb();
+  syncLidarrGets();
+  syncAsianScriptsHold();
+  renderSourceUse();
+  syncAlbumHeartsWarning();
   // retry: false, so a page load never pops a sign-in prompt. Without a session the section
   // simply stays empty until the user asks for a preview.
   loadGenreBackfill();
@@ -760,7 +1531,6 @@ async function loadSettings() {
   loadAnimatedArt();
   loadLyricsLibrary();
   loadLyricsChoices();
-  loadRadioStatus();
   loadCharts();
   loadQualityUpgrade();
   // Again here, so saving a songs-an-hour value enables its Pause button straight away.
@@ -771,10 +1541,7 @@ async function loadSettings() {
   if (document.querySelector('[data-pane="spotiflac"].active')) loadMornyeNow();
 
   // Meta references
-  const cfgPath = document.getElementById('meta-config-path');
-  if (cfgPath && currentSettings?._meta?.ConfigFilePath) {
-    cfgPath.textContent = currentSettings._meta.ConfigFilePath;
-  }
+  fillConfigWhere();
   const version = document.getElementById('meta-version');
   if (version && currentSettings?._meta?.Version) {
     version.textContent = currentSettings._meta.Version;
@@ -782,11 +1549,13 @@ async function loadSettings() {
   renderSlskdOpen();
 
   renderOctoAddresses();
-  updateDiscoveryBanner();
   buildSegments();
   syncSegments(false);
   renderLayoutRows();
   showLayoutCapsProblem(currentSettings?._meta?.LayoutCapsProblem);
+  renderTrustedProxies();
+  renderNavidromeAdminLine();
+  syncProxyFold();
   loadLayoutPreview(true);
   if (currentSettings?.Lidarr?.BaseUrl && currentSettings?.Lidarr?.ApiKey) {
     loadLidarrOptions();
@@ -794,7 +1563,10 @@ async function loadSettings() {
 
   bindSecretPlaceholders();
   renderRestartPending();
-  renderSetupChecklist();
+  if (lastStatus && !statusShowsFailure) statusCards(lastStatus).forEach(([k, v]) => setStatusCard(k, v));
+
+  // Held rows are worked out from the filled values, before those values count as "unchanged".
+  syncDependents();
 
   // Everything above has filled the forms from what is saved, so this is what "unchanged" means.
   document.querySelectorAll('form[data-section]').forEach(form => {
@@ -844,35 +1616,228 @@ function renderRestartPending() {
     ?.addEventListener('click', () => document.getElementById('restart-btn')?.click());
 }
 
+// ── Dependents
+// A row, card or section that only applies while another control is on says so in its markup:
+//   data-depends-on="a b"   on when every listed control is on
+//   data-depends-any="a b"  on when any listed control is on
+//   data-depends-when="v1|v2"  the values of a listed select that count as on
+//   data-depends-hide       hidden instead of dimmed while held
+// syncDependents reads those attributes and holds or releases each container. A held container
+// gets is-held and aria-disabled, its fields get disabled plus data-held, and data-held-by names
+// the first listed control that is off. Held fields still save (collectPatch reads data-held).
+const DEPENDS_SELECTOR = '[data-depends-on], [data-depends-any]';
+let dependentParents = new Set();
+
+function dependsIds(container) {
+  return (container.getAttribute('data-depends-on') ?? container.getAttribute('data-depends-any') ?? '')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+// A switch is on when checked; a select with data-depends-when is on for the listed values and
+// otherwise for any value; any other field is on when it holds something.
+function dependsParentOn(parent, container) {
+  if (parent.type === 'checkbox' || parent.type === 'radio') return parent.checked;
+  const when = container.getAttribute('data-depends-when');
+  if (when !== null) return when.split('|').includes(parent.value);
+  return parent.value !== '';
+}
+
+// root limits which containers and fields are written; what is held is always worked out over
+// the whole document, so a control inside a held container counts as off wherever it sits.
+function syncDependents(root = document) {
+  const containers = Array.from(document.querySelectorAll(DEPENDS_SELECTOR));
+  const known = new Set();
+  containers.forEach(container => dependsIds(container).forEach(id => known.add(id)));
+  dependentParents = known;
+
+  const memo = new Map();
+  const visiting = new Set();
+  const stateOf = container => {
+    if (memo.has(container)) return memo.get(container);
+    if (visiting.has(container)) return { held: true, by: null };
+    visiting.add(container);
+    const isOn = parent => {
+      const holder = parent.closest(DEPENDS_SELECTOR);
+      return dependsParentOn(parent, container) && !(holder && stateOf(holder).held);
+    };
+    const parents = dependsIds(container).map(id => document.getElementById(id)).filter(Boolean);
+    let held = false;
+    let by = null;
+    if (container.hasAttribute('data-depends-any')) {
+      held = parents.length > 0 && !parents.some(isOn);
+      by = held ? parents[0].id : null;
+    } else {
+      const off = parents.find(parent => !isOn(parent));
+      held = Boolean(off);
+      by = off ? off.id : null;
+    }
+    const outer = container.parentElement?.closest(DEPENDS_SELECTOR);
+    if (outer && stateOf(outer).held) held = true;
+    visiting.delete(container);
+    const state = { held, by };
+    memo.set(container, state);
+    return state;
+  };
+
+  const inRoot = el => root === document || root.contains(el);
+  const hold = (el, held) => {
+    if (held) {
+      if (!el.disabled) { el.disabled = true; el.setAttribute('data-held', ''); }
+    } else if (el.hasAttribute('data-held')) {
+      el.removeAttribute('data-held');
+      if (!el.hasAttribute('data-held-note')) el.disabled = false;
+    }
+  };
+
+  let segmentChanged = false;
+  containers
+    .filter(container => root === document || root.contains(container) || container.contains(root))
+    .forEach(container => {
+      const { held, by } = stateOf(container);
+      container.classList.toggle('is-held', held);
+      if (container.hasAttribute('data-depends-hide')) container.hidden = held;
+      else if (held) container.setAttribute('aria-disabled', 'true');
+      else container.removeAttribute('aria-disabled');
+      if (held && by) container.setAttribute('data-held-by', by);
+      else container.removeAttribute('data-held-by');
+
+      Array.from(container.querySelectorAll('input, select, textarea, [data-held-too]'))
+        .filter(inRoot)
+        .forEach(el => hold(el, held));
+
+      const segments = new Set(container.querySelectorAll('.seg[data-seg-for]'));
+      container.querySelectorAll('select[id]').forEach(select => {
+        document.querySelectorAll(`.seg[data-seg-for="${select.id}"]`).forEach(seg => segments.add(seg));
+      });
+      segments.forEach(seg => {
+        if (seg.classList.contains('is-held') !== held) segmentChanged = true;
+        seg.classList.toggle('is-held', held);
+        seg.querySelectorAll('button').forEach(button => hold(button, held));
+      });
+    });
+
+  Array.from(document.querySelectorAll('[data-held-only]')).filter(inRoot).forEach(el => {
+    const owner = el.closest(DEPENDS_SELECTOR);
+    if (!owner) return;
+    const { held, by } = stateOf(owner);
+    const only = el.getAttribute('data-held-for');
+    el.hidden = !(held && (only === null || only === by));
+  });
+  if (segmentChanged) syncSegments(false);
+}
+
+// Holds one control for a reason of its own (a missing setting, a read-only value) and says why
+// in a line under its row's description. A container release never frees it. Releasing it hands
+// the control back to any container hold that still applies.
+function holdControl(el, held, note = '') {
+  if (!el) return;
+  const info = el.closest('.set-row')?.querySelector('.set-info') ?? null;
+  info?.querySelectorAll('.set-held-note').forEach(line => line.remove());
+  if (held) {
+    el.disabled = true;
+    el.setAttribute('data-held-note', note);
+    el.removeAttribute('data-held');
+    if (info && note) {
+      const line = document.createElement('div');
+      line.className = 'set-held-note';
+      line.textContent = note;
+      info.appendChild(line);
+    }
+    return;
+  }
+  el.removeAttribute('data-held-note');
+  el.disabled = false;
+  syncDependents();
+}
+
+// A change to any control something depends on holds or releases its dependents at once.
+function dependentsChanged(event) {
+  if (dependentParents.has(event.target?.id)) syncDependents();
+}
+document.addEventListener('change', dependentsChanged);
+document.addEventListener('input', dependentsChanged);
+// ── end Dependents
+
+// ── Saving
+
 // ── Unsaved changes ─────────────────────────────────────────────────────────
-// A form's fingerprint is what its visible controls hold. Heart rows carry their source name,
+// A card's fingerprint is what its visible controls hold. Heart rows carry their source name,
 // because reordering them changes no value, only the order.
-// A row marked data-own-save saves itself the moment it changes, so it never makes its card
-// unsaved and Undo changes leaves it alone.
-function formControls(form, selector) {
-  return Array.from(form.querySelectorAll(selector)).filter(el => !el.closest('[data-own-save]'));
+// A row marked data-own-save saves itself the moment it changes, and rows drawn from a hidden
+// JSON field sit inside a data-json-rows holder (the JSON field itself stays outside it). Neither
+// makes its card unsaved, and Undo changes leaves both alone.
+// An entry is one control as it stood: its key, the element, its value and checked state, and
+// whether it counts toward the fingerprint (a hidden field is saved and restored, but a change
+// to one alone never marks the card unsaved).
+function entryKeyOf(el) {
+  return `${el.closest('.source-priority-row')?.querySelector('.source-title')?.textContent ?? ''}|${el.name || el.id}`;
+}
+
+function entryOf(el) {
+  return { key: entryKeyOf(el), el, value: el.value, checked: el.checked, inFingerprint: el.type !== 'hidden' };
+}
+
+function entriesOf(form) {
+  return Array.from(form.querySelectorAll('input, select, textarea'))
+    .filter(el => !el.closest('[data-own-save], [data-json-rows]') && el.id !== 'f-tag-language-pick')
+    .map(entryOf);
+}
+
+// What a save sends and what it will count as saved, both read at the same moment.
+function captureForm(form) {
+  return { patch: collectPatch(form), entries: entriesOf(form) };
+}
+
+function fingerprintOf(entries) {
+  return JSON.stringify(entries
+    .filter(entry => entry.inFingerprint)
+    .map(entry => `${entry.key}|${entry.el.type === 'checkbox' ? entry.checked : entry.value}`));
 }
 
 function formFingerprint(form) {
-  return JSON.stringify(formControls(form, 'input:not([type="hidden"]), select, textarea')
-    .map(el => `${el.closest('.source-priority-row')?.querySelector('.source-title')?.textContent ?? ''}|${el.name || el.id}|${el.type === 'checkbox' ? el.checked : el.value}`));
+  return fingerprintOf(entriesOf(form));
 }
 
 function markClean(form) {
-  form.dataset.saved = formFingerprint(form);
   // What every control held when saved, for Undo changes.
-  form._snapshot = formControls(form, 'input, select, textarea')
-    .map(el => ({ el, value: el.value, checked: el.checked }));
+  form._snapshot = entriesOf(form);
+  form.dataset.saved = fingerprintOf(form._snapshot);
+  updateDirty(form);
+}
+
+// Makes one control's current value count as saved, leaving the card's other edits alone. The
+// control is found by its key, which a redrawn row keeps and an element reference does not.
+function rebaseSaved(form, el) {
+  const snapshot = form._snapshot || [];
+  const key = entryKeyOf(el);
+  const entry = snapshot.find(item => item.el === el) ?? snapshot.find(item => item.key === key);
+  if (entry) {
+    entry.value = el.value;
+    entry.checked = el.checked;
+  }
+  form.dataset.saved = fingerprintOf(snapshot);
+  syncDependents();
   updateDirty(form);
 }
 
 // Puts a card back the way it was last saved. Lists drawn from a hidden JSON field (heart and
 // lyrics sources, genre rules, pinned stations, library actions) are drawn again from it.
 function revertForm(form) {
-  (form._snapshot || []).forEach(({ el, value, checked }) => {
-    if (!el.isConnected) return;
-    if (el.type === 'checkbox') el.checked = checked;
-    else el.value = value;
+  if (form.querySelector('[name="LibraryActions.TagCheckPerHour"]')) ensureTagRateChoice(currentSettings?.LibraryActions?.TagCheckPerHour);
+  const snapshot = form._snapshot || [];
+  const live = entriesOf(form);
+  const countOf = (entries, key) => entries.filter(entry => entry.key === key).length;
+  snapshot.forEach(entry => {
+    let target = entry.el.isConnected ? entry.el : null;
+    // A row that was drawn again is found by its key, but only when that key names one control
+    // on both sides; otherwise the redraw below puts it back.
+    if (!target && countOf(snapshot, entry.key) === 1 && countOf(live, entry.key) === 1) {
+      target = live.find(item => item.key === entry.key).el;
+    }
+    if (!target) return;
+    if (target.type === 'checkbox') target.checked = entry.checked;
+    else target.value = entry.value;
   });
   const redraw = {
     'f-heart-download-sources': value => renderHeartSourceOrder(JSON.parse(value || '[]')),
@@ -881,24 +1846,31 @@ function revertForm(form) {
     'radio-discovery-json': value => renderRadioDiscovery(JSON.parse(value || '[]')),
     'genre-mappings-json': value => renderGenreMappings(JSON.parse(value || '[]')),
     'library-actions-json': value => renderLibraryActions(JSON.parse(value || '[]')),
+    'f-lb-user-tokens': value => renderListenBrainzTokens(JSON.parse(value || '{}')),
   };
   Object.entries(redraw).forEach(([id, draw]) => {
     const field = form.querySelector(`#${id}`);
     if (field) { try { draw(field.value); } catch { /* keeps what is drawn */ } }
   });
   form.querySelectorAll('.field-error').forEach(el => { el.hidden = true; });
+  if (form.id === 'trusted-proxies-form') renderTrustedProxies();
   syncPlaybackSourceControl();
+  syncSaveSongsInControl();
   updateStreamSettings();
-  updateRadioPublicationSettings();
-  updateDownloadOnPlaySettings();
+  updateYouTubeFormat();
+  syncMinSizeMb();
+  syncAlbumHeartsWarning();
   syncGenreUnknownRow();
-  updateDiscoveryBanner();
+  syncLibraryActionsNotice();
+  syncLanguagePick();
+  syncDependents();
   syncSegments(false);
   form.querySelector('.form-actions')?.classList.remove('dirty');
   // The card now holds exactly what was saved. A list drawn again from its tidied JSON can differ
   // from the rows on screen at save time (a trimmed space, a switched-off source moved last), so
   // this is the new picture of "unchanged", or the card would stay marked unsaved.
-  form.dataset.saved = formFingerprint(form);
+  form._snapshot = entriesOf(form);
+  form.dataset.saved = fingerprintOf(form._snapshot);
   updateDirty(form);
 }
 
@@ -917,17 +1889,18 @@ function updateDirty(form) {
   const actions = form.querySelector('.form-actions');
   actions?.classList.toggle('unsaved', unsaved);
   const status = actions?.querySelector('.unsaved-status');
-  const statusText = unsaved ? 'Unsaved changes' : '';
+  const unsavedWords = unsaved ? 'Unsaved changes' : '';
   // Only when it changes: rewriting it swaps the text node, which the form's MutationObserver
   // would take as an edit and check again, every frame, and a live region would re-announce.
-  if (status && status.textContent !== statusText) status.textContent = statusText;
+  if (status && status.textContent !== unsavedWords) status.textContent = unsavedWords;
   updateNavDirty();
 }
 
+// The sidebar item of a page with unsaved edits, and the view button of a view holding them,
+// carry a dot and, for screen readers, " (unsaved changes)". Any unsaved form counts, the
+// settings file's editor included.
 function updateNavDirty() {
-  navItems.forEach(item => {
-    const pane = document.querySelector(`section[data-pane="${item.dataset.tab}"]`);
-    const unsaved = !!pane?.querySelector('form.unsaved');
+  const markUnsaved = (item, unsaved) => {
     item.classList.toggle('has-unsaved', unsaved);
     let hint = item.querySelector('.unsaved-hint');
     if (unsaved && !hint) {
@@ -938,6 +1911,14 @@ function updateNavDirty() {
     } else if (!unsaved && hint) {
       hint.remove();
     }
+  };
+  navItems.forEach(item => {
+    const pane = document.querySelector(`section[data-pane="${item.dataset.tab}"]`);
+    markUnsaved(item, !!pane?.querySelector('form.unsaved'));
+  });
+  document.querySelectorAll('.page-views [data-view-tab]').forEach(tab => {
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    markUnsaved(tab, !!panel?.querySelector('form.unsaved'));
   });
 }
 
@@ -960,6 +1941,9 @@ function ensureSaveBar(form) {
     <button type="button" class="btn btn-ghost form-undo">${icon('i-arrow-counter-clockwise')}<span>Undo changes</span></button>
     ${form.id === 'lidarr-connection-form' ? `<button type="button" class="btn btn-ghost" id="lidarr-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     ${form.id === 'spotiflac-connection-form' ? `<button type="button" class="btn btn-ghost" id="spotiflac-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
+    ${form.id === 'soulseek-connection-form' ? `<button type="button" class="btn btn-ghost" id="soulseek-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
+    ${form.id === 'notify-transports-form' ? `<button type="button" class="btn btn-ghost" id="notify-send-test">${icon('i-paper-plane-tilt')}<span>Send test</span></button>` : ''}
+    ${form.id === 'subsonic-connection-form' ? `<button type="button" class="btn btn-ghost" id="navidrome-test-connection">${icon('i-plugs-connected')}<span>Test connection</span></button>` : ''}
     <span class="unsaved-status" aria-live="polite"></span>
     <span class="saved-status" role="status"></span>
     <span class="restart-hint">
@@ -975,7 +1959,8 @@ function ensureSaveBar(form) {
 }
 
 // Ctrl+S (Cmd+S on a Mac) saves the card being edited: the one holding the keyboard, or else
-// the only card on this page with unsaved changes. Never the browser's own "save page".
+// the only card with unsaved changes in the view on screen. A card in a hidden view is never
+// saved; its view button carries the unsaved dot. Never the browser's own "save page".
 document.addEventListener('keydown', event => {
   if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return;
   event.preventDefault();
@@ -983,12 +1968,18 @@ document.addEventListener('keydown', event => {
   const pane = document.querySelector('section[data-pane].active');
   let form = document.activeElement?.closest('form[data-section], #raw-form');
   if (!form) {
-    const unsaved = pane ? Array.from(pane.querySelectorAll('form[data-section].unsaved')) : [];
+    const unsaved = pane
+      ? Array.from(pane.querySelectorAll('form[data-section].unsaved')).filter(card => !card.closest('[hidden]'))
+      : [];
     if (unsaved.length === 1) form = unsaved[0];
-    else if (pane?.dataset.pane === 'raw' && rawDirty) form = rawForm;
+    else if (pane?.dataset.pane === 'raw' && rawDirty) {
+      // The settings file's edits live in its Edit view: show that view, then save from it.
+      showView('raw', 'edit');
+      form = rawForm;
+    }
   }
   const submit = form?.querySelector('button[type="submit"]');
-  if (form && submit && !submit.disabled) form.requestSubmit(submit);
+  if (form && submit && !submit.disabled && !submit.closest('[hidden]')) form.requestSubmit(submit);
 });
 
 // What a save said, in the card's own bar: a tick and the time, or what went wrong.
@@ -1015,7 +2006,8 @@ function collectPatch(form) {
 
   form.querySelectorAll('[name]').forEach(el => {
     if (invalid || !el.name?.includes('.')) return;
-    if (el.disabled) return;
+    // A control held by a switch above it or by a note still saves; one disabled by other code does not.
+    if (el.disabled && !el.hasAttribute('data-held') && !el.hasAttribute('data-held-note')) return;
     // A select nobody could choose from has nothing to say; saving "" would clear a setting.
     if (el.tagName === 'SELECT' && el.options.length === 0) return;
     const [section, key] = el.name.split('.');
@@ -1047,6 +2039,209 @@ function collectPatch(form) {
   return { patch, needsRestart, invalid };
 }
 
+// Saves one card and answers true when it was saved, false when nothing was sent or the save
+// failed (the card's own bar says which). A second call while one runs gets the same answer, so a
+// card never has two requests out. It reads and fills only this card.
+function saveForm(form) {
+  if (form._saving) return form._saving;
+  const run = saveFormRun(form).finally(() => { form._saving = null; });
+  form._saving = run;
+  return run;
+}
+
+async function saveFormRun(form) {
+  if (form.id === 'library-actions-form') {
+    const dry = form.querySelector('[name="LibraryActions.DryRun"]');
+    if (currentSettings?.LibraryActions?.DryRun && dry && !dry.checked
+        && !(await askConfirm('Turn off rehearsal?', "From the next check, a song added to an action playlist, or rated if ratings are on, moves a real file to Octo's trash.", 'Turn off rehearsal', true))) return false;
+  }
+  if (form.id === 'radio-discovery-form' && !syncRadioDiscoveryInput()) return false;
+  if (form.id === 'genre-form' && !syncGenreMappingsInput()) return false;
+  if (form.id === 'library-actions-list-form' && !syncLibraryActionsInput()) return false;
+  if (form.id === 'lastfm-account-form' && !(await lastFmAccountMaySave(form))) return false;
+
+  // What is sent and what will count as saved are read together, so an edit typed while the
+  // request is out stays "Unsaved".
+  const sent = captureForm(form);
+  const { patch, needsRestart, invalid } = sent.patch;
+  if (invalid) {
+    const holder = invalid.dataset.errorFor ? document.getElementById(invalid.dataset.errorFor) : null;
+    const message = "This isn't valid JSON, so nothing was saved.";
+    if (holder) {
+      holder.textContent = message;
+      holder.hidden = false;
+    }
+    saveStatus(form, message, 'error');
+    // A field folded into "More settings" is opened, so the error is where focus lands.
+    invalid.closest('details')?.setAttribute('open', '');
+    invalid.focus();
+    return false;
+  }
+  form.querySelectorAll('.field-error[data-json-error]').forEach(el => { el.hidden = true; });
+
+  const submit = form.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  saveStatus(form, 'Saving…', 'busy');
+  let reread = true;
+
+  try {
+    const response = await api('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!response.ok) throw await failure(response, 'Not saved. Check the values and try again.');
+
+    // The JSON configuration provider reloads asynchronously after the atomic
+    // write. Give it one watcher tick before testing a newly saved connection, and before
+    // asking which saved settings are still waiting on a restart.
+    if (form.id === 'lidarr-connection-form' || needsRestart) await wait(600);
+    try {
+      const settingsResponse = await api('/api/admin/settings', { cache: 'no-store' });
+      if (!settingsResponse.ok) throw await failure(settingsResponse, 'Saved. Reload the page to see the current values.');
+      currentSettings = await settingsResponse.json();
+    } catch {
+      // Saved, but the page could not re-read the result; say which, rather than "Save failed".
+      reread = false;
+    }
+    if (form.id === 'lidarr-connection-form') await loadLidarrOptions();
+    renderOctoAddresses();
+    renderRestartPending();
+    refreshStatus();
+    if (form.id === 'trusted-proxies-form') renderTrustedProxies();
+    // The scrobbling card reads the running settings, which catch up with the file a moment later.
+    if (form.dataset.section === 'lastfm' || form.dataset.section === 'lastfm-scrobble') setTimeout(loadLastFmScrobbling, 700);
+    // The re-check offer follows the account's key, which this save may have changed.
+    if (form.dataset.section === 'checks-account') setTimeout(loadReviewSweep, 700);
+    // Station status sits beside the radio switches, so it is read again once they are saved.
+    if (form.dataset.section === 'lastfm-radio' || form.dataset.section === 'lastfm-personalized') loadRadioStatus();
+    if (form.dataset.section === 'downloads') syncAsianScriptsHold();
+    if (form.dataset.section === 'lidarr-connection') syncLidarrGets();
+    if (form.dataset.section === 'generated-playlists-draw') renderNewShareMirror();
+    if (form.dataset.section === 'listenbrainz') syncLbReach();
+    if (form.dataset.section === 'lastfm') loadRadioKeyState();
+    if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
+    if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
+    if (['subsonic', 'library'].includes(form.dataset.section)) refreshLibraryStatus();
+    if (form.id === 'trusted-proxies-form') syncProxyFold();
+    // The source order redraws so the Mornye row follows the saved switch and address, and the Mornye
+    // now card asks again once the running settings have caught up with the file.
+    if (form.dataset.section?.startsWith('spotiflac')) {
+      renderHeartSourceOrder();
+      syncMornyeNotifyRow();
+      syncAsianScriptsHold();
+      setTimeout(loadMornyeNow, 700);
+    }
+    // The re-check offer on the Verify card follows the saved match score.
+    if (form.dataset.section === 'soulseek-verify' || form.dataset.section?.startsWith('library-actions')) {
+      setTimeout(loadReviewSweep, 700);
+    }
+    if (form.dataset.section === 'library-actions-checks') setTimeout(loadYoutubeCheck, 700);
+    if (form.dataset.section === 'library-actions-tags') setTimeout(loadTagCheck, 700);
+    if (form.dataset.section?.startsWith('library-actions')) setTimeout(loadQualityUpgrade, 700);
+    if (typeof syncLanguagePick === 'function' && form.querySelector('#f-tag-language-pick')) syncLanguagePick();
+    form.querySelector('.form-actions')?.classList.remove('dirty');
+    // A saved admin password is only ever shown as the placeholder; the typed value should not
+    // stay in the page after it has been saved. A field changed since it was sent keeps its text,
+    // and a cleared key stays empty.
+    sent.entries.forEach(entry => {
+      const input = entry.el;
+      if (input.type !== 'password' || !input.name) return;
+      const [section, key] = input.name.split('.');
+      const saved = currentSettings?.[section]?.[key];
+      if (input.value === entry.value && saved && saved === currentSettings?._meta?.SecretPlaceholder) {
+        input.value = saved;
+        entry.value = saved;
+      }
+    });
+    form._snapshot = sent.entries;
+    form.dataset.saved = fingerprintOf(sent.entries);
+    updateDirty(form);
+    const at = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    saveStatus(form, !reread ? 'Saved. Reload the page to see the current values.'
+      : needsRestart ? `Saved at ${at}. Restart Octo to apply it.`
+      : `Saved at ${at}`);
+    return true;
+  } catch (err) {
+    saveStatus(form, failureWords(err, 'Not saved. Check the values and try again.'), 'error');
+    return false;
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+// A row whose control saves the moment it changes. Quick changes to one key share a run: it
+// waits a moment, sends the latest state, and sends again only if the state moved while the
+// request was out. `was` is the state the control showed before this change (a switch passes
+// the opposite of `want`), `restore(state)` puts the control back without firing change, and
+// `after()` runs once after a run that saved.
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const inlineRuns = new Map();   // key -> {confirmed, wanted, done}; exists only while a run is active
+let INLINE_SETTLE_MS = 300;     // how long a run waits for more changes before it sends
+
+function saveInline(key, {was, want, save, restore, row, after}) {
+  const active = inlineRuns.get(key);
+  if (active) { active.wanted = want; return active.done; }
+  const run = {confirmed: was, wanted: want};
+  inlineRuns.set(key, run);
+  run.done = (async () => {
+    let saved = false;
+    let failed = null;
+    try {
+      await wait(INLINE_SETTLE_MS);
+      while (run.wanted !== run.confirmed) {
+        const sent = run.wanted;
+        try { await save(sent); run.confirmed = sent; saved = true; }
+        catch (error) { failed = error; break; }
+      }
+    } finally { inlineRuns.delete(key); }
+    if (failed) { restore(run.confirmed); syncDependents(); savedMark(row, {error: failed}); return; }
+    if (saved) {
+      savedMark(row);
+      try { await after?.(); } catch (error) { console.warn(error); }
+    }
+  })();
+  return run.done;
+}
+
+function inlineBusy(key) { return inlineRuns.has(key); }
+
+// The "Saved" tick beside a row's control, or the line under its description saying why the row
+// did not save. The tick's span keeps its room while hidden, so the control never moves.
+function savedMark(row, {error} = {}) {
+  if (!row) return;
+  const holder = row.querySelector('.set-info') ?? row;
+  const old = holder.querySelector('.set-save-error');
+  let mark = row.querySelector('.set-saved');
+  if (error) {
+    if (mark) { clearTimeout(mark._hide); mark.classList.remove('is-shown'); }
+    old?.remove();
+    const words = failureWords(error, 'Not saved. Try again in a moment.');
+    if (!words) return;
+    const line = document.createElement('div');
+    line.className = 'set-save-error';
+    line.setAttribute('role', 'alert');
+    line.textContent = words;
+    holder.appendChild(line);
+    return;
+  }
+  old?.remove();
+  if (!mark) {
+    mark = document.createElement('span');
+    mark.className = 'set-saved';
+    mark.setAttribute('role', 'status');
+    const control = row.lastElementChild;
+    if (control && control !== holder) row.insertBefore(mark, control);
+    else row.appendChild(mark);
+  }
+  clearTimeout(mark._hide);
+  mark.textContent = '';
+  mark.innerHTML = `${icon('i-check-circle-fill')}<span>Saved</span>`;
+  mark.classList.add('is-shown');
+  mark._hide = setTimeout(() => mark.classList.remove('is-shown'), 2150);
+}
+// ── end Saving
+
 document.querySelectorAll('form[data-section]').forEach(form => {
   ensureSaveBar(form);
 
@@ -1069,109 +2264,19 @@ document.querySelectorAll('form[data-section]').forEach(form => {
   form.addEventListener('change', scheduleDirtyCheck);
   new MutationObserver(scheduleDirtyCheck).observe(form, { childList: true, subtree: true });
 
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    if (form.id === 'radio-discovery-form' && !syncRadioDiscoveryInput()) return;
-    if (form.id === 'genre-form' && !syncGenreMappingsInput()) return;
-    if (form.id === 'library-actions-list-form' && !syncLibraryActionsInput()) return;
-    if (form.id === 'library-actions-form') {
-      const dry = form.querySelector('[name="LibraryActions.DryRun"]');
-      if (currentSettings?.LibraryActions?.DryRun && dry && !dry.checked
-          && !(await askConfirm('Turn off rehearsal mode?', 'From the next check, a track added to an action playlist, or rated if ratings are on, moves a real file into quarantine.', 'Turn off rehearsal', true))) return;
-    }
-
-    if (form.id === 'lastfm-account-form' && !(await lastFmAccountMaySave(form))) return;
-
-    const { patch, needsRestart, invalid } = collectPatch(form);
-    if (invalid) {
-      const holder = invalid.dataset.errorFor ? document.getElementById(invalid.dataset.errorFor) : null;
-      const message = "This isn't valid JSON, so nothing was saved.";
-      if (holder) {
-        holder.textContent = message;
-        holder.hidden = false;
-      }
-      saveStatus(form, message, 'error');
-      // A field folded into "More settings" is opened, so the error is where focus lands.
-      invalid.closest('details')?.setAttribute('open', '');
-      invalid.focus();
-      return;
-    }
-    form.querySelectorAll('.field-error[data-json-error]').forEach(el => { el.hidden = true; });
-
-    const submit = form.querySelector('button[type="submit"]');
-    submit.disabled = true;
-    saveStatus(form, 'Saving…', 'busy');
-    let reread = true;
-
-    try {
-      const r = await api('/api/admin/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      const result = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
-
-      // The JSON configuration provider reloads asynchronously after the atomic
-      // write. Give it one watcher tick before testing a newly saved connection, and before
-      // asking which saved settings are still waiting on a restart.
-      if (form.id === 'lidarr-connection-form' || needsRestart) {
-        await new Promise(resolve => setTimeout(resolve, 600));
-      }
-      try {
-        currentSettings = await (await api('/api/admin/settings', { cache: 'no-store' })).json();
-      } catch {
-        // Saved, but the page could not re-read the result; say which, rather than "Save failed".
-        reread = false;
-      }
-      if (form.id === 'lidarr-connection-form') await loadLidarrOptions();
-      renderOctoAddresses();
-      renderRestartPending();
-      renderSetupChecklist();
-      // The scrobbling card reads the running settings, which catch up with the file a moment later.
-      if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
-      if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
-      if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
-      // The heart priority's Soulseek row says whether SpotiFLAC rides with it, and the Mornye
-      // now card asks again once the running settings have caught up with the file.
-      if (form.dataset.section?.startsWith('spotiflac')) {
-        renderHeartSourceOrder();
-        syncMornyeNotifyRow();
-        setTimeout(loadMornyeNow, 700);
-      }
-      // The re-check offer on the Verify card follows the saved match score.
-      if (form.dataset.section === 'soulseek-verify' || form.dataset.section?.startsWith('library-actions')) {
-        setTimeout(loadReviewSweep, 700);
-      }
-      // The Status page's downloads card follows the Verify card's switch and key.
-      if (form.dataset.section === 'soulseek-verify') refreshStatus();
-      form.querySelector('.form-actions')?.classList.remove('dirty');
-      // A saved admin password is only ever shown as the placeholder; the typed value should
-      // not stay in the page after it has been saved.
-      form.querySelectorAll('input[type="password"][name]').forEach(input => {
-        const [section, key] = input.name.split('.');
-        const saved = currentSettings?.[section]?.[key];
-        if (saved && saved === currentSettings?._meta?.SecretPlaceholder) input.value = saved;
-      });
-      markClean(form);
-      const at = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-      saveStatus(form, !reread ? 'Saved. Reload the page to see the current values.'
-        : needsRestart ? `Saved at ${at}. Restart Octo to apply it.`
-        : `Saved at ${at}`);
-    } catch (err) {
-      saveStatus(form, `Not saved: ${err.message}`, 'error');
-    } finally {
-      submit.disabled = false;
-    }
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    saveForm(form);
   });
 });
 
 // Heart acquisition is a short priority chain, not a workflow graph. Keep all
 // sources visible so disabling one never destroys the user's chosen order.
 const heartSourceMeta = {
-  Soulseek: { title: 'Soulseek', detail: 'Lossless FLAC from slskd peers', mark: 'b-slskd' },
-  YouTube: { title: 'YouTube', detail: 'Lossy MP3 from the yt-dlp shim', mark: 'b-youtube' },
-  Lidarr: { title: 'Lidarr', detail: 'Album automation through your Lidarr server', mark: 'b-lidarr' },
+  Soulseek: { title: 'Soulseek', detail: 'FLAC from Soulseek', mark: 'b-slskd' },
+  Mornye: { title: 'Mornye', detail: 'FLAC through your Mornye server', mark: 'i-plugs-connected' },
+  YouTube: { title: 'YouTube', detail: 'Lossy, in the YouTube format below', mark: 'b-youtube' },
+  Lidarr: { title: 'Lidarr', detail: 'Whole albums, through your Lidarr. A song heart brings its album.', mark: 'b-lidarr' },
   Deezer: { title: 'Deezer', detail: 'FLAC or MP3 from your own Deezer account', mark: 'b-deezer' },
 };
 let heartSourceSteps = [];
@@ -1179,26 +2284,26 @@ let draggedHeartSourceRow = null;
 let draggedHeartSourcePointer = null;
 let heartSourceDragGhost = null;
 
+// A source this page has no words for stays in place, marked unknown, so it still saves as it
+// came; a known source the answer lacks goes last with both switches off.
 function normalizeHeartSourceSteps(steps) {
   const seen = new Set();
   const normalized = [];
   (Array.isArray(steps) ? steps : []).forEach(step => {
     const source = step?.Source ?? step?.source;
-    if (!heartSourceMeta[source] || seen.has(source)) return;
+    if (typeof source !== 'string' || source === '' || seen.has(source)) return;
     seen.add(source);
     const legacyEnabled = step?.Enabled ?? step?.enabled ?? false;
-    normalized.push({
+    const row = {
       Source: source,
       SongEnabled: Boolean(step?.SongEnabled ?? step?.songEnabled ?? legacyEnabled),
       AlbumEnabled: Boolean(step?.AlbumEnabled ?? step?.albumEnabled ?? legacyEnabled),
-    });
+    };
+    if (!Object.hasOwn(heartSourceMeta, source)) row.unknown = true;
+    normalized.push(row);
   });
-  ['Soulseek', 'YouTube', 'Lidarr', 'Deezer'].forEach(source => {
-    if (!seen.has(source)) normalized.push({
-      Source: source,
-      SongEnabled: source === 'Soulseek',
-      AlbumEnabled: source === 'Soulseek',
-    });
+  Object.keys(heartSourceMeta).forEach(source => {
+    if (!seen.has(source)) normalized.push({ Source: source, SongEnabled: false, AlbumEnabled: false });
   });
   return normalized;
 }
@@ -1208,10 +2313,12 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
   if (!list) return;
   heartSourceSteps = normalizeHeartSourceSteps(steps);
   list.innerHTML = heartSourceSteps.map((step, index) => {
-    const meta = heartSourceMeta[step.Source];
+    const meta = step.unknown
+      ? { title: esc(step.Source), detail: 'Not known to this page. Reload to change it.', mark: '' }
+      : heartSourceMeta[step.Source];
     return `
       <div class="source-priority-row${step.SongEnabled || step.AlbumEnabled ? '' : ' is-disabled'}"
-           data-source="${step.Source}" data-index="${index}">
+           data-source="${esc(step.Source)}" data-index="${index}"${step.unknown ? ' data-unknown' : ''}>
         <button type="button" class="source-drag" draggable="true"
                 aria-label="Drag ${meta.title} to reorder. Use arrow keys to move it."
                 title="Drag to reorder; arrow keys also work">
@@ -1219,20 +2326,12 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
         </button>
         <span class="source-step" aria-hidden="true">${index + 1}</span>
         <span class="source-copy">
-          <span class="source-title">${icon(meta.mark)}${meta.title}</span>
-          <span class="source-detail">${step.Source === 'Soulseek' && currentSettings?.Spotiflac?.Enabled
-            ? `${meta.detail}, with Mornye` : meta.detail}</span>
+          <span class="source-title">${meta.mark ? icon(meta.mark) : ''}${meta.title}</span>
+          <span class="source-detail">${step.Source === 'YouTube' ? youTubeSourceDetail() : meta.detail}</span>
         </span>
         <span class="source-heart-controls" role="group" aria-label="${meta.title} heart types">
           <span class="source-heart-choice">
-            <span class="source-heart-label">Song hearts
-              ${step.Source === 'Lidarr' ? `
-                <span class="source-info" tabindex="0" role="img"
-                      aria-label="A song heart asks Lidarr to acquire the entire album. Enable this if you want Lidarr to handle single-song requests anyway."
-                      data-tooltip="A song heart asks Lidarr to acquire the entire album. Enable this if you want Lidarr to handle single-song requests anyway.">
-                  ${icon('i-info')}
-                </span>` : ''}
-            </span>
+            <span class="source-heart-label">Song hearts</span>
             <label class="switch source-kind-switch">
               <input type="checkbox" data-heart-kind="SongEnabled" aria-label="Use ${meta.title} for song hearts" ${step.SongEnabled ? 'checked' : ''} />
               <span class="sw-track"></span><span class="sw-thumb"></span>
@@ -1249,12 +2348,50 @@ function renderHeartSourceOrder(steps = heartSourceSteps) {
       </div>`;
   }).join('');
   syncHeartSourceInput();
+  list.querySelectorAll('.source-priority-row[data-unknown] [data-heart-kind]')
+    .forEach(input => holdControl(input, true, 'Not known to this page. Reload to change it.'));
+  syncHeartSourcePaused();
+  syncDependents();
 }
+
+// The YouTube format each download from YouTube lands as: its line under the choice, and the
+// YouTube source's line in Source order.
+const youTubeFormats = {
+  Opus: {
+    source: 'Opus, kept as YouTube sends it',
+    help: 'YouTube’s best audio, kept exactly as YouTube sends it.',
+  },
+  M4a: {
+    source: 'M4A, kept as YouTube sends it',
+    help: 'YouTube’s AAC audio, kept exactly as YouTube sends it.',
+  },
+  Mp3: {
+    source: 'MP3, encoded again from YouTube',
+    help: 'Encoded again from YouTube’s audio, so a little worse.',
+  },
+};
+
+function youTubeFormat() {
+  return youTubeFormats[document.getElementById('f-yt-format')?.value] ?? youTubeFormats.Opus;
+}
+
+function youTubeSourceDetail() {
+  return youTubeFormat().source;
+}
+
+function updateYouTubeFormat() {
+  const help = document.getElementById('yt-format-help');
+  if (help) help.textContent = youTubeFormat().help;
+  const detail = document.querySelector('.source-priority-row[data-source="YouTube"] .source-detail');
+  if (detail) detail.textContent = youTubeSourceDetail();
+}
+
+document.getElementById('f-yt-format')?.addEventListener('change', updateYouTubeFormat);
 
 function updateStreamSettings() {
   const waitForLossless = document.getElementById('f-wait-for-lossless-on-play')?.checked;
   const fromDeezer = document.getElementById('f-stream-source')?.value === 'Deezer';
-  const activeSource = waitForLossless ? 'Lossless' : fromDeezer ? 'Deezer' : 'YouTube';
+  const activeSource = waitForLossless ? 'Soulseek' : fromDeezer ? 'Deezer' : 'YouTube';
   // A row names every source it belongs to, separated by spaces.
   document.querySelectorAll('[data-stream-source]').forEach(section => {
     section.hidden = !section.dataset.streamSource.split(' ').includes(activeSource);
@@ -1266,44 +2403,23 @@ function syncPlaybackSourceControl() {
   const wait = document.getElementById('f-wait-for-lossless-on-play');
   const stream = document.getElementById('f-stream-source');
   if (!control || !wait) return;
-  control.value = wait.checked ? 'Lossless' : stream?.value === 'Deezer' ? 'Deezer' : 'YouTube';
+  control.value = wait.checked ? 'Soulseek' : stream?.value === 'Deezer' ? 'Deezer' : 'YouTube';
 }
 
 document.getElementById('f-playback-source')?.addEventListener('change', event => {
   const wait = document.getElementById('f-wait-for-lossless-on-play');
   const stream = document.getElementById('f-stream-source');
   if (!wait) return;
-  wait.checked = event.target.value === 'Lossless';
+  wait.checked = event.target.value === 'Soulseek';
   wait.dispatchEvent(new Event('input', { bubbles: true }));
   // Waiting for Soulseek leaves the stream source as it was: it is what plays when the wait
   // runs out.
-  if (stream && event.target.value !== 'Lossless') {
+  if (stream && event.target.value !== 'Soulseek') {
     stream.value = event.target.value === 'Deezer' ? 'Deezer' : 'YouTube';
     stream.dispatchEvent(new Event('input', { bubbles: true }));
   }
   updateStreamSettings();
 });
-
-function updateRadioPublicationSettings() {
-  const enabled = Boolean(document.getElementById('f-radio-streams')?.checked);
-  const quality = document.getElementById('f-radio-stream-quality');
-  const icyMetadata = document.getElementById('f-radio-icy-metadata');
-  if (quality) quality.disabled = !enabled;
-  if (icyMetadata) icyMetadata.disabled = !enabled;
-  document.getElementById('radio-stream-quality-row')?.classList.toggle('is-disabled', !enabled);
-  document.getElementById('radio-icy-metadata-row')?.classList.toggle('is-disabled', !enabled);
-}
-
-document.getElementById('f-radio-streams')?.addEventListener('change', updateRadioPublicationSettings);
-
-function updateDownloadOnPlaySettings() {
-  const enabled = Boolean(document.getElementById('f-download-on-play')?.checked);
-  const after = document.getElementById('f-download-on-play-after');
-  if (after) after.disabled = !enabled;
-  document.getElementById('download-on-play-after-row')?.classList.toggle('is-disabled', !enabled);
-}
-
-document.getElementById('f-download-on-play')?.addEventListener('change', updateDownloadOnPlaySettings);
 
 // Delegated, so buttons rendered later (the setup checklist) work the same way.
 document.addEventListener('click', event => {
@@ -1315,16 +2431,17 @@ function syncHeartSourceInput() {
   const input = document.getElementById('f-heart-download-sources');
   const help = document.getElementById('heart-source-order-help');
   if (input) {
-    input.value = JSON.stringify(heartSourceSteps);
+    input.value = JSON.stringify(heartSourceSteps.map(({ unknown, ...step }) => step));
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
   if (help) {
     const noneEnabled = !heartSourceSteps.some(step => step.SongEnabled || step.AlbumEnabled);
     help.hidden = !noneEnabled;
     help.textContent = noneEnabled
-      ? 'No heart download sources are enabled. Hearts will not acquire files.'
+      ? 'Every source is off, so a heart downloads nothing.'
       : '';
   }
+  syncAlbumHeartsWarning();
 }
 
 function moveHeartSource(from, to) {
@@ -1438,6 +2555,121 @@ function syncHeartSourceOrderFromDom() {
   syncHeartSourceInput();
 }
 
+// ── Source use
+// What the Soulseek, Mornye and Lidarr pages say about hearts, drawn from the status answer's
+// heartSources: the source's place in Source order, why it is skipped, or that its switch is
+// waiting for a restart. The server works out places and causes; this only words them.
+const SOURCE_USE_HOLDERS = {
+  Soulseek: 'source-use-soulseek',
+  Mornye: 'source-use-mornye',
+  Lidarr: 'source-use-lidarr',
+};
+
+function ord(n) {
+  const lastTwo = n % 100;
+  if (lastTwo >= 11 && lastTwo <= 13) return `${n}th`;
+  return `${n}${{ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] ?? 'th'}`;
+}
+
+function phrase(kind, place) {
+  if (!place) return null;
+  return place.of === 1 ? `the only one for ${kind}` : `${ord(place.position)} of ${place.of} for ${kind}`;
+}
+
+function heartUseNote(entry, settings) {
+  if (entry.pendingRestart === true) {
+    return settings?.Soulseek?.Enabled === true ? SOULSEEK_RESTART_WORDS.on : SOULSEEK_RESTART_WORDS.off;
+  }
+  if (!entry.stepOn?.song && !entry.stepOn?.album) return null;
+  if (entry.why === 'serviceOff') {
+    return 'Its row is on in Streams & hearts, but Soulseek is switched off on this page, so hearts skip it.';
+  }
+  if (entry.why === 'mornyeOff') {
+    const mornye = settings?.Spotiflac;
+    return mornye?.Enabled === true && String(mornye?.Url ?? '').trim() === ''
+      ? 'Its row is on in Streams & hearts, but Mornye has no address yet, so hearts skip it.'
+      : 'Its row is on in Streams & hearts, but Mornye is off, so hearts skip it.';
+  }
+  if (entry.why === 'notSetUp') {
+    return "Its row is on in Streams & hearts, but it isn't set up yet, so hearts skip it.";
+  }
+  return null;
+}
+
+// One status entry in, the words under its page header out: {text, note}, or null with no entry.
+function heartUseLine(entry, settings) {
+  if (!entry) return null;
+  const { song, album } = entry;
+  let text;
+  if (!song && !album) {
+    text = "Hearts don't use this.";
+  } else if (song && album && song.position === album.position && song.of === album.of) {
+    text = song.of === 1 ? 'Hearts use only this.' : `Hearts use this: ${ord(song.position)} of ${song.of}.`;
+  } else {
+    const parts = [phrase('song hearts', song), phrase('album hearts', album)].filter(Boolean);
+    const missing = !song ? ', not for song hearts' : !album ? ', not for album hearts' : '';
+    text = `Hearts use this: ${parts.join(', ')}${missing}.`;
+  }
+  return { text, note: heartUseNote(entry, settings) };
+}
+
+// A line is drawn again only when its words change, so a keyboard user on its link keeps focus
+// through the 30 s status poll.
+function renderSourceUse(status = lastStatus) {
+  const entries = Array.isArray(status?.heartSources) ? status.heartSources : [];
+  Object.entries(SOURCE_USE_HOLDERS).forEach(([source, id]) => {
+    const holder = document.getElementById(id);
+    if (!holder) return;
+    const line = heartUseLine(entries.find(item => item?.source === source), currentSettings);
+    const drawn = line ? `${line.text}|${line.note ?? ''}` : '';
+    if (holder.dataset.drawn === drawn) return;
+    holder.dataset.drawn = drawn;
+    holder.hidden = !line;
+    holder.innerHTML = line
+      ? `<p class="source-use-line">${esc(line.text)} <button type="button" class="link-button" data-open-tab="downloads/download-sources">Change in Streams &amp; hearts</button></p>`
+        + (line.note ? `<p class="source-use-note">${esc(line.note)}</p>` : '')
+      : '';
+  });
+}
+
+// 'ready', 'off' (Use Mornye is off) or 'noAddress' (on, with no address), from the status
+// answer's Mornye entry and the saved settings.
+function mornyeRowLook(status) {
+  const entry = Array.isArray(status?.heartSources)
+    ? status.heartSources.find(item => item?.source === 'Mornye')
+    : null;
+  const mornye = currentSettings?.Spotiflac;
+  if (entry?.why === 'mornyeOff') {
+    return mornye?.Enabled === true && String(mornye?.Url ?? '').trim() === '' ? 'noAddress' : 'off';
+  }
+  if (!entry && mornye?.Enabled !== true) return 'off';
+  return 'ready';
+}
+
+// Changes a class and a text, never an input, so it never marks the card unsaved.
+function syncHeartSourcePaused(status = lastStatus) {
+  const row = document.querySelector('.source-priority-row[data-source="Mornye"]');
+  if (!row) return;
+  const look = mornyeRowLook(status);
+  row.classList.toggle('is-paused', look !== 'ready');
+  const detail = row.querySelector('.source-detail');
+  if (detail) {
+    detail.textContent = look === 'noAddress' ? "Set Mornye's address first"
+      : look === 'off' ? 'Use Mornye is off on its page'
+      : heartSourceMeta.Mornye.detail;
+  }
+}
+
+// Shown while Heart a song, get its album is on and no source on the list takes album hearts.
+function syncAlbumHeartsWarning() {
+  const warning = document.getElementById('album-on-song-warning');
+  if (!warning) return;
+  const on = Boolean(document.getElementById('f-download-album-on-song-star')?.checked);
+  warning.hidden = !on || heartSourceSteps.some(step => step.AlbumEnabled);
+}
+document.getElementById('f-download-album-on-song-star')?.addEventListener('change', syncAlbumHeartsWarning);
+// ── end Source use
+
 // The count comes from _meta rather than a second fetch, so the button says how much it
 // would actually forget. A button labelled "Forget rejected peers" on an empty list looks
 // broken when clicking it changes nothing.
@@ -1449,6 +2681,8 @@ function renderRejectedPeerCount() {
   button.disabled = count === 0;
 }
 
+const REJECTED_PEERS_FAILED = "Couldn't forget the rejected peers. Try again in a moment.";
+
 document.getElementById('rejected-peers-clear')?.addEventListener('click', async event => {
   const button = event.currentTarget;
   const count = currentSettings?._meta?.RejectedPeerCount ?? 0;
@@ -1456,14 +2690,16 @@ document.getElementById('rejected-peers-clear')?.addEventListener('click', async
   if (!(await askConfirm(`Forget ${count} rejected peer${count === 1 ? '' : 's'}?`, 'Those files become downloadable again.', 'Forget'))) return;
   try {
     const response = await api('/api/admin/soulseek/rejected-peers/clear', { method: 'POST' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, REJECTED_PEERS_FAILED);
     const body = await response.json();
     // Only the count changed. Reloading every form here threw away unsaved edits elsewhere.
-    currentSettings = await (await api('/api/admin/settings', { cache: 'no-store' })).json();
+    const settingsResponse = await api('/api/admin/settings', { cache: 'no-store' });
+    if (!settingsResponse.ok) throw await failure(settingsResponse, 'Forgot rejected peers, but could not refresh the count. Reload to see it.');
+    currentSettings = await settingsResponse.json();
     renderRejectedPeerCount();
     note(button, `Forgot ${body.cleared} rejected peer${body.cleared === 1 ? '' : 's'}.`);
   } catch (error) {
-    note(button, `Could not clear: ${error.message}`, 'error');
+    note(button, failureWords(error, REJECTED_PEERS_FAILED), 'error');
   }
 });
 
@@ -1498,47 +2734,65 @@ function keepReadyRow(list) {
     + `<span class="kr-text"><span class="kr-name">${esc(list.name)}</span>`
     + `<span class="kr-meta">${esc(keepReadyMeta(list))}</span></span>`
     + (list.byMostPlayed ? '<span class="kr-tag">Played most</span>' : '');
-  row.addEventListener('click', () => saveKeepReady({ toggle: list.id }, row));
+  row.addEventListener('click', () => keepReadyChange({ toggle: list.id }, row));
   return row;
 }
 
+const KEEP_READY_READ_WORDS = "Couldn't load the playlists. Try again in a moment.";
+const KEEP_READY_SAVE_WORDS = 'Not saved. Try again in a moment.';
+
+function keepReadySay(text) {
+  const line = document.getElementById('keep-ready-note');
+  const noteRow = document.getElementById('keep-ready-note-row');
+  if (line) line.textContent = text;
+  if (noteRow) noteRow.hidden = !text;
+}
+
+// Reads one person's view and draws it. A person whose save is still running is left as the
+// screen shows them: the save sends what is on screen, and an older read would draw over it.
 async function loadKeepReady(user = keepReadyUser) {
   const card = document.getElementById('keep-ready-card');
   if (!card) return;
+  let view;
+  try {
+    const query = user ? `?user=${encodeURIComponent(user)}` : '';
+    const r = await api(`/api/admin/prefetch/keep-ready${query}`, { cache: 'no-store' });
+    if (!r.ok) {
+      const lists = document.getElementById('keep-ready-lists');
+      const mostRow = document.getElementById('keep-ready-most-row');
+      const personWrap = document.getElementById('keep-ready-person-wrap');
+      if (lists) lists.hidden = true;
+      if (mostRow) mostRow.hidden = true;
+      if (personWrap) personWrap.hidden = true;
+      throw await failure(r, KEEP_READY_READ_WORDS);
+    }
+    view = await r.json();
+  } catch (error) {
+    keepReadySay(failureWords(error, KEEP_READY_READ_WORDS));
+    return;
+  }
+  if (inlineBusy(`keep-ready:${view.user || ''}`)) return;
+  keepReadyView = view;
+  keepReadyUser = view.user || '';
+  renderKeepReady(view);
+}
+
+// Draws one person's view: the person picker, the Most played switch, the playlist rows and the
+// line under them. It leaves a person alone while that person's save is running.
+function renderKeepReady(view) {
+  const card = document.getElementById('keep-ready-card');
+  if (!card || inlineBusy(`keep-ready:${view.user || ''}`)) return;
   const lists = document.getElementById('keep-ready-lists');
   const mostRow = document.getElementById('keep-ready-most-row');
   const most = document.getElementById('f-keep-ready-most');
   const personWrap = document.getElementById('keep-ready-person-wrap');
   const person = document.getElementById('keep-ready-person');
-  const noteRow = document.getElementById('keep-ready-note-row');
-  const say = text => {
-    document.getElementById('keep-ready-note').textContent = text;
-    noteRow.hidden = !text;
-  };
-  let view;
-  try {
-    const query = user ? `?user=${encodeURIComponent(user)}` : '';
-    const r = await api(`/api/admin/prefetch/keep-ready${query}`, { cache: 'no-store' });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      lists.hidden = true;
-      mostRow.hidden = true;
-      personWrap.hidden = true;
-      say(body.error || `Could not load the playlists (HTTP ${r.status}).`);
-      return;
-    }
-    view = body;
-  } catch {
-    say('Could not load the playlists.');
-    return;
-  }
-  keepReadyView = view;
-  keepReadyUser = view.user || '';
+  const user = view.user || '';
   const people = view.people || [];
   personWrap.hidden = people.length < 2;
-  person.replaceChildren(...people.map(name => new Option(name, name, false, name === keepReadyUser)));
+  person.replaceChildren(...people.map(name => new Option(name, name, false, name === user)));
   card.classList.toggle('off', !view.enabled);
-  mostRow.hidden = !keepReadyUser;
+  mostRow.hidden = !user;
   most.checked = !!view.mostPlayed;
   // The row that had the focus keeps it through the redraw.
   const focused = document.activeElement?.closest?.('.kr-list')?.dataset.id;
@@ -1547,44 +2801,56 @@ async function loadKeepReady(user = keepReadyUser) {
   if (focused) [...lists.children].find(row => row.dataset.id === focused)?.focus();
 
   let text = '';
-  if (!keepReadyUser) text = 'Playlists show up here once someone has played something.';
+  if (!user) text = 'Playlists show up here once someone has played something.';
   else if (!view.enabled) text = 'Turn on Download songs ahead to keep playlists ready.';
   else if (!view.lists.length) text = 'None of these playlists can hold songs that are not in the library yet. Imported playlists streamed without downloading, mixes and charts show up here.';
   else if (view.mostPlayed && !view.listeningOn) text = 'Finding the playlists played most needs Listening on, so plays are recorded.';
   else if (view.keptCap && view.keptBytes >= view.keptCap) text = `The space is full at ${gigabytes(view.keptBytes)}. Raise Space to use to keep more ready.`;
   else if (view.keptBytes) text = `${gigabytes(view.keptBytes)} kept ready.`;
-  say(text);
+  keepReadySay(text);
 }
 
-// Saves go one at a time, each from the choices as the clicks so far left them, so a quick
-// second click never sends a list without the first.
-let keepReadySaving = Promise.resolve();
+// What the picks and the Most played switch hold for a view, as one string a run can compare.
+function keepReadyState(view) {
+  const picked = view.lists.filter(list => list.picked).map(list => list.id).sort();
+  return JSON.stringify([picked, !!view.mostPlayed]);
+}
 
-function saveKeepReady(change, source) {
+// A pick or the Most played switch saves at once, one run per person: quick changes share one
+// request, and one made while a request is out goes in a second request with the whole set.
+function keepReadyChange(change, source) {
   const view = keepReadyView;
-  if (!view) return;
+  if (!view) return Promise.resolve();
+  const user = keepReadyUser;
+  const was = keepReadyState(view);
   if (change.toggle) {
     const list = view.lists.find(item => item.id === change.toggle);
     if (list) list.picked = !list.picked;
     source?.setAttribute('aria-pressed', String(!!list?.picked));
   }
   if (change.mostPlayed !== undefined) view.mostPlayed = change.mostPlayed;
-  const user = keepReadyUser;
-  keepReadySaving = keepReadySaving.then(async () => {
-    const lists = view.lists.filter(list => list.picked).map(list => list.id);
-    try {
+  return saveInline(`keep-ready:${user}`, {
+    was,
+    want: keepReadyState(view),
+    save: async sent => {
+      const [lists, mostPlayed] = JSON.parse(sent);
       const r = await api('/api/admin/prefetch/keep-ready', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user, lists, mostPlayed: view.mostPlayed }),
+        body: JSON.stringify({ user, lists, mostPlayed }),
       });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-    } catch (error) {
-      // On the card's first row, which the redraw keeps.
-      note(document.querySelector('#keep-ready-card > .set-row'), `Could not save: ${error.message}`, 'error');
-    }
-    if (keepReadyView === view) await loadKeepReady(user);
+      if (!r.ok) throw await failure(r, KEEP_READY_SAVE_WORDS);
+    },
+    restore: state => {
+      // Only for the person on screen: another person's rows are never drawn from this one's state.
+      if (keepReadyUser !== user || !keepReadyView) return;
+      const [picked, mostPlayed] = JSON.parse(state);
+      keepReadyView.lists.forEach(list => { list.picked = picked.includes(list.id); });
+      keepReadyView.mostPlayed = mostPlayed;
+      renderKeepReady(keepReadyView);
+    },
+    row: document.querySelector('#keep-ready-card > .set-row'),
+    after: () => (keepReadyUser === user ? loadKeepReady(user) : undefined),
   });
 }
 
@@ -1592,7 +2858,7 @@ document.getElementById('keep-ready-person')?.addEventListener('change', event =
   loadKeepReady(event.currentTarget.value);
 });
 document.getElementById('f-keep-ready-most')?.addEventListener('change', event => {
-  saveKeepReady({ mostPlayed: event.currentTarget.checked }, event.currentTarget.closest('.set-row'));
+  keepReadyChange({ mostPlayed: event.currentTarget.checked }, event.currentTarget.closest('.set-row'));
 });
 
 // ---- Get upcoming songs ahead ----------------------------------------------
@@ -1612,6 +2878,44 @@ function gigabytes(bytes) {
 function songWords(song) {
   if (song?.artist && song?.title) return `${song.artist} - ${song.title}`;
   return song?.title || 'A song';
+}
+
+// The line under Songs at once: how many songs download ahead at the same time right now, from
+// the answer's effective values. Null when the answer lacks the fields (an older server).
+function prefetchRoomLine(answer) {
+  const room = answer?.room;
+  if (!Number.isFinite(room)) return null;
+  if (room >= 1) {
+    const atOnce = answer.atOnce;
+    if (!Number.isFinite(atOnce)) return null;
+    return room < atOnce
+      ? `${room} at once now: one fewer than Downloads at once on the Soulseek page.`
+      : `${room} at once now.`;
+  }
+  if (room === 0) {
+    const parallel = answer.parallelDownloads;
+    if (!Number.isFinite(parallel)) return null;
+    return parallel <= 1
+      ? 'Nothing downloads ahead while Downloads at once on the Soulseek page is 1.'
+      : 'Nothing downloads ahead yet: Octo downloads one song at a time until Soulseek has finished a download into its own folder.';
+  }
+  return null;
+}
+
+function renderPrefetchRoom(answer) {
+  const holder = document.getElementById('prefetch-room');
+  if (!holder) return;
+  const line = prefetchRoomLine(answer);
+  holder.hidden = !line;
+  if (!line) {
+    holder.textContent = '';
+    return;
+  }
+  const link = 'Downloads at once';
+  const at = line.indexOf(link);
+  holder.innerHTML = at < 0
+    ? esc(line)
+    : `${esc(line.slice(0, at))}<button type="button" class="link-button" data-open-tab="soulseek/downloads-at-once">${link}</button>${esc(line.slice(at + link.length))}`;
 }
 
 async function loadPrefetch() {
@@ -1635,6 +2939,7 @@ async function loadPrefetch() {
   if (status.freeBytes != null) parts.push(`${gigabytes(status.freeBytes)} free`);
   line.textContent = parts.join(' · ');
   if (clear) clear.disabled = !status.ready;
+  renderPrefetchRoom(status);
 
   const lines = [];
   if (status.enabled && status.paused) lines.push(`Paused: ${status.paused}.`);
@@ -1651,17 +2956,19 @@ async function loadPrefetch() {
   }
 }
 
+const PREFETCH_CLEAR_FAILED = "Couldn't clear the downloaded-ahead songs. Try again in a moment.";
+
 document.getElementById('prefetch-clear')?.addEventListener('click', async event => {
   const button = event.currentTarget;
   if (!(await askConfirm('Clear downloaded-ahead songs?', 'They are deleted from the folder, and download again the next time they come up. A song playing right now stays.', 'Clear', true))) return;
   try {
     const response = await api('/api/admin/prefetch/clear', { method: 'POST' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, PREFETCH_CLEAR_FAILED);
     const body = await response.json();
     await loadPrefetch();
     note(button, `Deleted ${body.cleared} song${body.cleared === 1 ? '' : 's'}.`);
   } catch (error) {
-    note(button, `Could not clear: ${error.message}`, 'error');
+    note(button, failureWords(error, PREFETCH_CLEAR_FAILED), 'error');
   }
 });
 
@@ -1714,9 +3021,10 @@ function renderGenreMappings(rules = genreRules) {
           <input type="checkbox" data-genre-field="Enabled" aria-label="Enable rule ${index + 1}" ${rule.Enabled ? 'checked' : ''} />
           <span class="sw-track"></span><span class="sw-thumb"></span>
         </label>
-        <button class="btn btn-ghost btn-icon" type="button" data-genre-remove aria-label="Remove rule ${index + 1}" title="Remove this rule">${icon('i-trash')}</button>
+        <button class="btn btn-ghost btn-icon" type="button" data-genre-remove data-held-too aria-label="Remove rule ${index + 1}" title="Remove this rule">${icon('i-trash')}</button>
       </div>`).join('');
   syncGenreMappingsInput(false);
+  syncDependents();
 }
 
 function readGenreMappingRows() {
@@ -1853,12 +3161,12 @@ document.getElementById('genre-preset-broad')?.addEventListener('click', async (
   if (existing > 0 && !(await askConfirm(`Replace your ${existing} rule${existing === 1 ? '' : 's'}?`, 'They are swapped for the broad preset. Nothing is saved until you press Save.', 'Replace rules'))) return;
   try {
     const response = await api('/api/admin/genre/presets');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not load the preset. Try again.');
     const body = await response.json();
     renderGenreMappings(body.broad);
     note(document.querySelector('#genre-form .genre-preset-actions'), `Loaded ${body.broad.length} rules. Save to apply.`, 'info');
   } catch (error) {
-    note(document.querySelector('#genre-form .genre-preset-actions'), `Could not load the preset: ${error.message}`, 'error');
+    note(document.querySelector('#genre-form .genre-preset-actions'), failureWords(error, 'Octo could not load the preset. Try again.'), 'error');
   }
 });
 document.getElementById('genre-add-custom')?.addEventListener('click', () => {
@@ -1868,6 +3176,40 @@ document.getElementById('genre-add-custom')?.addEventListener('click', () => {
 });
 document.getElementById('f-genre-on-empty')?.addEventListener('change', syncGenreUnknownRow);
 document.getElementById('f-genre-blocklist')?.addEventListener('input', syncGenreBlocklistInput);
+
+// Tag language: the select names the languages most people want; Other shows the code box,
+// which is the field that saves. The select itself has no name and is never saved.
+const TAG_LANGUAGES = ['en', 'de', 'fr', 'es', 'it', 'pt', 'ja'];
+
+function syncLanguagePick() {
+  const pick = document.getElementById('f-tag-language-pick');
+  const code = document.getElementById('f-metadata-language');
+  if (!pick || !code) return;
+  const value = code.value.trim().toLowerCase();
+  pick.value = value === '' ? '' : TAG_LANGUAGES.includes(value) ? value : 'other';
+  const row = document.getElementById('tag-language-code-row');
+  if (row) row.hidden = pick.value !== 'other';
+}
+
+document.getElementById('f-tag-language-pick')?.addEventListener('change', event => {
+  const code = document.getElementById('f-metadata-language');
+  const row = document.getElementById('tag-language-code-row');
+  if (!code) return;
+  const choice = event.target.value;
+  if (choice === 'other') {
+    if (row) row.hidden = false;
+    // A listed code would read as that language again on the next load, so Other starts empty.
+    if (TAG_LANGUAGES.includes(code.value.trim().toLowerCase())) {
+      code.value = '';
+      code.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    code.focus();
+    return;
+  }
+  if (row) row.hidden = true;
+  code.value = choice;
+  code.dispatchEvent(new Event('input', { bubbles: true }));
+});
 
 // ---- Genre backfill ------------------------------------------------------
 //
@@ -1927,7 +3269,7 @@ function renderGenreBackfill(run) {
   const label = {
     Running: run.dryRun ? 'Previewing' : 'Applying',
     Completed: run.dryRun ? 'Preview finished' : 'Finished',
-    Cancelled: 'Cancelled',
+    Cancelled: 'Canceled',
     Interrupted: 'Interrupted',
     Failed: 'Stopped',
   }[run.status] ?? run.status;
@@ -2014,7 +3356,7 @@ async function loadGenreBackfill(retry = false) {
 }
 
 function backfillNote(message, kind = 'ok') {
-  note(document.querySelector('#genre-backfill-actions .genre-preset-actions'), message, kind);
+  noteOrToast(document.querySelector('#genre-backfill-actions .genre-preset-actions'), message, kind);
 }
 
 async function startGenreBackfill(dryRun, scopeOverride = null) {
@@ -2039,9 +3381,8 @@ async function startGenreBackfill(dryRun, scopeOverride = null) {
     body: JSON.stringify({ scope, dryRun, confirm: confirmPath }),
   });
 
-  const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    backfillNote(body.error || `Could not start: HTTP ${response.status}`, 'error');
+    backfillNote(failureWords(await failure(response, 'Octo could not start it. Try again.'), 'Octo could not start it. Try again.'), 'error');
     return;
   }
   backfillNote(dryRun ? 'Previewing. Nothing is being written.' : 'Applying changes.', 'info');
@@ -2063,8 +3404,7 @@ document.getElementById('genre-backfill-apply')?.addEventListener('click', async
 document.getElementById('genre-backfill-cancel')?.addEventListener('click', async () => {
   const response = await genreBackfillFetch('/api/admin/genre/backfill/cancel', { method: 'POST' });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    backfillNote(body.error || `Could not cancel: HTTP ${response.status}`, 'error');
+    backfillNote(failureWords(await failure(response, 'Octo could not stop it. Try again.'), 'Octo could not stop it. Try again.'), 'error');
     return;
   }
   backfillNote('Cancelling after the current file.', 'info');
@@ -2076,15 +3416,13 @@ document.getElementById('genre-backfill-resume')?.addEventListener('click', asyn
   if (run && !run.dryRun
       && !(await askConfirm('Resume writing genres?', `From file ${run.processed + 1} of ${run.total}.`, 'Resume'))) return;
   const response = await genreBackfillFetch('/api/admin/genre/backfill/resume', { method: 'POST' });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) { backfillNote(body.error || 'Could not resume.', 'error'); return; }
+  if (!response.ok) { backfillNote(failureWords(await failure(response, "Couldn't do that. Try again in a moment."), "Couldn't do that. Try again in a moment."), 'error'); return; }
   await loadGenreBackfill();
 });
 document.getElementById('genre-backfill-undo')?.addEventListener('click', async () => {
   if (!(await askConfirm('Put back the genres?', 'Every file changed since the last undo gets its genre back. Only the genre is restored, and files moved since then stay changed.', 'Put back genres'))) return;
   const response = await genreBackfillFetch('/api/admin/genre/backfill/undo', { method: 'POST' });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) { backfillNote(body.error || 'Could not undo.', 'error'); return; }
+  if (!response.ok) { backfillNote(failureWords(await failure(response, "Couldn't do that. Try again in a moment."), "Couldn't do that. Try again in a moment."), 'error'); return; }
   backfillNote('Restoring genres.', 'info');
   await loadGenreBackfill();
 });
@@ -2118,8 +3456,8 @@ const layoutFields = {
 // Each template field's name on the card, and what Octo files by while a saved one is broken.
 const layoutFieldWords = {
   FolderTemplate: { name: 'Albums', fallback: 'new songs are filed as Organized' },
-  FolderTemplateSingles: { name: 'Singles', fallback: 'singles are filed like album tracks' },
-  FolderTemplateCompilations: { name: 'Compilations', fallback: 'compilation tracks are filed like album tracks' },
+  FolderTemplateSingles: { name: 'Singles', fallback: 'singles are filed like songs on an album' },
+  FolderTemplateCompilations: { name: 'Compilations', fallback: 'songs on a compilation are filed like songs on an album' },
 };
 
 function renderLayoutRows() {
@@ -2192,6 +3530,59 @@ function showLayoutCapsProblem(line) {
   holder.textContent = line || '';
 }
 
+// The Trusted proxies field (stored as Family:TrustedProxies, unchanged) and what Octo says
+// beside it, from the settings answer's TrustedProxies: the value in use, the parts Octo cannot
+// read (it skips them, and they mark the field), whether the environment is where it is set (then
+// the field is read-only and the card has no Save), and the line for a proxy Octo met and does not
+// trust.
+function renderTrustedProxies() {
+  const info = currentSettings?._meta?.TrustedProxies;
+  const input = document.getElementById('f-trusted-proxies');
+  if (!input || !info) return;
+  input.value = info.Value ?? '';
+  const fromEnvironment = info.FromEnvironment === true;
+  input.disabled = fromEnvironment;
+  const environment = document.getElementById('trusted-proxies-environment');
+  if (environment) environment.hidden = !fromEnvironment;
+  const bar = input.closest('form')?.querySelector('.form-actions');
+  if (bar) bar.hidden = fromEnvironment;
+  const rejected = Array.isArray(info.Rejected) ? info.Rejected : [];
+  if (rejected.length) input.setAttribute('aria-invalid', 'true'); else input.removeAttribute('aria-invalid');
+  const problem = document.getElementById('trusted-proxies-rejected');
+  if (problem) {
+    problem.hidden = rejected.length === 0;
+    problem.textContent = rejected.length
+      ? `Octo cannot read ${rejected.map(part => `"${part}"`).join(', ')}, so it ignores ${rejected.length === 1 ? 'it' : 'them'}. Write an address or a network such as 172.18.0.0/16.`
+      : '';
+  }
+  const fix = document.getElementById('trusted-proxies-fix');
+  if (fix) {
+    fix.hidden = !info.Fix;
+    showProxyFix(fix, info.Fix || '');
+  }
+}
+
+// The line quotes the value to set; the value goes on a line of its own, where it can be read and
+// copied whole, with the words before and after it above and below.
+function showProxyFix(holder, line) {
+  const [, before, value, after] = /^(.*?)\s*"(.*)"\s*(.*)$/s.exec(line) ?? [];
+  if (!value) {
+    holder.textContent = line;
+    return;
+  }
+  // After a value that ends the line only its full stop is left.
+  const ends = !/\w/.test(after);
+  holder.replaceChildren(ends ? `${before}:` : before, noticeValue(value), ...(ends ? [] : [after]));
+}
+
+// A value a notice asks for, whole on a line of its own.
+function noticeValue(value) {
+  const code = document.createElement('code');
+  code.className = 'notice-value';
+  code.textContent = value;
+  return code;
+}
+
 async function loadLayoutPreview(saved = false) {
   const seq = ++layoutSeq;
   if (saved) layoutSavedSeq = seq;
@@ -2210,7 +3601,7 @@ async function loadLayoutPreview(saved = false) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, '');
     answer = await response.json();
   } catch {
     if (seq === layoutSeq) showLayoutExamples([], 'The example could not be shown right now. Saving still works.');
@@ -2294,8 +3685,9 @@ const TIDY_WORDS = {
   Artists: {
     desc: 'New downloads are filed under their first artist, with one spelling per artist and guests listed in their own tag. This brings music already in your library in line. Nothing is written until you have seen a preview.',
     scope: 'Every file is read either way, because the spelling most of your library uses is the one that wins. Only downloads Octo made are changed, or the whole library, your own rips and purchases included.',
-    notice: '<strong>Back up your music folder first.</strong> Apply rewrites artist tags, waits for Navidrome to finish a scan that saw them, and only then moves whole album folders, so each song keeps its stars, plays and playlist entries. That needs Navidrome 0.55 or newer. A rename marked with a warning changes which artist Navidrome files the songs under, and stars and ratings on the old artist are lost for every user, so those rows only run when you tick them. Undo moves folders back and restores the artist tags.',
-    preview: 'Reads every file and lists what would change and what is left alone, with the reason. Writes nothing. Folders whose songs say nothing are looked up on MusicBrainz, about one a second, so a large library may need a second preview to finish asking.',
+    notice: '<strong>Back up your music folder first.</strong> Apply moves whole album folders and needs Navidrome 0.55 or newer to keep stars, plays and playlists. A rename marked with a warning loses stars and ratings on the old artist name, so it only runs when you tick it. Undo moves everything back.',
+    preview: 'Lists every change, and every folder it leaves alone with the reason. Writes nothing.',
+    previewMore: 'Folders whose songs say nothing are looked up on MusicBrainz, about one a second, so a large library may need a second preview to finish asking.',
     applyTitle: 'Tidy these artists?',
     applyMessage: 'Re-tags files first, waits for Navidrome to scan them, then moves whole album folders. This can take a while.',
     applyConfirm: 'Tidy',
@@ -2308,6 +3700,7 @@ const TIDY_WORDS = {
     scope: 'Only downloads Octo made are moved, or the whole library, your own rips and purchases included.',
     notice: '<strong>Back up your music folder first.</strong> Apply renames folders, then moves songs one folder at a time, each only while Navidrome is not scanning and the song is as its last scan saw it, so each song keeps its stars, plays and playlist entries. That needs Navidrome 0.55 or newer. An album only moves whole, and lyrics move with their song. Undo puts the songs and folders back.',
     preview: 'Reads every file and lists which folders and songs would move into the File layout, and what is left alone, with the reason. Writes nothing.',
+    previewMore: '',
     applyTitle: 'Move these songs into the File layout?',
     applyMessage: 'Renames folders, then moves songs one folder at a time, waiting whenever Navidrome scans. This can take a while.',
     applyConfirm: 'Move',
@@ -2337,6 +3730,15 @@ function showTidyTask(task) {
     const holder = document.getElementById(id);
     if (holder) holder.innerHTML = html;
   }
+  // Only the Artists task asks MusicBrainz, so only it has more to say under Preview. An open
+  // More folds through its own link before the link hides, so the link never says Less over nothing.
+  const more = document.getElementById('library-tidy-preview-more');
+  const moreToggle = document.querySelector('[aria-controls="library-tidy-preview-more"]');
+  if (more) more.textContent = words.previewMore;
+  if (moreToggle) {
+    if (!words.previewMore && more && !more.hidden) moreToggle.click();
+    moreToggle.hidden = !words.previewMore;
+  }
   const kind = document.getElementById('library-tidy-kind');
   if (kind?.options) {
     for (const option of Array.from(kind.options)) {
@@ -2362,6 +3764,7 @@ function wireTidyTaskLinks(scope) {
     event.preventDefault();
     chooseTidyTask(link.dataset.tidyTask);
     if (typeof openTab === 'function') openTab('tags');
+    if (typeof showView === 'function') showView('tags', 'library');
     const card = document.getElementById('library-tidy');
     requestAnimationFrame(() => {
       const calm = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -2409,7 +3812,7 @@ async function libraryTidyFetch(url, options = {}, retry = true) {
 }
 
 function tidyNote(message, kind = 'ok') {
-  note(document.querySelector('#library-tidy-actions .genre-preset-actions'), message, kind);
+  noteOrToast(document.querySelector('#library-tidy-actions .genre-preset-actions'), message, kind);
 }
 
 function tidyExcluded() {
@@ -2460,7 +3863,7 @@ function renderLibraryTidy(run) {
     ? (run.phase || (run.mode === 'Undo' ? 'Undoing' : run.mode === 'Apply' ? 'Applying' : 'Previewing'))
     : {
         Completed: run.mode === 'Undo' ? 'Undo finished' : run.mode === 'Apply' ? 'Finished' : 'Preview finished',
-        Cancelled: 'Cancelled',
+        Cancelled: 'Canceled',
         Interrupted: 'Interrupted',
         Failed: 'Stopped',
       }[run.status] ?? run.status;
@@ -2593,9 +3996,8 @@ async function postTidy(url, body) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
   });
-  const answer = await response.json().catch(() => ({}));
   if (!response.ok) {
-    tidyNote(answer.error || `Could not start: HTTP ${response.status}`, 'error');
+    tidyNote(failureWords(await failure(response, 'Octo could not start it. Try again.'), 'Octo could not start it. Try again.'), 'error');
     return false;
   }
   await loadTidy();
@@ -2678,8 +4080,7 @@ document.getElementById('library-tidy-resume')?.addEventListener('click', async 
 document.getElementById('library-tidy-cancel')?.addEventListener('click', async () => {
   const response = await libraryTidyFetch('/api/admin/tidy/cancel', { method: 'POST' });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    tidyNote(body.error || `Could not cancel: HTTP ${response.status}`, 'error');
+    tidyNote(failureWords(await failure(response, 'Octo could not stop it. Try again.'), 'Octo could not stop it. Try again.'), 'error');
     return;
   }
   tidyNote('Cancelling after the current file.', 'info');
@@ -2704,7 +4105,7 @@ let explicitShow = '';
 const explicitWords = { explicit: 'Explicit', clean: 'Clean edit', notExplicit: 'Not explicit', unsure: 'Unsure' };
 
 function explicitNote(message, kind = 'ok') {
-  note(document.querySelector('#explicit-backfill-actions .genre-preset-actions'), message, kind);
+  noteOrToast(document.querySelector('#explicit-backfill-actions .genre-preset-actions'), message, kind);
 }
 
 function renderExplicitBackfill(run) {
@@ -2796,8 +4197,7 @@ async function explicitPost(path, body = null) {
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : null,
   });
-  const answer = await response.json().catch(() => ({}));
-  if (!response.ok) explicitNote(answer.error || `Could not do that: HTTP ${response.status}`, 'error');
+  if (!response.ok) explicitNote(failureWords(await failure(response, 'Octo could not do that. Try again.'), 'Octo could not do that. Try again.'), 'error');
   return response.ok;
 }
 
@@ -3006,7 +4406,7 @@ function renderCovers(run) {
       }
     }
   } else if (run.mode === 'Scan') {
-    head = run.soft ? `${plural(run.soft, 'album has a soft cover', 'albums have soft covers')}` : 'Every cover is sharp';
+    head = run.soft ? `${plural(run.soft, 'album has a small cover', 'albums have small covers')}` : 'Every cover is sharp';
     sub = `under ${run.smallerThan} px${run.kept ? ` · ${run.kept} already sharp` : ''}`;
   } else if (run.mode === 'Preview') {
     head = run.upgraded ? `${plural(run.upgraded, 'larger cover')} found` : 'No larger covers found';
@@ -3082,9 +4482,8 @@ async function startCovers(mode, albums = null) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ scope, mode, folderCovers, smallerThan, albums }),
   }, true);
-  const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    coverNote(body.error || `Could not start: HTTP ${response.status}`, 'error');
+    coverNote(failureWords(await failure(response, 'Octo could not start it. Try again.'), 'Octo could not start it. Try again.'), 'error');
     return;
   }
   await loadCoverUpgrade();
@@ -3138,15 +4537,13 @@ coverEl('cover-stop')?.addEventListener('click', async () => {
 });
 coverEl('cover-resume')?.addEventListener('click', async () => {
   const response = await genreBackfillFetch('/api/admin/covers/upgrade/resume', { method: 'POST' });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) { coverNote(body.error || 'Could not resume.', 'error'); return; }
+  if (!response.ok) { coverNote(failureWords(await failure(response, "Couldn't do that. Try again in a moment."), "Couldn't do that. Try again in a moment."), 'error'); return; }
   await loadCoverUpgrade();
 });
 coverEl('cover-undo')?.addEventListener('click', async () => {
   if (!(await askConfirm('Put back the old covers?', 'Every song the upgrades changed gets its old cover back. Songs moved since then stay as they are.', 'Put back covers'))) return;
   const response = await genreBackfillFetch('/api/admin/covers/upgrade/undo', { method: 'POST' });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) { coverNote(body.error || 'Could not undo.', 'error'); return; }
+  if (!response.ok) { coverNote(failureWords(await failure(response, "Couldn't do that. Try again in a moment."), "Couldn't do that. Try again in a moment."), 'error'); return; }
   await loadCoverUpgrade();
 });
 
@@ -3154,16 +4551,36 @@ coverEl('cover-undo')?.addEventListener('click', async () => {
 
 let libraryActions = [];
 
+// The name each action goes by on this page. Settings and the server keep the enum; an action
+// this page does not know, from a newer server, shows as its enum.
+const LIBRARY_ACTION_NAMES = {
+  Delete: 'Delete',
+  WrongSong: 'Wrong song',
+  WrongVersion: 'Wrong version',
+  BetterQuality: 'Better quality',
+  Keep: 'Keep',
+  WrongLyrics: 'Wrong lyrics',
+  WrongCover: 'Wrong cover',
+  FixDuplicates: 'Fix duplicates',
+  CheckVersion: 'Check version',
+};
+
+function libraryActionName(action) {
+  const key = String(action ?? '');
+  return Object.hasOwn(LIBRARY_ACTION_NAMES, key) ? LIBRARY_ACTION_NAMES[key] : key;
+}
+
+// What each action does, under its name in the list.
 const libraryActionLabels = {
-  Delete: 'Delete the file and never ask for it again',
-  WrongSong: 'Wrong song: replace it, and blacklist the peer that sent it',
-  WrongVersion: 'Wrong version: find the plain recording instead',
-  BetterQuality: 'Better quality: upgrade only to a larger lossless copy',
-  Keep: 'Keep: the track is right, so stop asking. Removes nothing',
-  WrongLyrics: 'Wrong lyrics: look for other lyrics, and never show these again',
-  WrongCover: 'Wrong cover: look for another cover, and never use this one again',
-  FixDuplicates: 'Fix duplicates: fix every copy of the song, as Library health does. Needs Delete on',
-  CheckVersion: 'Check version: check that the file is the version its tags say. Changes nothing',
+  Delete: 'Remove the file and never download it again',
+  WrongSong: 'Replace it, and block the Soulseek user who sent it',
+  WrongVersion: 'Find the plain recording instead',
+  BetterQuality: 'Replace it only with a better FLAC copy',
+  Keep: 'The song is right, so stop asking. Removes nothing',
+  WrongLyrics: 'Look for other lyrics, and never show these again',
+  WrongCover: 'Look for another cover, and never use this one again',
+  FixDuplicates: 'Fix every copy of the song, as Library health does. Needs Delete on',
+  CheckVersion: 'Check the file is the version its tags say. Changes nothing',
 };
 
 function normalizeLibraryAction(action = {}) {
@@ -3183,24 +4600,32 @@ function renderLibraryActions(actions = libraryActions) {
   if (!list) return;
   libraryActions = (Array.isArray(actions) ? actions : []).map(normalizeLibraryAction);
 
-  list.innerHTML = libraryActions.map((action, index) => `
+  // The head row labels the columns every row shares; with no rows the list stays empty.
+  const head = libraryActions.length
+    ? '<div class="lib-actions-head" aria-hidden="true"><span>Action</span><span>Playlist name</span><span>Star</span><span>On</span></div>'
+    : '';
+  list.innerHTML = head + libraryActions.map((action, index) => {
+    const name = libraryActionName(action.Action);
+    const detail = Object.hasOwn(libraryActionLabels, action.Action) ? libraryActionLabels[action.Action] : '';
+    return `
       <div class="source-priority-row library-action-row${action.Enabled ? '' : ' is-disabled'}" data-index="${index}">
         <span class="source-copy">
-          <span class="source-title">${esc(action.Action)}</span>
-          <span class="source-detail">${esc(libraryActionLabels[action.Action] || '')}</span>
+          <span class="source-title">${esc(name)}</span>
+          <span class="source-detail">${esc(detail)}</span>
         </span>
         <input class="set-input" data-action-field="Name" value="${esc(action.Name)}"
-               placeholder="playlist name" aria-label="${esc(action.Action)} playlist name" />
-        <select class="set-input" data-action-field="Rating" aria-label="${esc(action.Action)} star rating">
-          <option value="0"${Number(action.Rating) === 0 ? ' selected' : ''}>no rating</option>
+               placeholder="Playlist name" aria-label="${esc(name)} playlist name" />
+        <select class="set-input" data-action-field="Rating" aria-label="${esc(name)} star">
+          <option value="0"${Number(action.Rating) === 0 ? ' selected' : ''}>None</option>
           ${[1, 2, 3, 4, 5].map(star =>
             `<option value="${star}"${Number(action.Rating) === star ? ' selected' : ''}>${star} star${star === 1 ? '' : 's'}</option>`).join('')}
         </select>
         <label class="switch source-kind-switch">
-          <input type="checkbox" data-action-field="Enabled" aria-label="Enable ${esc(action.Action)}" ${action.Enabled ? 'checked' : ''} />
+          <input type="checkbox" data-action-field="Enabled" aria-label="${esc(name)} on" ${action.Enabled ? 'checked' : ''} />
           <span class="sw-track"></span><span class="sw-thumb"></span>
         </label>
-      </div>`).join('');
+      </div>`;
+  }).join('');
   syncLibraryActionsInput(false);
 }
 
@@ -3221,13 +4646,14 @@ function syncLibraryActionsInput(showErrors = true) {
   if (!input) return true;
 
   let message = '';
-  const ratings = new Set();
+  const ratings = new Map();
   for (const action of libraryActions) {
-    if ((action.Name || '').trim().length > 80) { message = `"${action.Action}" has a name longer than 80 characters.`; break; }
+    const name = libraryActionName(action.Action);
+    if ((action.Name || '').trim().length > 80) { message = `${name} has a playlist name longer than 80 characters.`; break; }
     const rating = Number(action.Rating) || 0;
     // A rating can only mean one thing, so two actions on the same star count is a mistake.
-    if (rating > 0 && ratings.has(rating)) { message = `Two actions both use ${rating} star(s).`; break; }
-    if (rating > 0) ratings.add(rating);
+    if (rating > 0 && ratings.has(rating)) { message = `${ratings.get(rating)} and ${name} both use ${rating} star${rating === 1 ? '' : 's'}.`; break; }
+    if (rating > 0) ratings.set(rating, name);
   }
 
   if (error) { error.textContent = message; error.hidden = !message || !showErrors; }
@@ -3249,6 +4675,29 @@ function syncLibraryActionUsers() {
   if (!visible || !hidden) return;
   const entries = visible.value.split(',').map(entry => entry.trim()).filter(Boolean);
   hidden.value = JSON.stringify([...new Set(entries)]);
+  syncAddMe();
+}
+
+// Add me: one press puts the signed-in admin on the allowed list. It shows only while there is a
+// name to add (not with the recovery code) and the list does not hold it yet, in any case.
+function syncAddMe() {
+  const button = document.getElementById('action-users-add-me');
+  const visible = document.getElementById('f-action-users');
+  if (!button || !visible) return;
+  const names = visible.value.split(',').map(entry => entry.trim().toLowerCase()).filter(Boolean);
+  const show = Boolean(signedInAs) && !names.includes(signedInAs.toLowerCase());
+  button.hidden = !show;
+  const label = button.querySelector('span');
+  if (label) label.textContent = show ? `Add me (${signedInAs})` : 'Add me';
+}
+
+// The warning while library actions are switched on, saved or not, and the calm line while off.
+function syncLibraryActionsNotice() {
+  const on = Boolean(document.getElementById('f-library-actions-enabled')?.checked);
+  const warning = document.getElementById('library-actions-warning');
+  const off = document.getElementById('library-actions-off');
+  if (warning) warning.hidden = !on;
+  if (off) off.hidden = on;
 }
 
 const libraryActionList = document.getElementById('library-action-list');
@@ -3258,10 +4707,31 @@ libraryActionList?.addEventListener('change', event => {
   syncLibraryActionsInput();
 });
 document.getElementById('f-action-users')?.addEventListener('input', syncLibraryActionUsers);
+document.getElementById('action-users-add-me')?.addEventListener('click', () => {
+  const visible = document.getElementById('f-action-users');
+  if (!visible || !signedInAs) return;
+  const entries = visible.value.split(',').map(entry => entry.trim()).filter(Boolean);
+  visible.value = [...entries, signedInAs].join(', ');
+  visible.dispatchEvent(new Event('input', { bubbles: true }));
+  visible.focus();
+});
+// Switching library actions on with nobody on the list would not save, so the signed-in admin
+// goes on it and the note says so. With the recovery code there is no name, and nothing is filled.
+document.getElementById('f-library-actions-enabled')?.addEventListener('change', event => {
+  syncLibraryActionsNotice();
+  const visible = document.getElementById('f-action-users');
+  if (!event.target.checked || !visible || !signedInAs) return;
+  if (visible.value.split(',').some(entry => entry.trim())) return;
+  visible.value = signedInAs;
+  visible.dispatchEvent(new Event('input', { bubbles: true }));
+  note(visible, 'Added you. An empty list means nobody.', 'info');
+});
+onViewShow('libraryactions', 'setup', syncAddMe);
 
-// The action history and Octo's questions both sit behind the admin browse session and read the
-// same way: fetch, sign in once on a 401, then one row per entry.
-async function showSessionTable(holder, path, head, row, summary = () => '') {
+// The action history, Octo's questions and the ratings that did nothing all sit behind the admin
+// browse session and read the same way: fetch, sign in once on a 401, then one row per entry.
+// Each list says its own empty state and its own words for a failed read.
+async function showSessionTable(holder, path, head, row, summary = () => '', { empty = 'Nothing yet.', fallback = "Couldn't load this list. Try Refresh." } = {}) {
   if (!holder) return;
   holder.innerHTML = stateBlock('loading', 'Loading…');
   try {
@@ -3269,12 +4739,12 @@ async function showSessionTable(holder, path, head, row, summary = () => '') {
     if (response.status === 401 && await browseAuthenticate(holder)) {
       response = await api(path, { credentials: 'same-origin' });
     }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, fallback);
     const body = await response.json();
     const note = summary(body);
     const lead = note ? `<p class="set-info-d">${note}</p>` : '';
 
-    if (!body.entries?.length) { holder.innerHTML = `${lead}${stateBlock('empty', 'Nothing yet.')}`; return; }
+    if (!body.entries?.length) { holder.innerHTML = `${lead}${stateBlock('empty', empty)}`; return; }
     holder.innerHTML = `${lead}
       <div class="config-table">
         <div class="config-row config-row-head genre-change-row">
@@ -3285,22 +4755,52 @@ async function showSessionTable(holder, path, head, row, summary = () => '') {
           </div>`).join('')}
       </div>`;
   } catch (error) {
-    holder.innerHTML = stateBlock('error', error.message);
+    holder.innerHTML = stateBlock('error', failureWords(error, fallback));
   }
+}
+
+// Who asked for an action. One started on this dashboard says so; the journal's `via` is
+// "dashboard" for those and null, or missing on older rows, for an app.
+function libraryActionWho(entry) {
+  const who = String(entry.username || '') || 'Not named';
+  return entry.via === 'dashboard' ? `${who} (dashboard)` : who;
 }
 
 function showLibraryActionsHistory() {
   return showSessionTable(document.getElementById('library-actions-history'), '/api/admin/library-actions',
-    ['Track', 'Action', 'Who', 'Result'], entry => `
+    ['Song', 'Action', 'Who', 'Result'], entry => `
             <span class="key">${esc(entry.artist)} - ${esc(entry.title)}</span>
-            <span class="value">${esc(entry.action)}${entry.dryRun ? ' (rehearsal)' : ''}</span>
-            <span class="value">${esc(entry.username)}</span>
+            <span class="value">${esc(libraryActionName(entry.action))}${entry.dryRun ? ' (rehearsal)' : ''}</span>
+            <span class="value">${esc(libraryActionWho(entry))}</span>
             <span class="value">${esc(entry.state)}${entry.detail ? `: ${esc(entry.detail)}` : ''}${entry.blocksDownloads
               ? ` <button type="button" class="btn btn-ghost btn-sm" data-allow-download="${esc(entry.key)}">Allow downloading again</button>`
-              : ''}</span>`);
+              : ''}</span>`,
+    () => '', { empty: 'Nothing has been done yet.', fallback: 'Octo could not load the history. Try again.' });
 }
 
-document.getElementById('library-actions-refresh')?.addEventListener('click', showLibraryActionsHistory);
+// Recent actions shows one list at a time, picked by the Show choice. Once Show has been pressed,
+// picking the other list loads it at once.
+let recentActionsRead = false;
+
+function pickRecentActions() {
+  const pick = document.getElementById('library-actions-show')?.value === 'ratings' ? 'ratings' : 'history';
+  const history = document.getElementById('library-actions-history');
+  const ratings = document.getElementById('ignored-ratings-list');
+  if (history) history.hidden = pick !== 'history';
+  if (ratings) ratings.hidden = pick !== 'ratings';
+  return pick;
+}
+
+function readRecentActions() {
+  recentActionsRead = true;
+  return pickRecentActions() === 'ratings' ? showIgnoredRatings() : showLibraryActionsHistory();
+}
+
+document.getElementById('library-actions-refresh')?.addEventListener('click', readRecentActions);
+document.getElementById('library-actions-show')?.addEventListener('change', () => {
+  if (recentActionsRead) readRecentActions();
+  else pickRecentActions();
+});
 
 // A song removed with Delete from disk is not downloaded again until it is put back, or allowed here.
 document.getElementById('library-actions-history')?.addEventListener('click', async event => {
@@ -3313,13 +4813,12 @@ document.getElementById('library-actions-history')?.addEventListener('click', as
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: button.dataset.allowDownload }),
     });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not allow this download. Try again.');
     toast('It can be downloaded again.');
     await showLibraryActionsHistory();
   } catch (error) {
     button.disabled = false;
-    toast(error.message, 'err');
+    toast(failureWords(error, 'Octo could not allow this download. Try again.'), 'err');
   }
 });
 
@@ -3349,42 +4848,50 @@ function noticeScore(entry) {
   return parts.length ? ` (${parts.join('; ')})` : '';
 }
 
+// A question's person as the Who column shows it: Hidden where the server holds back who asked
+// for a download.
+function noticeWho(entry) {
+  return entry.nameHidden ? 'Hidden' : String(entry.username || '');
+}
+
 document.getElementById('notices-refresh')?.addEventListener('click', () =>
   showSessionTable(document.getElementById('notices-list'), '/api/admin/notices',
-    ['Track', 'Why', 'Who', 'Answer'], entry => `
+    ['Song', 'Why', 'Who', 'Answer'], entry => `
             <span class="key">${esc(entry.artist)} - ${esc(entry.title)}</span>
             <span class="value">${esc(noticeKinds[entry.kind] || entry.kind)}: ${esc(entry.reason)}${esc(noticeScore(entry))}${entry.origin === 'LibrarySweep' ? ' (from the library)' : ''}</span>
-            <span class="value">${esc(entry.username)}</span>
+            <span class="value">${esc(noticeWho(entry))}</span>
             <span class="value">${esc(noticeStates[entry.state] || entry.state)}${entry.submitted ? ', sent to AcoustID' : ''}</span>`,
     body => {
       const scan = body.duplicateScan;
       if (!scan) return '';
       const when = new Date(scan.atUtc).toLocaleString();
-      return `Last duplicate scan ${esc(when)}: ${scan.tracks} tracks with a recording id, ${scan.groups} group${scan.groups === 1 ? '' : 's'}`
+      return `Last duplicate scan ${esc(when)}: ${scan.tracks} songs with a recording id, ${scan.groups} group${scan.groups === 1 ? '' : 's'}`
         + (scan.complete ? '.' : ', but the walk did not finish, so nothing was settled.');
-    }));
+    }, { fallback: 'Octo could not load the questions. Try again.' }));
 
 // A star rating that asked for an action and got none says why, with the setting to change.
-document.getElementById('ignored-ratings-refresh')?.addEventListener('click', () =>
-  showSessionTable(document.getElementById('ignored-ratings-list'), '/api/admin/library-actions/ignored-ratings',
-    ['When', 'Track', 'Who', 'Why'], entry => `
+function showIgnoredRatings() {
+  return showSessionTable(document.getElementById('ignored-ratings-list'), '/api/admin/library-actions/ignored-ratings',
+    ['When', 'Song', 'Who', 'Why'], entry => `
             <span class="value">${esc(new Date(entry.atUtc).toLocaleString())}</span>
             <span class="key">${entry.title ? `${entry.artist ? `${esc(entry.artist)} - ` : ''}${esc(entry.title)}` : esc(entry.songId)}</span>
             <span class="value">${esc(entry.username || 'Unknown')}</span>
-            <span class="value">${esc(String(entry.rating))} star${entry.rating === 1 ? '' : 's'} for ${esc(entry.action)}: ${esc(entry.reason)}</span>`));
+            <span class="value">${esc(String(entry.rating))} star${entry.rating === 1 ? '' : 's'} for ${esc(libraryActionName(entry.action))}: ${esc(entry.reason)}</span>`,
+    () => '', { empty: 'Every star rating lately was acted on, or there were none.', fallback: 'Octo could not load the ratings. Try again.' });
+}
 
 document.getElementById('duplicates-scan')?.addEventListener('click', async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
   try {
     const response = await api('/api/admin/duplicates/scan', { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    note(button, 'Scanning now. What it finds shows under Questions.');
+    if (!response.ok) throw await failure(response, 'Octo could not start the scan. Try again.');
+    noteOrToast(button, 'Scanning now. What it finds shows under Questions, in Trash and history.');
   } catch (error) {
-    note(button, error.message, 'error');
+    noteOrToast(button, failureWords(error, 'Octo could not start the scan. Try again.'), 'error');
   } finally {
     button.disabled = false;
+    syncDependents();
   }
 });
 
@@ -3396,7 +4903,7 @@ async function loadReviewSweep() {
   if (!status) return;
   try {
     const response = await api('/api/admin/review-sweep');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not read the library check. Try again.');
     const s = await response.json();
     const parts = [`${reviewSweepStates[s.state] || s.state}.`];
     if (s.total > 0) parts.push(`Checked ${s.position} of ${s.total} songs (pass ${s.pass}).`);
@@ -3417,9 +4924,9 @@ async function loadReviewSweep() {
     const toggle = document.getElementById('review-sweep-toggle');
     toggle.dataset.paused = s.paused ? 'true' : 'false';
     toggle.querySelector('span').textContent = s.paused ? 'Start' : 'Pause';
-    toggle.disabled = s.perHour === 0;
+    holdControl(toggle, s.perHour === 0, 'Set songs an hour above first.');
   } catch (error) {
-    status.textContent = `Could not read the library check: ${error.message}`;
+    status.textContent = failureWords(error, 'Octo could not read the library check. Try again.');
   }
 }
 
@@ -3438,18 +4945,20 @@ function showRecheck(s) {
   if (offer) offer.hidden = !s.thresholdChanged || !!r?.running;
 }
 
+// A press reaching the server before the card is saved is refused with words that name saving.
+// The button is held again afterward if its section is held by then.
 async function reviewSweepPost(button, path, message) {
   button.disabled = true;
   try {
     const response = await api(path, { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    note(button, message);
+    if (!response.ok) throw await failure(response, 'Octo could not change the library check. Try again.');
+    noteOrToast(button, message);
   } catch (error) {
-    note(button, error.message, 'error');
+    noteOrToast(button, failureWords(error, 'Octo could not change the library check. Try again.'), 'error');
   } finally {
     button.disabled = false;
     await loadReviewSweep();
+    syncDependents();
   }
 }
 
@@ -3481,7 +4990,7 @@ async function loadYoutubeCheck() {
   if (!status) return;
   try {
     const response = await api('/api/admin/youtube-check', { cache: 'no-store' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not read the YouTube check. Try again.');
     const s = await response.json();
     const parts = [];
     if (s.running) {
@@ -3498,12 +5007,12 @@ async function loadYoutubeCheck() {
     const start = document.getElementById('youtube-check-start');
     const pause = document.getElementById('youtube-check-pause');
     start.querySelector('span').textContent = s.running || s.finishedUtc ? 'Start over' : 'Check';
-    start.disabled = s.perHour === 0;
+    holdControl(start, s.perHour === 0, 'Set songs an hour above first.');
     pause.hidden = !s.running;
     pause.dataset.paused = s.paused ? 'true' : 'false';
     pause.querySelector('span').textContent = s.paused ? 'Carry on' : 'Pause';
   } catch (error) {
-    status.textContent = `Could not read the YouTube check: ${error.message}`;
+    status.textContent = failureWords(error, 'Octo could not read the YouTube check. Try again.');
   }
 }
 
@@ -3511,14 +5020,14 @@ async function youtubeCheckPost(button, path, message) {
   button.disabled = true;
   try {
     const response = await api(path, { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    note(button, message);
+    if (!response.ok) throw await failure(response, 'Octo could not change the YouTube check. Try again.');
+    noteOrToast(button, message);
   } catch (error) {
-    note(button, error.message, 'error');
+    noteOrToast(button, failureWords(error, 'Octo could not change the YouTube check. Try again.'), 'error');
   } finally {
     button.disabled = false;
     await loadYoutubeCheck();
+    syncDependents();
   }
 }
 
@@ -3554,17 +5063,31 @@ function showTagCheckButtons(t, toggle) {
   toggle.disabled = t.perHour === 0;
 }
 
+// A saved songs-an-hour value that is not one of the choices (set in settings.json) gets a choice
+// of its own, in order, so the fill and Undo can select it.
+function ensureTagRateChoice(value) {
+  const select = document.getElementById('f-tag-check-rate');
+  const n = Number(value);
+  if (!select || !Number.isInteger(n) || n < 0 || n > 360) return;
+  if ([...select.options].some(option => Number(option.value) === n)) return;
+  const option = document.createElement('option');
+  option.value = String(n);
+  option.textContent = `${n} an hour`;
+  const after = [...select.options].find(o => Number(o.value) > n);
+  select.insertBefore(option, after || null);
+}
+
 async function loadTagCheck() {
   const status = document.getElementById('tag-check-status');
   if (!status) return;
   try {
     const response = await api('/api/admin/health/tags', { cache: 'no-store' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    status.textContent = tagCheckWords(body.tagCheck);
+    if (!response.ok) throw await failure(response, 'Octo could not read the tag check. Try again.');
+    const body = await response.json();
+    status.textContent = tagCheckWords(body.tagCheck, true);
     showTagCheckButtons(body.tagCheck, document.getElementById('tag-check-toggle'));
   } catch (error) {
-    status.textContent = `Could not read the tag check: ${error.message}`;
+    status.textContent = failureWords(error, 'Octo could not read the tag check. Try again.');
   }
 }
 
@@ -3572,11 +5095,11 @@ async function tagCheckPost(button, path, message) {
   button.disabled = true;
   try {
     const response = await api(path, { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not change the tag check. Try again.');
     note(button, message);
   } catch (error) {
-    note(button, error.message, 'error');
+    const words = failureWords(error, 'Octo could not change the tag check. Try again.');
+    if (words) note(button, words, 'error');
   } finally {
     button.disabled = false;
     await loadTagCheck();
@@ -3625,14 +5148,14 @@ async function loadSonic() {
   if (!status) return;
   try {
     const response = await api('/api/admin/sonic');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Couldn't read the analysis. Try again in a moment.");
     const s = await response.json();
     status.textContent = sonicStatusText(s);
     const toggle = document.getElementById('sonic-toggle');
     toggle.dataset.paused = s.paused ? 'true' : 'false';
     toggle.querySelector('span').textContent = s.paused ? 'Start' : 'Pause';
   } catch (error) {
-    status.textContent = `Could not read the analysis: ${error.message}`;
+    status.textContent = failureWords(error, "Couldn't read the analysis. Try again in a moment.");
   }
 }
 
@@ -3640,11 +5163,10 @@ async function sonicPost(button, path, message) {
   button.disabled = true;
   try {
     const response = await api(path, { method: 'POST' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Couldn't do that. Try again in a moment.");
     note(button, message);
   } catch (error) {
-    note(button, error.message, 'error');
+    note(button, failureWords(error, "Couldn't do that. Try again in a moment."), 'error');
   } finally {
     button.disabled = false;
     await loadSonic();
@@ -3672,7 +5194,7 @@ async function loadRadioOutcomes() {
   if (!table || !summary) return;
   try {
     const response = await api('/api/admin/radio-outcomes');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Couldn't read what radio learned. Try again in a moment.");
     const rows = await response.json();
     const body = table.querySelector('tbody');
     body.replaceChildren(...rows.map(r => {
@@ -3692,7 +5214,7 @@ async function loadRadioOutcomes() {
       ? 'Nothing yet: radio learns as songs it suggested are played or skipped.'
       : 'Across every listener. Each listener has their own adjustments; the range shows how far apart they are.';
   } catch (error) {
-    summary.textContent = `Could not read what radio has learned: ${error.message}`;
+    summary.textContent = failureWords(error, "Couldn't read what radio learned. Try again in a moment.");
   }
 }
 
@@ -3703,10 +5225,10 @@ document.getElementById('radio-outcomes-reset')?.addEventListener('click', async
   button.disabled = true;
   try {
     const response = await api('/api/admin/radio-outcomes/reset', { method: 'POST' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Couldn't forget it. Try again in a moment.");
     note(button, 'Forgotten.');
   } catch (error) {
-    note(button, error.message, 'error');
+    note(button, failureWords(error, "Couldn't forget it. Try again in a moment."), 'error');
   } finally {
     button.disabled = false;
     await loadRadioOutcomes();
@@ -3715,25 +5237,99 @@ document.getElementById('radio-outcomes-reset')?.addEventListener('click', async
 loadRadioOutcomes();
 setInterval(() => { if (document.visibilityState === 'visible') loadRadioOutcomes(); }, 30000);
 
-const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'dry run',
+// ── Weekly upgrade
+const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'rehearsal',
   Skipped: 'skipped', Unresolved: 'file not found', Nothing: 'nothing left to try' };
 
+// A setting the words ask for, such as NAME=value: capitals, digits and underscores, an equals sign
+// and its value, without the punctuation that ends the sentence.
+const NAMED_SETTING = /(^|\s)([A-Z][A-Z0-9_]+=[^\s"']*[^\s"'.,;:!?)])/;
+
+// What stopped the upgrade. A setting it asks for goes on a line of its own under the words, which
+// say "this" in its place, so it can be read and copied whole.
+function showUpgradeReason(holder, words) {
+  const found = NAMED_SETTING.exec(words);
+  if (!found) {
+    holder.textContent = words;
+    return;
+  }
+  const [whole, space, setting] = found;
+  const before = words.slice(0, found.index) + space;
+  const after = words.slice(found.index + whole.length);
+  const line = `${before}${/(^|[.!?]\s+)$/.test(before) ? 'This' : 'this'}${after}`;
+  holder.replaceChildren(`${line.replace(/[.\s]+$/, '')}:`, noticeValue(setting));
+}
+
+// The words on the button that opens the page fixing why the weekly upgrade is not running. The
+// server sends a tab, not a label; a tab that leads nowhere gets no button.
+function qualityUpgradeFixLabel(tab) {
+  if (typeof tab !== 'string' || !tab) return '';
+  if (tab === 'subsonic/navidrome-admin') return 'Open Music server';
+  const pane = tab.split('/')[0];
+  if (pane === 'soulseek') return 'Open Soulseek';
+  if (pane === 'lidarr') return 'Open Lidarr';
+  if (pane === 'libraryactions') return 'Open Library actions';
+  const found = typeof resolveTab === 'function' ? resolveTab(tab)?.pane : null;
+  const label = found && typeof document.querySelector === 'function'
+    ? document.querySelector(`.sidebar-nav-item[data-tab="${found}"] span`)?.textContent?.trim()
+    : '';
+  return label ? `Open ${label}` : '';
+}
+
+// The weekly upgrade's routine words go on its status line, with a button right after the words
+// that say why it is not running. What stopped a run is the warning under its row, and a run
+// that only rehearses gets a line of its own.
 async function loadQualityUpgrade() {
   const output = document.getElementById('quality-upgrade-status');
   if (!output) return;
+  const fix = document.getElementById('quality-upgrade-fix');
+  const rehearsing = document.getElementById('quality-upgrade-rehearsing');
+  const stopped = words => {
+    const warning = document.getElementById('quality-upgrade-reason');
+    if (!warning) return;
+    showUpgradeReason(warning, words || '');
+    warning.hidden = !words;
+  };
+  // The fix button stays inside the status line from the first draw on, hidden while it has
+  // nothing to open, so every draw finds it by its id.
+  const show = (sentences, label = '', tab = '') => {
+    const nodes = [];
+    sentences.forEach((words, index) => {
+      if (index) nodes.push(' ');
+      nodes.push(words);
+      if (index === 0 && label && fix) nodes.push(' ', fix);
+    });
+    if (fix) {
+      fix.hidden = !label;
+      fix.textContent = label;
+      if (label) fix.dataset.openTab = tab;
+      else delete fix.dataset.openTab;
+      if (!label) nodes.push(fix);
+    }
+    output.replaceChildren(...nodes);
+  };
+  const blank = () => {
+    show([]);
+    stopped('');
+    if (rehearsing) rehearsing.hidden = true;
+  };
   try {
     const response = await api('/api/admin/quality-upgrade');
-    if (!response.ok) { output.textContent = ''; return; }
+    if (!response.ok) { blank(); return; }
     const data = await response.json();
     const when = value => new Date(value).toLocaleString();
-    const parts = [];
-    if (data.perWeek > 0 && data.off) parts.push(`Not running: ${data.off}`);
-    if (data.lastRunUtc) parts.push(`Last ran ${when(data.lastRunUtc)}`
+    const sentences = [];
+    const off = data.perWeek > 0 && data.off ? `Not running: ${data.off}` : '';
+    if (off) sentences.push(off);
+    if (data.lastRunUtc) sentences.push(`Last ran ${when(data.lastRunUtc)}`
       + (data.lastOutcome ? ` (${upgradeOutcomes[data.lastOutcome] || data.lastOutcome}).` : '.'));
-    if (data.nextDueUtc) parts.push(`Next one due ${when(data.nextDueUtc)}.`);
-    output.textContent = parts.join(' ');
-  } catch { output.textContent = ''; }
+    if (data.nextDueUtc) sentences.push(`Next one due ${when(data.nextDueUtc)}.`);
+    show(sentences, off ? qualityUpgradeFixLabel(data.offTab) : '', data.offTab);
+    stopped(data.reason);
+    if (rehearsing) rehearsing.hidden = data.rehearsing !== true;
+  } catch { blank(); }
 }
+// ── end Weekly upgrade
 
 document.getElementById('lidarr-test-connection')?.addEventListener('click', async (event) => {
   const button = event.currentTarget;
@@ -3748,21 +5344,55 @@ document.getElementById('lidarr-test-connection')?.addEventListener('click', asy
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ baseUrl, apiKey }),
     });
-    const result = await r.json();
-    if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, TEST_CONNECTION_FAILED);
+    const result = await r.json().catch(() => ({}));
+    if (result.ok === false) {
+      saveStatus(form, serverWords(result, TEST_CONNECTION_FAILED), 'error');
+      return;
+    }
     populateLidarrOptions(result.options || {});
     saveStatus(form, result.message || 'Connected to Lidarr.');
   } catch (err) {
-    saveStatus(form, `Test failed: ${err.message}`, 'error');
+    saveStatus(form, failureWords(err, TEST_CONNECTION_FAILED), 'error');
   } finally {
     button.disabled = false;
   }
 });
 
-// SpotiFLAC's Test checks what the page holds, saved or not, and lists each finding: what
-// answered, what is missing, and what to do about it. Nothing is downloaded.
-document.getElementById('spotiflac-test-connection')?.addEventListener('click', async (event) => {
-  const button = event.currentTarget;
+// Test connection on the Soulseek and Mornye pages checks what the page holds, saved or not, and
+// lists each finding: what answered, what is missing, and what to do about it. Nothing is
+// downloaded and nothing is saved.
+const TEST_CONNECTION_FAILED = "Couldn't test the connection. Try again in a moment.";
+
+async function testSoulseekConnection(button) {
+  const form = document.getElementById('soulseek-connection-form');
+  const value = id => document.getElementById(id)?.value ?? '';
+  button.disabled = true;
+  saveStatus(form, 'Testing…', 'busy');
+  try {
+    const r = await api('/api/admin/soulseek/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: value('f-slskd-url'),
+        username: value('f-slskd-user'),
+        password: value('f-slskd-pass'),
+      }),
+    });
+    if (!r.ok) throw await failure(r, TEST_CONNECTION_FAILED);
+    const answer = await r.json().catch(() => ({}));
+    renderTestChecks('soulseek-test', answer);
+    // The list says what passed and what is missing, so the bar only clears "Testing…".
+    saveStatus(form, '', 'ok');
+  } catch (error) {
+    renderTestChecks('soulseek-test', { checks: [] });
+    saveStatus(form, failureWords(error, TEST_CONNECTION_FAILED), 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function testMornyeConnection(button) {
   const form = document.getElementById('spotiflac-connection-form');
   const value = id => document.getElementById(id)?.value ?? '';
   button.disabled = true;
@@ -3778,30 +5408,42 @@ document.getElementById('spotiflac-test-connection')?.addEventListener('click', 
         enabled: !!document.getElementById('f-spotiflac-enabled')?.checked,
       }),
     });
-    const result = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
-    renderSpotiflacTest(result.checks || []);
-    // What is missing is in the list; the bar only confirms a pass.
-    saveStatus(form, result.ok ? (result.message || 'Mornye is ready.') : '', 'ok');
-  } catch (err) {
-    renderSpotiflacTest([]);
-    saveStatus(form, `Test failed: ${err.message}`, 'error');
+    if (!r.ok) throw await failure(r, TEST_CONNECTION_FAILED);
+    const answer = await r.json().catch(() => ({}));
+    renderTestChecks('spotiflac-test', answer);
+    // What is missing is in the list; the bar only confirms a pass the list has no sentence for.
+    saveStatus(form, answer.ok && !answer.message ? 'Mornye is ready.' : '', 'ok');
+  } catch (error) {
+    renderTestChecks('spotiflac-test', { checks: [] });
+    saveStatus(form, failureWords(error, TEST_CONNECTION_FAILED), 'error');
   } finally {
     button.disabled = false;
   }
-});
+}
 
-function renderSpotiflacTest(checks) {
-  const row = document.getElementById('spotiflac-test-row');
-  const list = document.getElementById('spotiflac-test');
-  if (!row || !list) return;
+document.getElementById('soulseek-test-connection')?.addEventListener('click', event => testSoulseekConnection(event.currentTarget));
+document.getElementById('spotiflac-test-connection')?.addEventListener('click', event => testMornyeConnection(event.currentTarget));
+
+// A test route's answer, drawn into the list `listId`: the answer's message first, then one line
+// per check (a glyph for its state, the state in hidden words, and the check's own text). The
+// list's row shows while there is anything to read and hides when there is not, so a request
+// that threw draws {checks: []} to clear an old result.
+function renderTestChecks(listId, answer) {
+  const list = document.getElementById(listId);
+  if (!list) return;
   const glyph = { ok: 'i-check-circle-fill', warn: 'i-warning-circle-fill', fail: 'i-x-circle-fill' };
   const words = { ok: 'Passed', warn: 'Warning', fail: 'Missing' };
-  list.innerHTML = checks.map(check => {
+  const lines = [];
+  if (answer?.message) {
+    lines.push(`<li class="test-check info">${icon('i-info')}<span>${esc(answer.message)}</span></li>`);
+  }
+  (answer?.checks ?? []).forEach(check => {
     const state = glyph[check.state] ? check.state : 'warn';
-    return `<li class="test-check ${state}">${icon(glyph[state])}<span class="visually-hidden">${words[state]}: </span><span>${esc(check.text)}</span></li>`;
-  }).join('');
-  row.hidden = checks.length === 0;
+    lines.push(`<li class="test-check ${state}">${icon(glyph[state])}<span class="visually-hidden">${words[state]}: </span><span>${esc(check.text)}</span></li>`);
+  });
+  list.innerHTML = lines.join('');
+  const row = list.closest('.set-row');
+  if (row) row.hidden = lines.length === 0;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -3829,13 +5471,25 @@ function mornyeWhen(iso, now = new Date(), roundUp = false, locale = undefined) 
 const mornyeSentence = text => (/[.!?]$/.test(text) ? text : `${text}.`);
 
 // The status card for a Mornye the status does not list: switched off, as the server words it.
-const MORNYE_OFF_PROBE = { ok: true, configured: false, warning: false, detail: 'Off. Optional.' };
+const MORNYE_OFF_PROBE = { ok: true, configured: false, warning: false, state: 'off' };
+
+// The off Mornye probe, in the words the server uses for off: "Turn on" while an address is
+// saved (the switch is all that is left), "Set up" while there is none. It keeps `ok: true`, so
+// the sidebar badge never counts an off Mornye.
+function mornyeOffProbe() {
+  const saved = String(currentSettings?.Spotiflac?.Url ?? '').trim() !== '';
+  return {
+    ...MORNYE_OFF_PROBE,
+    detail: saved ? 'Off.' : 'Not set up.',
+    fix: { tab: 'spotiflac', label: saved ? 'Turn on' : 'Set up' },
+  };
+}
 
 // The status cards one status answer draws: Octo, each service it lists, and Mornye's card off
 // when the status lists no Mornye (it lists one only while Mornye is switched on).
 function statusCards(data) {
   const cards = [['octo', data?.octo], ...Object.entries(data?.services || {})];
-  if (!data?.services?.mornye) cards.push(['mornye', MORNYE_OFF_PROBE]);
+  if (!data?.services?.mornye) cards.push(['mornye', mornyeOffProbe()]);
   return cards;
 }
 
@@ -3858,7 +5512,7 @@ function mornyeCard(status, now = new Date()) {
     return { tone: 'warn', title: 'Mornye is switched on but has no address. Set it under Connection.', lines: [], canPass: false, webUrl: null };
   }
   if (!status || status.on === false) {
-    return { tone: 'off', title: 'Mornye is off. Switch on Download with Mornye under Connection to use it.', lines: [], canPass: false, webUrl: null };
+    return { tone: 'off', title: 'Mornye is off. Turn on Use Mornye under Connection to use it.', lines: [], canPass: false, webUrl: null };
   }
   const lines = [];
   const add = (state, text) => { if (text) lines.push({ state, text: mornyeSentence(String(text)) }); };
@@ -4105,6 +5759,28 @@ function syncMornyeNotifyRow() {
   applyMornyeNotifyRow(document.getElementById('f-notify-mornye-check')?.closest('.set-row'), currentSettings);
 }
 
+const MORNYE_STATE_FAILED = "Octo couldn't read Mornye's state. Try again in a moment.";
+const MORNYE_BROWSER_OPEN_FAILED = "Octo couldn't open Mornye's browser. Try again in a moment.";
+const MORNYE_PASS_FAILED = "Octo couldn't pass that on to Mornye's browser.";
+
+// The "What you bring" list stays open while Mornye has not answered, is off or is in trouble,
+// and folds away once Mornye works.
+function mornyeSetupShouldOpen(view) {
+  return !view || view.tone === 'bad' || view.tone === 'off';
+}
+
+// "Ask Mornye before Soulseek for songs in Chinese, Japanese, Korean or Thai" means nothing while
+// the saved order already puts Mornye above Soulseek, so the switch is held with the reason.
+function syncAsianScriptsHold() {
+  const box = document.getElementById('f-mornye-asian');
+  if (!box) return;
+  const steps = currentSettings?.Subsonic?.HeartDownloadSources || [];
+  const place = name => steps.findIndex(step => String(step?.Source ?? step?.source ?? '').toLowerCase() === name);
+  const mornye = place('mornye');
+  const soulseek = place('soulseek');
+  holdControl(box, mornye !== -1 && soulseek !== -1 && mornye < soulseek, 'Mornye is already above Soulseek in Streams & hearts.');
+}
+
 // The Mornye now card: asked when the page opens, after a Mornye setting is saved, after a pass,
 // and from its refresh button. With Mornye switched off in the saved settings it is one quiet line.
 function loadMornyeNow() {
@@ -4119,11 +5795,11 @@ function loadMornyeNow() {
   mornyeNowLoad = (async () => {
     try {
       const r = await api('/api/admin/spotiflac/status', { cache: 'no-store' });
+      if (!r.ok) throw await failure(r, MORNYE_STATE_FAILED);
       const body = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
       drawMornyeNow(mornyeCard(body));
     } catch (error) {
-      drawMornyeNow({ tone: 'bad', title: "Octo could not read Mornye's state.", lines: [{ state: 'fail', text: mornyeSentence(error.message || 'No answer') }], canPass: false, webUrl: null });
+      drawMornyeNow({ tone: 'bad', title: "Octo could not read Mornye's state.", lines: [{ state: 'fail', text: mornyeSentence(failureWords(error, MORNYE_STATE_FAILED)) }], canPass: false, webUrl: null });
     } finally {
       refresh?.classList.remove('busy');
       mornyeNowLoad = null;
@@ -4143,6 +5819,11 @@ function drawMornyeNow(view) {
   const passButton = document.getElementById('mornye-pass-open');
   const refresh = document.getElementById('mornye-refresh');
   if (!card || !title) return;
+  const setup = document.getElementById('mornye-setup-fold');
+  if (setup) {
+    if (mornyeSetupShouldOpen(view)) openFoldOnce(setup, true);
+    else closeFoldOnce(setup);
+  }
   card.classList.toggle('off', view.tone === 'off');
   if (dot) dot.className = `status-dot ${view.tone}`;
   title.textContent = view.title;
@@ -4204,7 +5885,7 @@ async function passSend(call, body) {
     body: JSON.stringify(body),
   });
   const answer = await r.json().catch(() => ({}));
-  if (!r.ok && !answer.state) return { started: false, why: answer.error || `Octo answered HTTP ${r.status}.` };
+  if (!r.ok && !answer.state) return { started: false, why: serverWords(answer, MORNYE_BROWSER_OPEN_FAILED) };
   return answer;
 }
 
@@ -4236,14 +5917,11 @@ function passQueue() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(event),
     });
-    if (!r.ok) {
-      const body = await r.json().catch(() => ({}));
-      throw new Error(body.error || `HTTP ${r.status}`);
-    }
+    if (!r.ok) throw await failure(r, MORNYE_PASS_FAILED);
     if (event.type !== 'mouseMoved') passNote('');
   }, {
     failed: (event, error) => {
-      if (event.type !== 'mouseMoved') passNote(`Octo could not pass that on to Mornye's browser: ${mornyeSentence(error.message)}`);
+      if (event.type !== 'mouseMoved') passNote(mornyeSentence(failureWords(error, MORNYE_PASS_FAILED)));
     },
   });
   return passState.queue;
@@ -4300,7 +5978,7 @@ async function startPass() {
     // A Close just before has left the old run first, so this one is new.
     answer = await passLine.start();
   } catch (error) {
-    answer = { started: false, why: `Octo did not answer: ${error.message}` };
+    answer = { started: false, why: failureWords(error, MORNYE_BROWSER_OPEN_FAILED) };
   }
   if (run !== passState.run) return;
   // A start that did not open a check shows why, unless a check this one joined is already open.
@@ -4488,6 +6166,17 @@ function isFieldDirty(el) {
   return saved != live;
 }
 
+const LIDARR_CHOICES_FAILED = "Couldn't load the choices from Lidarr. Test the connection above.";
+
+// "Send played albums to Lidarr" has nowhere to send to until Lidarr is connected: it is held
+// with a note while the saved address or key is empty.
+function syncLidarrGets() {
+  const box = document.getElementById('f-lidarr-album-on-play');
+  if (!box) return;
+  const connected = !!(currentSettings?.Lidarr?.BaseUrl && currentSettings?.Lidarr?.ApiKey);
+  holdControl(box, !connected, 'Connect Lidarr first.');
+}
+
 // Lidarr owns these choices. Keep them disabled until a saved connection can
 // supply real values; this avoids persisting a made-up profile id.
 async function loadLidarrOptions() {
@@ -4501,12 +6190,12 @@ async function loadLidarrOptions() {
   [root, quality, metadata].forEach(el => { el.disabled = true; });
   try {
     const r = await api('/api/admin/lidarr/options', { cache: 'no-store' });
+    if (!r.ok) throw await failure(r, LIDARR_CHOICES_FAILED);
     const data = await r.json();
-    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
 
     populateLidarrOptions(data);
   } catch (err) {
-    if (status) status.textContent = `Could not load choices: ${err.message}`;
+    if (status) status.textContent = failureWords(err, LIDARR_CHOICES_FAILED);
   }
 }
 
@@ -4547,136 +6236,445 @@ function fillLidarrOptions(data) {
 }
 
 // ────────────────────────────────────────────────────────────────
-// Raw config editor
+// Settings file: where it lives, and the editor
 // ────────────────────────────────────────────────────────────────
-const rawEditor = document.getElementById('raw-editor');
-const rawError  = document.getElementById('raw-error');
-const rawForm   = document.getElementById('raw-form');
-// Edits in the Raw editor survive switching away and back; only an explicit reload replaces them.
-let rawDirty = false;
+// ── Config words
+// Where settings.json lives and the environment's name, in the words for this install
+// (`currentSettings._meta.Install`: docker, native or other). The Settings file page and About
+// share them.
+function configWhereWords(meta) {
+  if (meta?.Install === 'docker') return 'Saved in the folder mapped to /app/config in your docker-compose.yml (./octo-config unless you changed it).';
+  return meta?.ConfigFilePath ? `Saved at ${meta.ConfigFilePath}.` : '';
+}
 
-async function loadRawConfig(force = false) {
-  if (!rawEditor) return;
-  if (rawDirty && !force) return;
+// The environment in this install's words: the From column's word, and where a person changes it.
+function configEnvWords(meta) {
+  return meta?.Install === 'docker'
+    ? { from: 'Environment (docker-compose.yml or .env)', where: 'in docker-compose.yml or .env' }
+    : { from: 'Environment', where: 'in the environment' };
+}
+
+// Fills the lines that say where settings.json lives, and the environment's place in "Which one
+// wins". Before settings load, or from a server that sends no install, they keep their plain words.
+function fillConfigWhere(meta = currentSettings?._meta) {
+  const words = configWhereWords(meta);
+  for (const id of ['raw-config-path', 'meta-config-path']) {
+    const line = document.getElementById(id);
+    if (line && words) line.textContent = words;
+  }
+  const rank = document.getElementById('config-env-rank');
+  if (rank) {
+    rank.innerHTML = meta?.Install === 'docker'
+      ? 'Environment variables, from <code>docker-compose.yml</code> or <code>.env</code>.'
+      : 'Environment variables.';
+  }
+}
+// ── end Config words
+
+// ── Settings file
+// The Edit settings.json view: the file's own text, each secret shown as the placeholder, saved
+// whole with the version it was read at, so a file changed meanwhile is never replaced unasked.
+const rawEditor = document.getElementById('raw-editor');
+const rawError = document.getElementById('raw-error');
+const rawForm = document.getElementById('raw-form');
+const rawSavedStatus = document.getElementById('raw-saved-status');
+// Edits in the editor survive switching away and back; only an explicit reload replaces them.
+let rawDirty = false;
+// The file's version when the editor's text was read; a save sends it back as If-Match.
+let rawVersion = null;
+
+// Marks the editor as holding edits or not. The form's `unsaved` class carries the sidebar dot and
+// the view tab's dot, as a card's does, and Let .env decide waits while there are edits.
+function setRawDirty(dirty) {
+  rawDirty = dirty;
+  rawForm?.classList.toggle('unsaved', dirty);
+  if (typeof updateNavDirty === 'function') updateNavDirty();
+  if (typeof syncUnpinHold === 'function') syncUnpinHold();
+}
+
+// Shows `words` under the editor, or hides the line when there are none.
+function showRawError(words) {
+  if (!rawError) return;
+  rawError.textContent = words;
+  rawError.hidden = !words;
+}
+
+// What is wrong with `text` as a settings file, in the server's words for the same problems, or ''
+// when it is one JSON object. The line and column come from the parser's message, which names a
+// line and column (Firefox, newer Chrome) or a position (older Chrome).
+function rawJsonProblem(text) {
+  if (!text.trim()) return 'The text is empty. Write {} for a settings file with no settings.';
+  let parsed;
   try {
-    const r = await api('/api/admin/raw-config', { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    rawEditor.value = await r.text();
-    rawError.hidden = true;
-    rawDirty = false;
-  } catch (e) {
-    rawError.textContent = `Could not load the settings file: ${e.message}`;
-    rawError.hidden = false;
+    parsed = JSON.parse(text);
+  } catch (error) {
+    const said = String(error?.message ?? ''); // error-words: only the line and column are read from it
+    const lineColumn = /line (\d+) column (\d+)/.exec(said);
+    if (lineColumn) return `This isn't valid JSON. Look near line ${lineColumn[1]}, column ${lineColumn[2]}.`;
+    const position = /position (\d+)/.exec(said);
+    if (position) {
+      const before = text.slice(0, Number(position[1])).split('\n');
+      return `This isn't valid JSON. Look near line ${before.length}, column ${before[before.length - 1].length + 1}.`;
+    }
+    return "This isn't valid JSON.";
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return 'settings.json must be one JSON object, starting with { and ending with }.';
+  }
+  return '';
+}
+
+// Puts the editor's caret at a 1-based line and column, with the keyboard in the editor.
+function rawCaretTo(line, column) {
+  const lines = rawEditor.value.split('\n');
+  let at = 0;
+  for (let i = 0; i < Math.min(line - 1, lines.length); i += 1) at += lines[i].length + 1;
+  at = Math.min(at + Math.max(column - 1, 0), rawEditor.value.length);
+  rawEditor.focus();
+  rawEditor.setSelectionRange(at, at);
+}
+
+// The line above the editor that says what its text is: a broken file's own text, or an empty
+// file standing in for a missing one.
+function showRawSource(answer) {
+  const unreadable = document.getElementById('raw-unreadable');
+  const missing = document.getElementById('raw-missing');
+  const at = answer?.error;
+  if (unreadable) {
+    unreadable.hidden = answer?.source !== 'unreadable';
+    unreadable.textContent = at
+      ? `settings.json isn't valid JSON. Look near line ${at.line}, column ${at.column}, fix the text below, and save.`
+      : "settings.json isn't valid JSON. Fix the text below, and save.";
+  }
+  if (missing) missing.hidden = answer?.source !== 'missingFile';
+}
+
+// Reads settings.json into the editor, unless it holds edits and `force` is not set. True when the
+// text was read.
+async function loadRawConfig(force = false) {
+  if (!rawEditor) return false;
+  if (rawDirty && !force) return false;
+  try {
+    const response = await api('/api/admin/settings-file', { cache: 'no-store' });
+    if (!response.ok) throw await failure(response, 'Octo could not read settings.json. Try Reload from disk.');
+    const answer = await response.json();
+    // Typing that started while the file was being read wins over the file.
+    if (rawDirty && !force) return false;
+    rawEditor.value = answer.text ?? '';
+    rawVersion = answer.version ?? null;
+    showRawSource(answer);
+    showRawError('');
+    setRawDirty(false);
+    return true;
+  } catch (error) {
+    showRawError(failureWords(error, 'Octo could not read settings.json. Try Reload from disk.'));
+    return false;
+  }
+}
+
+// The pages whose cards hold unsaved edits, by page title, each once. The editor's own form is
+// never one of them.
+function rawUnsavedPages() {
+  const pages = [];
+  for (const form of document.querySelectorAll('form[data-section].unsaved')) {
+    const name = form.closest('section[data-pane]')?.querySelector('h1')?.textContent.trim();
+    if (name && !pages.includes(name)) pages.push(name);
+  }
+  return pages;
+}
+
+// The save confirm's words. Unsaved card edits are named, because every card reloads after the
+// file is saved.
+function rawSaveWords(pages) {
+  const named = pages.length > 1 ? `${pages.slice(0, -1).join(', ')} and ${pages[pages.length - 1]}` : pages[0];
+  const lost = named ? ` Unsaved changes on ${named} are lost, because every card reloads.` : '';
+  return `Octo saves exactly this text and applies it. A value in this file wins over the same value in your environment.${lost}`;
+}
+
+// Sends `text` with If-Match `match`, or with none when the file was never read, which the server
+// refuses in its own words. A 409 means the file changed since it was read: the person saves over
+// it (If-Match: *) or keeps the edits unsaved. True when saved.
+async function saveRawFile(text, match) {
+  const submit = rawForm.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  if (rawSavedStatus) rawSavedStatus.textContent = 'Saving…';
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (match) headers['If-Match'] = match;
+    const response = await api('/api/admin/settings-file', { method: 'PUT', headers, body: text });
+    if (response.status === 409) {
+      const answer = await response.json().catch(() => null);
+      if (rawSavedStatus) rawSavedStatus.textContent = '';
+      if (await askConfirm('settings.json changed', serverWords(answer, 'settings.json changed since you opened it.'), 'Save over it', true)) {
+        return await saveRawFile(text, '*');
+      }
+      showRawError('Not saved. Reload from disk to see the new text.');
+      return false;
+    }
+    if (response.status === 400 || response.status === 428) {
+      const answer = await response.json().catch(() => null);
+      if (rawSavedStatus) rawSavedStatus.textContent = '';
+      showRawError(serverWords(answer, response.status === 428 ? 'Reload this page, then save again.' : 'Octo could not save this text. Check it and try again.'));
+      if (Number.isInteger(answer?.line) && Number.isInteger(answer?.column)) rawCaretTo(answer.line, answer.column);
+      return false;
+    }
+    if (!response.ok) throw await failure(response, 'Octo could not save settings.json. Try again.');
+    const answer = await response.json();
+    rawVersion = answer.version ?? rawVersion;
+    showRawError('');
+    showRawSource({ source: 'file' });
+    const time = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (rawSavedStatus) rawSavedStatus.innerHTML = `${icon('i-check-circle-fill')}<span>Saved at ${esc(time)}, ${esc(answer.bytes)} bytes</span>`;
+    setRawDirty(false);
+    // Every card reloads, so each shows what the file now says.
+    await loadSettings();
+    return true;
+  } catch (error) {
+    if (rawSavedStatus) rawSavedStatus.textContent = '';
+    showRawError(failureWords(error, 'Octo could not save settings.json. Try again.'));
+    return false;
+  } finally {
+    submit.disabled = false;
   }
 }
 
 if (rawForm) {
-  // Live JSON validation as the user types, so errors show before save.
+  // The live check as the person types, so a problem shows before Save file.
   rawEditor.addEventListener('input', () => {
-    rawDirty = true;
-    const val = rawEditor.value.trim();
-    if (!val) { rawError.hidden = true; return; }
-    try {
-      const parsed = JSON.parse(val);
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        throw new Error('top level must be an object');
-      }
-      rawError.hidden = true;
-    } catch (e) {
-      rawError.textContent = e.message;
-      rawError.hidden = false;
-    }
+    if (!rawDirty) setRawDirty(true);
+    showRawError(rawEditor.value.trim() ? rawJsonProblem(rawEditor.value) : '');
   });
 
-  const rawSavedStatus = document.getElementById('raw-saved-status');
-
-  rawForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const val = rawEditor.value;
-    try {
-      JSON.parse(val);
-    } catch (err) {
-      rawError.textContent = err.message;
-      rawError.hidden = false;
+  rawForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const text = rawEditor.value;
+    const problem = rawJsonProblem(text);
+    if (problem) {
+      showRawError(problem);
       rawEditor.focus();
       return;
     }
-    if (!(await askConfirm('Replace settings.json?', 'With exactly this text. Every value shown here, including ones that came from environment variables, is written into the file and overrides .env from now on. Every settings card reloads afterwards.', 'Replace settings.json', true))) return;
-
-    const submit = rawForm.querySelector('button[type="submit"]');
-    submit.disabled = true;
-    if (rawSavedStatus) rawSavedStatus.textContent = 'Saving…';
-
-    try {
-      const r = await api('/api/admin/raw-config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: val,
-      });
-      const result = await r.json();
-      if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
-      if (rawSavedStatus) rawSavedStatus.innerHTML = `${icon('i-check-circle-fill')}<span>Saved at ${esc(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}, ${esc(result.bytes)} bytes</span>`;
-      rawDirty = false;
-      // Refresh the form-by-form view so any open tab reflects changes.
-      await loadSettings();
-    } catch (err) {
-      if (rawSavedStatus) rawSavedStatus.textContent = '';
-      rawError.textContent = `Not saved: ${err.message}`;
-      rawError.hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
+    const pages = rawUnsavedPages();
+    if (!(await askConfirm('Save settings.json?', rawSaveWords(pages), 'Save file', pages.length > 0))) return;
+    await saveRawFile(text, rawVersion);
   });
 
   document.getElementById('raw-reload')?.addEventListener('click', async () => {
     if (rawDirty && !(await askConfirm('Discard your edits?', 'settings.json is read again from disk.', 'Discard edits', true))) return;
-    await loadRawConfig(true);
-    if (rawSavedStatus) rawSavedStatus.innerHTML = `${icon('i-check-circle-fill')}<span>Reloaded from disk</span>`;
+    if ((await loadRawConfig(true)) && rawSavedStatus) {
+      rawSavedStatus.innerHTML = `${icon('i-check-circle-fill')}<span>Reloaded from disk</span>`;
+    }
   });
 }
+// ── end Settings file
 
 // ────────────────────────────────────────────────────────────────
-// Config sources table
+// Values in use: what Octo runs with, and where each value comes from
 // ────────────────────────────────────────────────────────────────
+// ── Values in use
+// The Values in use view: every setting Octo runs with and where its value comes from. It is read
+// again each time the view shows, so a save anywhere is always reflected.
 const configTable = document.getElementById('config-table');
+// The last answer, drawn again when the search or the From filter changes; null after a failed read.
+let configAnswer = null;
+// Counts reads, so an answer that lands after a newer read started is dropped.
+let configReads = 0;
 
+// A setting's name or value as HTML that breaks only between its parts: after a colon, dot,
+// underscore or slash that stands between two other characters (so never after a leading slash or
+// inside "://"), and between the words of a camelCase part too long to sit on a line of its own.
+function configBreaks(text) {
+  return escapeHtml(text)
+    .replace(/(?<=[^\s:._/])([:._/])(?=[^\s:._/])/g, '$1<wbr>')
+    .replace(/[A-Za-z0-9]{20,}/g, part => part.replace(/([a-z])(?=[A-Z])/g, '$1<wbr>'));
+}
+
+// A row's value as shown: the server's text, a list or object as its JSON, '' when not set.
+function configValue(row) {
+  if (row.Value === undefined || row.Value === null) return '';
+  return typeof row.Value === 'string' ? row.Value : JSON.stringify(row.Value);
+}
+
+// The From column's words for a row, first match wins. A row with no SameAsDefault (an older
+// server) reads as a plain settings.json value.
+function configFrom(row, meta) {
+  if (row.Pinned) return 'settings.json';
+  if (row.Source === 'file') return row.SameAsDefault === true ? 'settings.json (same as default)' : 'settings.json';
+  if (row.Source === 'environment') return configEnvWords(meta).from;
+  return 'Default';
+}
+
+// What each From filter choice keeps, judged on the From words, so "settings.json" keeps both
+// settings.json words and "Environment" keeps the environment's word on every install.
+const CONFIG_FROM_FILTERS = {
+  file: from => from.startsWith('settings.json'),
+  environment: from => from.startsWith('Environment'),
+  default: from => from === 'Default',
+};
+
+// Removes every row but the header, and any loading, empty or error line.
+function clearConfigRows() {
+  configTable.querySelectorAll('.config-row:not(.config-row-head), .config-loading').forEach(el => el.remove());
+}
+
+// A loading, empty or error line in the table.
+function addConfigState(html) {
+  const holder = document.createElement('div');
+  holder.className = 'config-loading';
+  holder.innerHTML = html;
+  configTable.appendChild(holder);
+}
+
+// Draws the last answer's rows with the current search and From filter applied.
+function drawConfigValues() {
+  if (!configTable || !configAnswer) return;
+  const meta = currentSettings?._meta;
+  const search = (document.getElementById('config-search')?.value ?? '').trim().toLowerCase();
+  const keep = CONFIG_FROM_FILTERS[document.getElementById('config-from-filter')?.value ?? ''];
+  clearConfigRows();
+  let shown = 0;
+  for (const row of configAnswer.keys ?? []) {
+    const value = configValue(row);
+    const from = configFrom(row, meta);
+    if (search && !`${row.Key}\n${value}`.toLowerCase().includes(search)) continue;
+    if (keep && !keep(from)) continue;
+    const div = document.createElement('div');
+    div.className = 'config-row';
+    const valueClass = row.IsSecret ? 'value secret' : (value === '' ? 'value empty' : 'value');
+    div.innerHTML = `
+      <span class="key">${configBreaks(row.Key)}</span>
+      <span class="${valueClass}">${value === '' ? 'Not set' : configBreaks(value)}</span>
+      <span class="from config-from">${escapeHtml(from)}</span>
+    `;
+    configTable.appendChild(div);
+    shown += 1;
+  }
+  if (!shown) addConfigState(stateBlock('empty', 'No setting matches.'));
+}
+
+// Let .env decide waits while the editor holds edits: removing keys would change the file under them.
+function syncUnpinHold() {
+  const button = document.getElementById('config-unpin');
+  if (button) button.disabled = rawDirty;
+  const held = document.getElementById('config-unpin-held');
+  if (held) held.hidden = !rawDirty;
+}
+
+// The parts of the view that follow the answer. A broken settings.json shows its line and hides the
+// From column, the From filter and the pinned notice; otherwise the notice shows when settings.json
+// repeats what the environment sets.
+function drawConfigNotices() {
+  const unreadable = configAnswer?.fileSource === 'unreadable';
+  const line = document.getElementById('config-unreadable');
+  if (line) line.hidden = !unreadable;
+  configTable?.classList.toggle('no-from', unreadable);
+  const pick = document.getElementById('config-from-pick');
+  if (pick) pick.hidden = unreadable;
+  const box = document.getElementById('config-pinned');
+  if (!box) return;
+  const pinned = configAnswer && !unreadable ? configAnswer.pinned ?? [] : [];
+  box.hidden = !pinned.length;
+  const words = document.getElementById('config-pinned-words');
+  if (pinned.length && words) {
+    const one = pinned.length === 1;
+    words.textContent = `${pinned.length} ${one ? 'setting' : 'settings'} in settings.json ${one ? 'repeats' : 'repeat'} what your environment sets, so changing ${one ? 'it' : 'them'} ${configEnvWords(currentSettings?._meta).where} does nothing.`;
+  }
+  syncUnpinHold();
+}
+
+// Reads the values in use and draws them. A failed read clears the rows and the notices, so
+// nothing from an earlier read stays on screen under the error.
 async function loadConfigSources() {
   if (!configTable) return;
+  const read = ++configReads;
+  let answer;
   try {
-    const r = await api('/api/admin/config-sources');
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-    // Wipe everything except the header row.
-    configTable.querySelectorAll('.config-row:not(.config-row-head), .config-loading')
-      .forEach(el => el.remove());
-    for (const row of data.keys) {
-      const div = document.createElement('div');
-      div.className = 'config-row';
-      const valueClass = row.IsSecret ? 'value secret' : (row.Value === '' ? 'value empty' : 'value');
-      const valueText = row.Value === '' ? '(unset)' : row.Value;
-      div.innerHTML = `
-        <span class="key">${escapeHtml(row.Key)}</span>
-        <span class="${valueClass}">${escapeHtml(valueText)}</span>
-      `;
-      configTable.appendChild(div);
+    const response = await api('/api/admin/config-sources', { cache: 'no-store' });
+    if (!response.ok) throw await failure(response, 'Octo could not read the values in use. Try again.');
+    answer = await response.json();
+  } catch (error) {
+    if (read !== configReads) return;
+    configAnswer = null;
+    clearConfigRows();
+    drawConfigNotices();
+    const words = failureWords(error, 'Octo could not read the values in use. Try again.');
+    if (words) addConfigState(stateBlock('error', words));
+    return;
+  }
+  if (read !== configReads) return;
+  configAnswer = answer;
+  // A hidden filter must never hide rows.
+  const filter = document.getElementById('config-from-filter');
+  if (answer.fileSource === 'unreadable' && filter) filter.value = '';
+  drawConfigNotices();
+  drawConfigValues();
+}
+
+// Let .env decide: removes the pinned keys from settings.json, sent with the version the list was
+// read at. On a 409 the file changed meanwhile: the list is read again first, so the words that
+// follow are true when read.
+async function unpinConfig() {
+  const answer = configAnswer;
+  const keys = answer?.pinned ?? [];
+  const button = document.getElementById('config-unpin');
+  if (!keys.length || rawDirty || !button) return;
+  if (!(await askConfirm('Let .env decide?', `${keys.join(', ')}\n\nThey are removed from settings.json. Each keeps the same value, now read from your environment.`, 'Let .env decide'))) return;
+  button.disabled = true;
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (answer.version) headers['If-Match'] = answer.version;
+    const response = await api('/api/admin/settings-file/unpin', { method: 'POST', headers, body: JSON.stringify({ keys }) });
+    if (response.status === 409) {
+      const refused = await response.json().catch(() => null);
+      await loadConfigSources();
+      noteOrToast(button, serverWords(refused, 'settings.json changed meanwhile. The list is up to date now; press Let .env decide again.'), 'error');
+      return;
     }
-  } catch (e) {
-    const loading = configTable.querySelector('.config-loading');
-    if (loading) loading.innerHTML = stateBlock('error', `Could not load the values: ${e.message}`);
+    if (!response.ok) throw await failure(response, 'Octo could not change settings.json. Try again.');
+    const done = await response.json();
+    const kept = (done.kept ?? []).map(entry => `${entry.key}: ${entry.why}`);
+    await loadConfigSources();
+    // A clean editor follows the file, so its next save carries the new version.
+    if (!rawDirty) await loadRawConfig();
+    noteOrToast(button, kept.length ? kept.join(' ') : 'Removed from settings.json. Your environment decides these now.', kept.length ? 'info' : 'ok');
+  } catch (error) {
+    const words = failureWords(error, 'Octo could not change settings.json. Try again.');
+    if (words) noteOrToast(button, words, 'error');
+  } finally {
+    syncUnpinHold();
   }
 }
 
-// Raw config, Config sources and radio status reload in activateTab whenever their pane opens.
+document.getElementById('config-search')?.addEventListener('input', drawConfigValues);
+document.getElementById('config-from-filter')?.addEventListener('change', drawConfigValues);
+document.getElementById('config-unpin')?.addEventListener('click', unpinConfig);
+// ── end Values in use
+
+// ── Settings file views
+// Each view reads when it shows: Edit reads the file unless the editor holds edits, and Values in
+// use reads the values every time, so a save anywhere is always reflected.
+pageViews.onShow('raw', 'edit', () => loadRawConfig());
+pageViews.onShow('raw', 'values', () => loadConfigSources());
+// ── end Settings file views
 
 // ────────────────────────────────────────────────────────────────
 // Restart button
 // ────────────────────────────────────────────────────────────────
+// The sentence the Restart question adds for someone signed in with the recovery code: the
+// restart ends that sign-in, and what they sign in with next depends on a saved Navidrome address.
+function restartSignInNote() {
+  if (!signedInWithCode) return '';
+  return currentSettings?.Subsonic?.Url?.trim()
+    ? "\n\nYou'll sign in again after the restart, with your Navidrome admin account."
+    : "\n\nYou'll sign in again after the restart, with a new recovery code. Octo prints it in its log when it starts.";
+}
+
 document.getElementById('restart-btn').addEventListener('click', async () => {
-  const unsavedCards = document.querySelectorAll('form.unsaved').length;
+  const unsavedCards = document.querySelectorAll('form[data-section].unsaved').length;
   const unsavedNote = unsavedCards
     ? `\n\nYou have unsaved changes on ${unsavedCards} card${unsavedCards === 1 ? '' : 's'}; restarting discards them.`
     : '';
-  if (!(await askConfirm('Restart Octo?', `Requests in flight are dropped, and Octo is back in 5 to 10 seconds.${unsavedNote}`, 'Restart', true))) return;
+  if (!(await askConfirm('Restart Octo?', `Requests in flight are dropped, and Octo is back in 5 to 10 seconds.${restartSignInNote()}${unsavedNote}`, 'Restart', true))) return;
   const btn = document.getElementById('restart-btn');
   const label = btn.querySelector('span');
   btn.disabled = true;
@@ -4706,21 +6704,9 @@ document.getElementById('restart-btn').addEventListener('click', async () => {
   if (label) label.textContent = 'Restart';
 });
 
-// ────────────────────────────────────────────────────────────────
-// Discovery-off banner: loud when no Last.fm key is set
-// ────────────────────────────────────────────────────────────────
-function updateDiscoveryBanner() {
-  const banner = document.getElementById('discovery-off-banner');
-  const keyInput = document.getElementById('f-lastfm-key');
-  if (!banner || !keyInput) return;
-  banner.hidden = !!keyInput.value.trim();
-}
-document.getElementById('f-lastfm-key')?.addEventListener('input', updateDiscoveryBanner);
-
-// Personalized + pinned Radio remains part of the Last.fm pane. The editor keeps
-// each original object intact so fields introduced by a newer Octo are not erased
-// when an older browser session edits a row. Station display order belongs to each
-// Subsonic client, so the admin UI intentionally does not promise reordering.
+// Pinned tag stations. The editor keeps each original object intact so fields introduced by a
+// newer Octo are not erased when an older browser session edits a row. Station display order
+// belongs to each Subsonic client, so the admin UI intentionally does not promise reordering.
 let radioDiscoveryStations = [];
 const radioPresets = {
   rock: { Name: 'Rock Discovery', Tags: ['rock', 'alternative rock'] },
@@ -4746,14 +6732,15 @@ function renderRadioDiscovery(stations = radioDiscoveryStations) {
     <div class="radio-discovery-row${station.Enabled ? '' : ' is-disabled'}" data-index="${index}">
       <div class="radio-discovery-fields">
         <label><span>Station name</span><input class="set-input" data-radio-field="Name" value="${escapeHtml(station.Name)}" maxlength="100" /></label>
-        <label><span>Last.fm tags</span><input class="set-input" data-radio-field="Tags" value="${escapeHtml(station.Tags.join(', '))}" placeholder="electronic, electronica, idm" /></label>
+        <label><span>Tags</span><input class="set-input" data-radio-field="Tags" value="${escapeHtml(station.Tags.join(', '))}" placeholder="electronic, electronica, idm" /></label>
       </div>
       <label class="switch" title="Show this station"><input type="checkbox" data-radio-field="Enabled" ${station.Enabled ? 'checked' : ''} aria-label="Enable ${escapeHtml(station.Name || 'station')}" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
       <div class="radio-row-actions" role="group" aria-label="Actions for ${escapeHtml(station.Name || 'station')}">
-        <button class="btn btn-ghost" type="button" data-radio-action="remove">Remove</button>
+        <button class="btn btn-ghost" type="button" data-radio-action="remove" data-held-too>Remove</button>
       </div>
-    </div>`).join('') : '<div class="radio-empty">No pinned categories yet. Add a preset or create a custom tag station.</div>';
+    </div>`).join('') : '<div class="radio-empty">No tag stations yet. Add one above.</div>';
   syncRadioDiscoveryInput(false);
+  syncDependents();
 }
 
 function readRadioDiscoveryRows() {
@@ -4768,7 +6755,7 @@ function readRadioDiscoveryRows() {
 
 function syncRadioDiscoveryInput(showErrors = true) {
   readRadioDiscoveryRows(); const errors = []; const names = new Set();
-  if (radioDiscoveryStations.length > 12) errors.push('Use no more than 12 pinned stations.');
+  if (radioDiscoveryStations.length > 12) errors.push('Use no more than 12 tag stations.');
   radioDiscoveryStations.forEach((station, index) => {
     const label = `Station ${index + 1}`; const nameKey = station.Name.toLowerCase();
     if (!station.Name) errors.push(`${label} needs a name.`);
@@ -4786,12 +6773,12 @@ function syncRadioDiscoveryInput(showErrors = true) {
 
 document.querySelectorAll('[data-radio-preset]').forEach(button => button.addEventListener('click', () => {
   readRadioDiscoveryRows();
-  if (radioDiscoveryStations.length >= 12) return toast('Pinned discovery supports up to 12 stations.', 'error');
+  if (radioDiscoveryStations.length >= 12) return toast('Up to 12 tag stations.', 'error');
   radioDiscoveryStations.push(normalizeRadioStation({ Id: radioId(), Enabled: true, ...radioPresets[button.dataset.radioPreset] })); renderRadioDiscovery();
 }));
 document.getElementById('radio-add-custom')?.addEventListener('click', () => {
   readRadioDiscoveryRows();
-  if (radioDiscoveryStations.length >= 12) return toast('Pinned discovery supports up to 12 stations.', 'error');
+  if (radioDiscoveryStations.length >= 12) return toast('Up to 12 tag stations.', 'error');
   radioDiscoveryStations.push(normalizeRadioStation({ Id: radioId(), Name: 'Custom Discovery', Enabled: true, Tags: [] })); renderRadioDiscovery();
   document.querySelector('.radio-discovery-row:last-child [data-radio-field="Name"]')?.focus();
 });
@@ -4803,7 +6790,7 @@ document.getElementById('radio-discovery-list')?.addEventListener('change', even
 document.getElementById('radio-discovery-list')?.addEventListener('click', async event => {
   const button = event.target.closest('[data-radio-action]'); const row = button?.closest('.radio-discovery-row');
   if (!button || !row) return; readRadioDiscoveryRows(); const index = Number(row.dataset.index);
-  if (button.dataset.radioAction === 'remove') { if (!(await askConfirm(`Remove “${radioDiscoveryStations[index].Name}”?`, 'Listening history and downloaded music are untouched.', 'Remove', true))) return; radioDiscoveryStations.splice(index, 1); }
+  if (button.dataset.radioAction === 'remove') radioDiscoveryStations.splice(index, 1);
   renderRadioDiscovery();
 });
 
@@ -4812,8 +6799,13 @@ async function loadRadioStatus() {
   if (!output || !select) return; output.textContent = 'Loading radio status…';
   try {
     const query = select.value ? `?user=${encodeURIComponent(select.value)}` : '';
-    const response = await api(`/api/admin/lastfm/radio${query}`); if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const response = await api(`/api/admin/lastfm/radio${query}`);
+    if (!response.ok) throw await failure(response, RADIO_READ_WORDS);
     const data = await response.json(); const previous = select.value; const users = data.users || [];
+    lastFmKeyState = keyStateFrom(data);
+    radioNotes = data.notes || {};
+    drawKeyLines();
+    drawRadioNotes();
     select.innerHTML = users.map(user => `<option value="${escapeHtml(user.username)}">${escapeHtml(user.username)}</option>`).join('');
     select.value = users.some(user => user.username === previous) ? previous : (data.selectedUser || '');
     // Most Octo installs have one Navidrome account. Keep the profile selector out
@@ -4823,31 +6815,112 @@ async function loadRadioStatus() {
     select.disabled = users.length === 0;
     const listenerSummary = document.getElementById('radio-listener-summary');
     if (listenerSummary) listenerSummary.textContent = users.length === 0
-      ? 'Appears after a Subsonic client signs in through Octo.'
+      ? 'Shows up once someone plays music through Octo.'
       : users.length === 1
-        ? `${users[0].username} · Radio follows this authenticated Navidrome account.`
-        : 'Choose which authenticated Navidrome account to inspect.';
+        ? `Radio learns from ${users[0].username}'s plays.`
+        : 'Choose whose stations to see.';
+    const resetTitle = document.getElementById('radio-reset-title');
+    if (resetTitle) resetTitle.textContent = select.value ? `Forget what radio learned about ${select.value}` : 'Forget what radio learned';
     const resetButton = document.getElementById('radio-reset');
     if (resetButton) resetButton.disabled = users.length === 0;
     const learning = data.learning;
     // Stations the last refresh kept as they were get a line of their own, never "failed".
     const carried = learning?.carriedNote || '';
-    const failure = learning?.lastRefreshError && learning.lastRefreshError !== carried ? learning.lastRefreshError : '';
-    const stateMessage = !data.enabled ? 'Radio is disabled. Existing history and snapshots are preserved.'
-      : !data.hasApiKey ? 'Last.fm key missing. Starter/local fallback remains available; recommendation refresh is degraded.'
-      : !learning ? 'Waiting for the first authenticated completed scrobble.'
-      : learning.needed > 0 ? `${learning.plays} completed plays learned · ${learning.needed} more before Your Radio.`
-      : learning.refreshing ? 'Refreshing now. The last good snapshots remain playable.'
-      : failure ? `Last refresh failed: ${failure}` : `${learning.plays} completed plays learned.`;
+    const refreshError = learning?.lastRefreshError && learning.lastRefreshError !== carried ? learning.lastRefreshError : '';
+    const refreshWords = refreshError ? peopleText(refreshError) : false;
+    const refreshFailed = !refreshError ? ''
+      : refreshWords ? `Last refresh failed: ${refreshWords}`
+      : 'The last refresh failed. Octo tries again on its own.';
+    const stateMessage = !data.enabled ? 'Radio is off. Stations and their history are kept.'
+      : lastFmKeyState === 'missing' ? 'No Last.fm key, so stations use your other radio sources.'
+      : lastFmKeyState === 'refused' ? 'Last.fm refused the saved key, so stations use your other radio sources.'
+      : !learning ? 'Waiting for the first song played to the end.'
+      : learning.needed > 0 ? `${learning.plays} songs played to the end · ${learning.needed} more before Your Radio.`
+      : learning.refreshing ? 'Refreshing now. The last good songs stay playable.'
+      : refreshFailed || `${learning.plays} songs played to the end.`;
     // A no-break space keeps the number and its unit on one line.
     const carriedLine = carried
-      ? `<p class="radio-carried-note">${escapeHtml(`${carried}. Octo tries again every ${learning.carriedRetryMinutes} minutes.`)}</p>`
+      ? `<p class="radio-carried-note">${escapeHtml(`${carried}. Octo tries again every ${learning.carriedRetryMinutes} minutes.`)}</p>`
       : '';
     output.innerHTML = `<p class="radio-state-copy">${escapeHtml(stateMessage)}</p>` + carriedLine + ((data.stations || []).length
-      ? `<div class="radio-station-grid">${data.stations.map(station => `<article class="radio-station-item"><div><strong>${escapeHtml(station.name)}</strong><span>${escapeHtml(station.kind)} · ${station.trackCount} tracks</span></div><p>${(station.preview || []).map(track => `${escapeHtml(track.title)} by ${escapeHtml(track.artist)}`).join(' · ') || 'Snapshot has no preview yet.'}</p></article>`).join('')}</div>`
-      : '<div class="radio-empty">No ready snapshots yet. Stations are offered automatically as listening signals arrive.</div>');
+      ? `<div class="radio-station-grid">${data.stations.map(station => `<article class="radio-station-item"><div><strong>${escapeHtml(station.name)}</strong><span>${escapeHtml(station.kind)} · ${station.trackCount} songs</span></div><p>${(station.preview || []).map(track => `${escapeHtml(track.title)} by ${escapeHtml(track.artist)}`).join(' · ') || 'No songs to show yet.'}</p></article>`).join('')}</div>`
+      : '<div class="radio-empty">No stations yet. They appear as Octo learns what is played.</div>');
     renderArtistBans(data.bannedArtists || [], select.value || data.selectedUser || '');
-  } catch (error) { output.textContent = `Radio status unavailable: ${error.message}`; }
+  } catch (error) { output.textContent = failureWords(error, RADIO_READ_WORDS); }
+}
+
+const RADIO_READ_WORDS = "Octo couldn't read the radio stations. Try again in a moment.";
+const RADIO_FORGET_WORDS = "Couldn't forget it. Try again in a moment.";
+
+// Whether the saved Last.fm key works, as the radio answer says it: 'ok', 'missing' (no key),
+// 'refused' (a key Last.fm does not accept), or null while that is not known.
+let lastFmKeyState = null;
+// The server's own notes for the stations: `tag`, `artistGenre` and `discovery`.
+let radioNotes = {};
+
+function keyStateFrom(answer) {
+  if (answer?.keyUsable === true) return 'ok';
+  if (answer?.hasApiKey === false) return 'missing';
+  if (answer?.hasApiKey === true && answer?.keyUsable === false) return 'refused';
+  return null;
+}
+
+function keyLineHtml(state) {
+  const page = '<button type="button" class="link-button" data-open-tab="lastfm">Last.fm page</button>';
+  if (state === 'ok') return "On: Last.fm's suggestions join the blend.";
+  if (state === 'missing') return `Off: no Last.fm key. Add one on the ${page}; a key needs Last.fm Pro.`;
+  if (state === 'refused') return `Off: Last.fm refused the saved key. Check it on the ${page}.`;
+  return 'Used while a Last.fm key works.';
+}
+
+// The Radio sources line and the Mixes line that depend on the key.
+function drawKeyLines() {
+  const line = document.getElementById('radio-lastfm-line');
+  if (line) line.innerHTML = keyLineHtml(lastFmKeyState);
+  const mixLine = document.getElementById('mix-artist-nokey');
+  if (mixLine) mixLine.hidden = lastFmKeyState !== 'missing' && lastFmKeyState !== 'refused';
+}
+
+function setRadioNote(id, text) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const words = peopleText(text);
+  el.textContent = words || '';
+  el.hidden = !words;
+}
+
+function drawRadioNotes() {
+  setRadioNote('radio-tag-note', radioNotes.tag);
+  setRadioNote('radio-artist-genre-note', radioNotes.artistGenre);
+  renderNewShareMirror();
+}
+
+// The share of each Discovery Radio kept for songs new to the listener is set on Mixes; the
+// Radio page repeats it, with a link to where it changes.
+function renderNewShareMirror() {
+  const line = document.getElementById('radio-newshare-line');
+  if (!line) return;
+  const share = Math.round(Number(currentSettings?.GeneratedPlaylists?.NewShare) || 0);
+  const lead = share > 0
+    ? `Also keeps ${share}% for library songs new to the listener.`
+    : 'Songs new to the listener: none set aside.';
+  const set = '<button type="button" class="link-button" data-open-tab="mixes/mix-new-share">Set on Mixes</button>, What goes in.';
+  const extra = peopleText(radioNotes.discovery);
+  line.innerHTML = `${lead} ${set}${extra ? ` ${escapeHtml(extra)}` : ''}`;
+  line.hidden = false;
+}
+
+// The Mixes page needs only the key state; it reads the same answer, without a person.
+async function loadRadioKeyState() {
+  try {
+    const response = await api('/api/admin/lastfm/radio');
+    if (!response.ok) return;
+    const data = await response.json();
+    lastFmKeyState = keyStateFrom(data);
+    radioNotes = data.notes || {};
+    drawKeyLines();
+    drawRadioNotes();
+  } catch { /* the lines stay as they were */ }
 }
 function renderArtistBans(banned, user) {
   const row = document.getElementById('radio-artist-bans-row'); const list = document.getElementById('radio-artist-bans');
@@ -4872,11 +6945,13 @@ document.getElementById('radio-user')?.addEventListener('change', loadRadioStatu
 document.getElementById('radio-reset')?.addEventListener('click', async event => {
   // Read before the first await: once the click has been handled, event.currentTarget is null.
   const button = event.currentTarget;
-  const user = document.getElementById('radio-user')?.value; if (!user || !(await askConfirm(`Reset Radio history for “${user}”?`, 'Downloaded music is not removed.', 'Reset history', true))) return;
+  const user = document.getElementById('radio-user')?.value; if (!user || !(await askConfirm(`Forget what radio learned about ${user}?`, 'Downloaded music is not removed.', 'Forget', true))) return;
   button.disabled = true;
-  try { const response = await api(`/api/admin/lastfm/radio/history?user=${encodeURIComponent(user)}`, { method: 'DELETE' }); const data = await response.json();
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`); toast(data.message || 'Radio history reset.'); await loadRadioStatus();
-  } catch (error) { toast(`Reset failed: ${error.message}`, 'error'); } finally { button.disabled = false; }
+  try {
+    const response = await api(`/api/admin/lastfm/radio/history?user=${encodeURIComponent(user)}`, { method: 'DELETE' });
+    if (!response.ok) throw await failure(response, RADIO_FORGET_WORDS);
+    toast('Forgotten.'); await loadRadioStatus();
+  } catch (error) { toast(failureWords(error, RADIO_FORGET_WORDS), 'error'); } finally { button.disabled = false; }
 });
 
 // ────────────────────────────────────────────────────────────────
@@ -4891,7 +6966,7 @@ const LFM_SECRET_TEXT = {
   ok: ['ok', 'Matches this key. Scrobbling is ready.'],
   invalid: ['bad', "This isn't the shared secret of that API key. Copy both from the same app on Last.fm."],
   'same-as-key': ['bad', 'This is the API key again. The shared secret is the other value, on the line under it.'],
-  missing: ['warn', 'Add it to scrobble outside plays. Discovery and radio work without it.'],
+  missing: ['warn', 'Add it to scrobble. Radio uses the key alone.'],
 };
 
 function showLastFmCheck(id, entry) {
@@ -4916,7 +6991,7 @@ async function checkLastFmAccount(apiKey, apiSecret) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ apiKey, apiSecret }),
   });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  if (!r.ok) throw await failure(r, "Last.fm didn't answer. Try again in a moment.");
   return r.json();
 }
 
@@ -4969,7 +7044,7 @@ async function loadLastFmScrobbling() {
   if (!list || !state) return;
   try {
     const r = await api('/api/admin/lastfm/scrobble', { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, "Couldn't load the listeners. Try again in a moment.");
     const d = await r.json();
     const ready = d.hasApiKey && d.hasApiSecret;
     state.hidden = d.available && ready && d.enabled;
@@ -4989,7 +7064,7 @@ async function loadLastFmScrobbling() {
     for (const u of users) if (waiting.has(u.user.toLowerCase())) lfmWatch(u.user);
     for (const key of [...lfmPolls.keys()]) if (!waiting.has(key)) lfmStopWatching(key);
   } catch (e) {
-    list.innerHTML = `<div class="radio-empty">Scrobbling status unavailable: ${escapeHtml(e.message)}</div>`;
+    list.innerHTML = `<div class="radio-empty">${escapeHtml(failureWords(e, "Couldn't load the listeners. Try again in a moment."))}</div>`;
   }
 }
 
@@ -5021,6 +7096,11 @@ function lfmRow(u, ready) {
 // How a connected listener's favorites stand as Last.fm loves. Nothing when loves are off.
 function lfmLovesLine(loves) {
   if (!loves) return '';
+  // Last.fm refuses loves for the key (since December 2026 loving a track needs Last.fm Pro on
+  // the account that owns the API key). Scrobbles still go; favorites are loved once it takes them.
+  if (loves.refused) {
+    return `<span class="set-info-d lfm-user-notice">Favorites aren't reaching Last.fm: ${escapeHtml(loves.refused)} Scrobbles still go. Octo tries again every few hours, and loves the favorites once Last.fm takes them.</span>`;
+  }
   const state = loves.loving ? 'Loving their favorites on Last.fm now.'
     : loves.favoritesLoved ? 'Favorites are loved on Last.fm.'
     : 'Their favorites are loved on Last.fm after their next play.';
@@ -5095,8 +7175,8 @@ async function lastFmScrobbleAction(action, user, button) {
     const r = await api(`/api/admin/lastfm/scrobble/${action}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user }),
     });
+    if (!r.ok) throw await failure(r, "Last.fm didn't answer. Try again in a moment.");
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
     if (action === 'connect') {
       if (tab && !tab.closed) {
         // Last.fm's page gets no hold on this one.
@@ -5117,8 +7197,7 @@ async function lastFmScrobbleAction(action, user, button) {
     await loadLastFmScrobbling();
   } catch (e) {
     try { tab?.close(); } catch { /* ignore */ }
-    const verb = { disconnect: 'Disconnect', cancel: 'Cancel' }[action] || 'Connect';
-    toast(`${verb} failed: ${e.message}`, 'error');
+    toast(failureWords(e, "Last.fm didn't answer. Try again in a moment."), 'error');
   } finally {
     if (button) button.disabled = false;
   }
@@ -5143,55 +7222,248 @@ window.addEventListener('focus', lfmCheckNow);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) lfmCheckNow(); });
 
 // ────────────────────────────────────────────────────────────────
-// Notifications: send a test through every configured transport
+// ListenBrainz: the main token, a token for each listener, and the radio reach
 // ────────────────────────────────────────────────────────────────
-document.getElementById('btn-check-listenbrainz')?.addEventListener('click', async () => {
-  const box = document.getElementById('check-listenbrainz-result');
-  const btn = document.getElementById('btn-check-listenbrainz');
-  if (!box) return;
-  box.hidden = false;
-  box.textContent = 'Checking…';
-  btn.disabled = true;
+const LB_CHECK_WORDS = "Couldn't reach ListenBrainz to check. Try again in a moment.";
+// Names of the people who have used Octo, from the last read of the listeners.
+let lbListeners = [];
+
+// A check's answer as [kind, words], kind being what `lfm-check-` styles: ok, bad or warn.
+function lbCheckLine(answer) {
+  if (!answer?.configured) return ['warn', 'No token saved or typed.'];
+  if (answer.valid) return ['ok', `Valid, for ${answer.userName}.`];
+  const why = peopleText(answer.detail);
+  return ['bad', why ? `ListenBrainz doesn't accept this token: ${why}` : "ListenBrainz doesn't accept this token."];
+}
+
+function showLbCheck(el, entry) {
+  if (!el) return;
+  el.hidden = !entry;
+  if (!entry) return;
+  el.className = `lfm-check lfm-check-${entry[0]}`;
+  el.textContent = entry[1];
+}
+
+// Asks ListenBrainz about what is typed, saved or not. A box that still holds the saved token's
+// placeholder sends no token, so the server checks the saved one.
+async function checkListenBrainzToken(user, typed, line, button) {
+  const placeholder = currentSettings?._meta?.SecretPlaceholder;
+  const token = !typed || typed === placeholder ? null : typed;
+  showLbCheck(line, ['warn', 'Checking…']);
+  if (button) button.disabled = true;
   try {
-    // Check what is typed, saved or not, so a typo is caught before Save.
-    const typed = document.getElementById('f-lb-token')?.value?.trim() ?? '';
     const r = await api('/api/admin/listenbrainz/validate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: typed || null }),
+      body: JSON.stringify(user ? { user, token } : { token }),
     });
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-    box.textContent = !d.configured ? d.detail : d.valid ? `Valid · ${d.userName}` : `Not valid: ${d.detail}`;
-    box.classList.toggle('notice-error', !d.valid);
-  } catch (e) {
-    box.textContent = `Check failed: ${e.message}`;
-    box.classList.add('notice-error');
+    if (!r.ok) throw await failure(r, LB_CHECK_WORDS);
+    showLbCheck(line, lbCheckLine(await r.json()));
+  } catch (error) {
+    showLbCheck(line, ['bad', failureWords(error, LB_CHECK_WORDS) || LB_CHECK_WORDS]);
   } finally {
-    btn.disabled = false;
+    if (button) button.disabled = false;
   }
+}
+
+function lbRowElement(name, value) {
+  const row = document.createElement('div');
+  row.className = 'lb-token-row';
+  row.dataset.lbRow = name;
+  const label = document.createElement('div');
+  label.className = 'lb-token-name';
+  label.textContent = name;
+  const ctrl = document.createElement('div');
+  ctrl.className = 'lb-token-ctrl set-inline';
+  const input = document.createElement('input');
+  input.className = 'set-input';
+  input.type = 'password';
+  input.autocomplete = 'new-password';
+  input.value = value || '';
+  input.dataset.lbUser = name;
+  input.setAttribute('aria-label', `ListenBrainz token for ${name}`);
+  const check = document.createElement('button');
+  check.type = 'button';
+  check.className = 'btn';
+  check.textContent = 'Check';
+  check.dataset.lbCheck = name;
+  check.disabled = !input.value;
+  ctrl.append(input, check);
+  const result = document.createElement('div');
+  result.className = 'lfm-check';
+  result.hidden = true;
+  result.setAttribute('role', 'status');
+  row.append(label, ctrl, result);
+  return row;
+}
+
+function lbRows() {
+  return Array.from(document.getElementById('lb-token-list')?.children || []);
+}
+
+function lbEmptyLine() {
+  const empty = document.getElementById('lb-token-empty');
+  if (empty) empty.hidden = lbRows().length > 0;
+}
+
+// The full redraw: a row for each saved name, in saved order, then an empty row for each listener
+// not among them. Only the settings load and Undo draw this way; the field is left as it is.
+function renderListenBrainzTokens(saved) {
+  const list = document.getElementById('lb-token-list');
+  if (!list) return;
+  const tokens = saved && typeof saved === 'object' ? saved : {};
+  const names = Object.keys(tokens);
+  lbListeners.forEach(name => {
+    if (!names.some(known => known.toLowerCase() === name.toLowerCase())) names.push(name);
+  });
+  list.replaceChildren(...names.map(name => lbRowElement(name, tokens[name])));
+  lbEmptyLine();
+  syncDependents();
+}
+
+// Adds an empty row for each name not on screen. It never touches a row that is there, or the
+// field the rows feed.
+function mergeListenBrainzListeners(names) {
+  const list = document.getElementById('lb-token-list');
+  if (!list) return;
+  const shown = new Set(lbRows().map(row => row.dataset.lbRow.toLowerCase()));
+  names.forEach(name => {
+    if (!name || shown.has(name.toLowerCase())) return;
+    shown.add(name.toLowerCase());
+    list.appendChild(lbRowElement(name, ''));
+  });
+  lbEmptyLine();
+}
+
+async function loadListenBrainzListeners() {
+  try {
+    const r = await api('/api/admin/lastfm/scrobble', { cache: 'no-store' });
+    if (!r.ok) return;
+    const names = ((await r.json()).users || []).map(entry => entry.user).filter(Boolean);
+    lbListeners = names;
+    mergeListenBrainzListeners(names);
+  } catch { /* the rows stay as they are */ }
+}
+
+// The hidden field holds the rows that have a value, so a cleared row is left out and its token
+// is removed on Save. A value that is still the saved placeholder passes through as it is.
+function syncListenBrainzTokensInput() {
+  const field = document.getElementById('f-lb-user-tokens');
+  if (!field) return;
+  const tokens = {};
+  lbRows().forEach(row => {
+    const value = row.querySelector('input')?.value.trim() ?? '';
+    if (value) tokens[row.dataset.lbRow] = value;
+  });
+  field.value = JSON.stringify(tokens);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function addListenBrainzListener() {
+  const field = document.getElementById('lb-token-new-user');
+  const name = field?.value.trim();
+  if (!name) { field?.focus(); return; }
+  const known = lbRows().find(row => row.dataset.lbRow.toLowerCase() === name.toLowerCase());
+  if (!known) mergeListenBrainzListeners([name]);
+  (known || lbRows().at(-1))?.querySelector('input')?.focus();
+  field.value = '';
+}
+
+// While no main token is saved, the artist and genre reach has nothing to use.
+function syncLbReach() {
+  const select = document.querySelector('select[name="RadioSources.ListenBrainzRadioMode"]');
+  holdControl(select, !currentSettings?.ListenBrainz?.Token, 'Needs the main ListenBrainz token, on the ListenBrainz page.');
+}
+
+document.getElementById('lb-token-check-main')?.addEventListener('click', event => {
+  checkListenBrainzToken('', document.getElementById('f-lb-token')?.value.trim() ?? '', document.getElementById('lb-token-check'), event.currentTarget);
+});
+document.getElementById('lb-token-rows')?.addEventListener('input', event => {
+  const input = event.target;
+  // The Add box has no data-lb-user: typing a name there changes no token.
+  if (!input?.dataset?.lbUser) return;
+  const check = input.closest('.lb-token-row')?.querySelector('[data-lb-check]');
+  if (check) check.disabled = !input.value.trim();
+  syncListenBrainzTokensInput();
+});
+document.getElementById('lb-token-rows')?.addEventListener('focusin', event => {
+  const input = event.target;
+  if (input?.dataset?.lbUser && input.value === currentSettings?._meta?.SecretPlaceholder) input.select();
+});
+document.getElementById('lb-token-rows')?.addEventListener('click', event => {
+  const button = event.target.closest?.('[data-lb-check]');
+  if (!button) return;
+  const row = button.closest('.lb-token-row');
+  checkListenBrainzToken(button.dataset.lbCheck, row?.querySelector('input')?.value.trim() ?? '', row?.querySelector('.lfm-check'), button);
+});
+document.getElementById('lb-token-add')?.addEventListener('click', addListenBrainzListener);
+document.getElementById('lb-token-new-user')?.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  addListenBrainzListener();
 });
 
-document.getElementById('btn-test-notification')?.addEventListener('click', async () => {
-  const box = document.getElementById('test-notification-result');
-  const btn = document.getElementById('btn-test-notification');
-  if (!box) return;
-  box.hidden = false;
-  box.textContent = 'Sending…';
-  btn.disabled = true;
+// ────────────────────────────────────────────────────────────────
+// Notifications: send a test through every configured transport
+// ────────────────────────────────────────────────────────────────
+// ── Notifications
+const NOTIFY_TEST_FAILED = "Couldn't send the test. Try again in a moment.";
+
+// The Notifications page on load: the Family alert rows follow Family, and the sign-in fold opens
+// when a token is saved.
+function syncNotificationsPage() {
+  syncFamilyAlertRows();
+  openFoldOnce(document.getElementById('ntfy-sign-in-fold'), !!currentSettings?.Notifications?.NtfyToken);
+}
+
+// Draws a test answer under the fields: the server's top line, one dotted line per place, and a
+// quiet reminder when what was tested is not saved yet. A null answer clears it.
+function drawNotifyTest(answer, unsaved) {
+  const out = document.getElementById('notify-test-result');
+  const row = document.getElementById('notify-test-row');
+  if (!out) return;
+  const parts = [];
+  if (answer?.words) parts.push(`<div class="set-info-d">${esc(answer.words)}</div>`);
+  const results = Array.isArray(answer?.results) ? answer.results : [];
+  results.forEach(item => {
+    const state = item.ok ? 'ok' : item.configured === false ? 'off' : 'bad';
+    parts.push(`<div class="dot-line"><span class="status-dot ${state}" aria-hidden="true"></span><div class="dot-line-body"><div class="set-info-d">${esc(item.words || '')}</div></div></div>`);
+  });
+  if (unsaved && results.some(item => item.ok)) parts.push('<div class="set-info-d">This tested what you typed. Save to keep it.</div>');
+  out.innerHTML = parts.join('');
+  if (row) row.hidden = parts.length === 0;
+}
+
+// Sends a test message with what the card holds right now, saved or not. Nothing is saved, and
+// the card keeps whatever unsaved state it had.
+async function sendNotificationTest(button) {
+  const form = document.getElementById('notify-transports-form');
+  const value = id => document.getElementById(id)?.value ?? '';
+  const unsaved = !!form?.classList.contains('unsaved');
+  button.disabled = true;
+  saveStatus(form, 'Sending…', 'busy');
   try {
-    const r = await api('/api/admin/test-notification', { method: 'POST' });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-    const parts = (d.results || []).map(s =>
-      `${s.sink}: ${!s.configured ? 'not configured' : s.ok ? 'OK' : 'failed: ' + s.detail}`);
-    box.textContent = parts.length ? parts.join('  ·  ') : 'No transports registered.';
-  } catch (e) {
-    box.textContent = 'Test failed: ' + (e?.message || 'unknown error');
+    const response = await api('/api/admin/test-notification', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ntfyUrl: value('f-ntfy-url'),
+        ntfyToken: value('f-ntfy-token'),
+        discordWebhookUrl: value('f-discord-webhook'),
+      }),
+    });
+    if (!response.ok) throw await failure(response, NOTIFY_TEST_FAILED);
+    drawNotifyTest(await response.json(), unsaved);
+    saveStatus(form, '');
+  } catch (error) {
+    drawNotifyTest(null, false);
+    saveStatus(form, failureWords(error, NOTIFY_TEST_FAILED), 'error');
   } finally {
-    btn.disabled = false;
+    button.disabled = false;
   }
-});
+}
+document.getElementById('notify-send-test')?.addEventListener('click', event => sendNotificationTest(event.currentTarget));
+// ── end Notifications
 
 // ────────────────────────────────────────────────────────────────
 // Library status, library picker, and the download-folder browser
@@ -5215,24 +7487,13 @@ async function refreshLibraryStatus() {
     if (!r.ok) return;
     const s = await r.json();
     effectiveLibraryPath = s.effectiveDownloadPath || '';
+    libraryFacts = s;
+    renderNavidromeAdminLine();
     lastLibraryStatus = s;
     renderSetupChecklist();
 
-    const bits = [];
-    if (s.navidromeReports) {
-      bits.push(s.visibleToOcto
-        ? `Navidrome's library is <code>${esc(s.navidromeReports)}</code>, and Octo can see it.`
-        : `Navidrome reports <code>${esc(s.navidromeReports)}</code>, but <strong>Octo cannot see that path</strong>. Mount it into Octo's container, or set Navidrome's remotePath, or pick a folder below.`);
-    } else if (s.autoDetect) {
-      bits.push('Waiting on Navidrome to report its music folder. Until then the path below is used.');
-    } else {
-      bits.push("Following Navidrome's folder is off, so the download path below is used as it is.");
-    }
-    bits.push(`Downloads go to <code>${esc(s.effectiveDownloadPath || '(unset)')}</code>${s.writable ? '' : ', but <strong>Octo cannot write there</strong>'}.`);
-    if (!s.rescanAuthenticated) {
-      bits.push('No Navidrome admin identity yet, so the rescan after a download may not run. Set admin credentials, or sign in once from a client.');
-    }
-    out.innerHTML = bits.join(' ');
+    out.innerHTML = libraryStatusLines(s);
+    buildHints();
     row.hidden = false;
 
     // Only ask which library when there is genuinely a choice to make.
@@ -5256,6 +7517,54 @@ async function refreshLibraryStatus() {
   } catch { /* status is informational; never block the settings UI on it */ }
 }
 ready.then(refreshLibraryStatus);
+
+// ── Library folder
+const BROWSE_FAILED = "Couldn't list the folders. Try again in a moment.";
+
+// The dotted lines under "Where songs go", from the answer of /api/admin/library-status.
+function libraryStatusLines(status) {
+  const line = (state, words, more = '') =>
+    `<div class="dot-line"><span class="status-dot ${state}" aria-hidden="true"></span><div class="dot-line-body"><div class="set-info-d">${words}</div>${more}</div></div>`;
+  const lines = [];
+  const navidromeFolder = `<code>${esc(status.navidromeReports || '')}</code>`;
+  if (status.navidromeReports && status.visibleToOcto) {
+    lines.push(line('ok', `Navidrome keeps your music in ${navidromeFolder}. Octo can see it.`));
+  } else if (status.navidromeReports) {
+    lines.push(line('bad', `Navidrome keeps your music in ${navidromeFolder}. Octo can't see it.`,
+      `<div class="set-info-more" id="library-unseen-more">In Docker, give Octo's container the same folder at the same path. Or choose A folder I choose below.</div>`));
+  } else if (status.autoDetect) {
+    lines.push(line('pending', 'Waiting for Navidrome to say where its music is.'));
+  }
+  const saving = `<code>${esc(status.effectiveDownloadPath || '(unset)')}</code>`;
+  lines.push(status.writable
+    ? line('ok', `New songs are saved to ${saving}.`)
+    : line('bad', `Octo can't write to ${saving}.`));
+  if (!status.rescanAuthenticated) {
+    lines.push(line('warn', 'Navidrome may not notice new songs until Octo has an admin account. <button type="button" class="link-button" data-open-tab="subsonic/navidrome-admin">Add one on Music server</button>'));
+  }
+  return lines.join('');
+}
+
+// "Save songs in" follows the saved checkbox: checked means Navidrome's folder.
+function syncSaveSongsInControl() {
+  const control = document.getElementById('f-save-songs-in');
+  const follow = document.getElementById('f-autodetect-path');
+  if (!control || !follow) return;
+  control.value = follow.checked ? 'navidrome' : 'chosen';
+}
+
+document.getElementById('f-save-songs-in')?.addEventListener('change', event => {
+  const follow = document.getElementById('f-autodetect-path');
+  if (!follow) return;
+  follow.checked = event.target.value === 'navidrome';
+  follow.dispatchEvent(new Event('input', { bubbles: true }));
+});
+
+// "More options" opens by itself while the setting inside it is on.
+function syncLibraryOptionsFold() {
+  openFoldOnce(document.getElementById('library-more-options'), !!document.getElementById('f-local-staging')?.checked);
+}
+// ── end Library folder
 
 // ── Browse for a download folder ────────────────────────────────
 // The endpoint requires a Navidrome admin, because an unauthenticated directory
@@ -5349,11 +7658,100 @@ function askCredentials() {
   });
 }
 
+// ── Crashes ─────────────────────────────────────────────────────────────────
+// Mounted the first time the page opens. Leaving it stops its work; coming back reloads it.
+let crashesPage = null;
+let crashesShown = false;
+const crashesBadge = document.querySelector('[data-crashes-badge]');
+
+// New crashes are news, not a fault, so the count is neutral and says how many in words.
+function setCrashesBadge(count) {
+  if (!crashesBadge) return;
+  const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  crashesBadge.className = n ? 'sidebar-nav-badge neutral' : 'sidebar-nav-badge';
+  crashesBadge.textContent = n ? String(n) : '';
+  if (n) crashesBadge.setAttribute('aria-label', `${n} new crash${n === 1 ? '' : 'es'}`);
+  else crashesBadge.removeAttribute('aria-label');
+  // Status says it too, with the way to them, since Crashes & logs sits low in the sidebar.
+  const line = document.getElementById('status-crashes');
+  const words = document.getElementById('status-crashes-words');
+  if (line && words) {
+    line.hidden = !n;
+    words.textContent = n ? `${n} new crash report${n === 1 ? '' : 's'} since you last looked.` : '';
+  }
+}
+
+function crashesSpot() {
+  return location.hash.startsWith('#crashes/') ? location.hash.slice('#crashes/'.length) : '';
+}
+
+function showCrashes(on) {
+  if (!on) {
+    if (crashesShown) crashesPage?.hide();
+    crashesShown = false;
+    return;
+  }
+  crashesShown = true;
+  if (!crashesPage) {
+    const holder = document.getElementById('crashes-root');
+    if (!holder || !window.OctoCrashes) return;
+    crashesPage = window.OctoCrashes.mount(holder, {
+      header: document.getElementById('crashes-header'),
+      viewsBar: document.getElementById('crashes-views'),
+      barEnd: document.getElementById('crashes-bar-end'),
+      api,
+      // Public issue data read anonymously: no cookies, no credentials, and no page address sent along.
+      github: url => fetch(url, { headers: { Accept: 'application/vnd.github+json' }, credentials: 'omit', referrerPolicy: 'no-referrer' }),
+      open: (url, target) => window.open(url, target),
+      navigator,
+      document,
+      isSecure: window.isSecureContext,
+      askDialog,
+      askConfirm,
+      note,
+      toast,
+      failure,
+      failureWords,
+      setBadge: setCrashesBadge,
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: id => window.clearTimeout(id),
+      history: {
+        pushState: (state, title, url) => history.pushState(state, title, url),
+        replaceState: (state, title, url) => history.replaceState(state, title, url),
+        back: () => history.back(),
+        get state() { return history.state; },
+      },
+      saveBlob: (blob, name) => {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      },
+      now: () => Date.now(),
+    });
+  }
+  crashesPage.show(crashesSpot());
+}
+
+// Called when the address changes while the pane is open. True once the page has taken the spot.
+function routeCrashes(spot) {
+  if (!crashesPage) return false;
+  crashesPage.route(spot);
+  return true;
+}
+
+document.getElementById('crashes-refresh')?.addEventListener('click', () => crashesPage?.reload());
+
 // The browser's own confirm(), alert() and prompt() boxes ignore the dashboard's look, so every
 // question goes through this one dialog: a title, the words, and buttons named for what they do.
 // A destructive question opens on Cancel and colours its button red. Resolves true or false, or,
 // with a typed answer, the text entered or null. `mustEqual` keeps the button off until it matches.
-function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', danger = false, input = null }) {
+// A `link` ({ href, label }, https only) swaps OK for a real link that opens in a new tab and closes the box.
+function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', danger = false, input = null, link = null }) {
   const modal = document.getElementById('ask-modal');
   if (!modal) return Promise.resolve(input && !input.readOnly ? null : false);
   const byId = id => document.getElementById(id);
@@ -5365,6 +7763,16 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
   byId('ask-desc').textContent = message;
   ok.textContent = confirm;
   ok.classList.toggle('btn-destructive', danger);
+  const go = byId('ask-link');
+  const linked = !!link && !!go && /^https:\/\//.test(String(link.href));
+  ok.hidden = linked;
+  if (go) {
+    go.hidden = !linked;
+    if (linked) {
+      go.href = link.href;
+      go.textContent = link.label || confirm;
+    }
+  }
   no.textContent = cancel ?? '';
   no.hidden = cancel === null;
   byId('ask-fields').hidden = !input;
@@ -5382,7 +7790,7 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
   const app = document.querySelector('.app');
   if (app) app.inert = true;
   modal.hidden = false;
-  const first = input ? field : (danger && cancel !== null ? no : ok);
+  const first = input ? field : (linked ? go : (danger && cancel !== null ? no : ok));
   first.focus();
   if (document.activeElement !== first) setTimeout(() => first.focus(), 0);
   if (input?.readOnly) field.select();
@@ -5393,6 +7801,9 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
       if (app) app.inert = false;
       if (opener && typeof opener.focus === 'function') opener.focus();
       ok.removeEventListener('click', onOk);
+      go?.removeEventListener('click', onGo);
+      ok.hidden = false;
+      if (go) go.hidden = true;
       no.removeEventListener('click', onNo);
       modal.removeEventListener('keydown', onKey);
       modal.removeEventListener('mousedown', onBackdrop);
@@ -5401,11 +7812,12 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
     };
     const onOk = () => { if (!ok.disabled) close(typed ? field.value.trim() : true); };
     const onNo = () => close(typed ? null : false);
+    const onGo = () => close(true);
     const onKey = e => {
       if (e.key === 'Escape') { e.preventDefault(); onNo(); return; }
       if (e.key === 'Enter' && (e.target === field || e.target === ok)) { e.preventDefault(); onOk(); return; }
       if (e.key === 'Tab') {
-        const stops = Array.from(modal.querySelectorAll('input, button')).filter(el => !el.disabled && !el.hidden && el.offsetParent !== null);
+        const stops = Array.from(modal.querySelectorAll('input, button, a[href]')).filter(el => !el.disabled && !el.hidden && el.offsetParent !== null);
         const head = stops[0];
         const tail = stops[stops.length - 1];
         if (e.shiftKey && document.activeElement === head) { e.preventDefault(); tail.focus(); }
@@ -5415,6 +7827,7 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
     // Only the backdrop itself: a drag that starts inside the card is not an outside click.
     const onBackdrop = e => { if (e.target === modal) onNo(); };
     ok.addEventListener('click', onOk);
+    if (linked) go.addEventListener('click', onGo);
     no.addEventListener('click', onNo);
     modal.addEventListener('keydown', onKey);
     modal.addEventListener('mousedown', onBackdrop);
@@ -5428,7 +7841,7 @@ async function browseAuthenticate(result) {
   const creds = await askCredentials();
   if (!creds) {
     // Without this the area that asked kept saying "Loading…" forever.
-    result.textContent = 'Sign-in cancelled. This needs a Navidrome admin account.';
+    result.textContent = 'Sign-in canceled. This needs a Navidrome admin account.';
     return false;
   }
   const r = await api('/api/admin/browse/auth', {
@@ -5439,16 +7852,21 @@ async function browseAuthenticate(result) {
   });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
-    result.innerHTML = esc(data.error || 'Sign-in failed.');
+    result.innerHTML = esc(serverWords(data, "Couldn't sign in. Try again in a moment."));
     return false;
   }
   showSignedIn(data.user);
   return true;   // the session is now in the cookie the response set, kept for this browser
 }
 
+// Whether this browser is signed in with the recovery code (nobody's account).
+let signedInWithCode = false;
+
 // The footer says who this browser is signed in as. The sign-in is remembered across restarts
 // and lapses only after 90 days without a visit (an hour for the recovery code); Sign out ends it now.
 function showSignedIn(user, recovery = false) {
+  signedInAs = user && !recovery ? user : null;
+  signedInWithCode = !!user && !!recovery;
   forgetFamilySupport(user || null);
   const line = document.getElementById('signed-in');
   if (!line) return;
@@ -5527,14 +7945,10 @@ async function openBrowse(path) {
       if (!await browseAuthenticate(result)) return;
       r = await browseFetch(path);
     }
-    if (!r.ok) {
-      const data = await r.json().catch(() => ({}));
-      result.innerHTML = esc(data.error || `Browse failed (HTTP ${r.status}).`);
-      return;
-    }
+    if (!r.ok) throw await failure(r, BROWSE_FAILED);
     renderBrowse(await r.json(), result, input);
   } catch (e) {
-    result.textContent = 'Browse failed: ' + (e?.message || 'unknown error');
+    result.textContent = failureWords(e, BROWSE_FAILED);
   }
 }
 
@@ -5542,6 +7956,81 @@ document.getElementById('btn-browse-path')?.addEventListener('click', () => {
   const current = document.getElementById('f-download-path')?.value?.trim();
   openBrowse(current || effectiveLibraryPath || '');
 });
+
+// ────────────────────────────────────────────────────────────────
+// Music server: what access Octo has, Test connection, and the reverse proxy fold
+// ────────────────────────────────────────────────────────────────
+// ── Music server
+const NAVIDROME_TEST_FAILED = "Couldn't test the connection. Try again in a moment.";
+const DETECT_FAILED = "Couldn't look for servers. Type Navidrome's address instead.";
+const DETECT_NONE = "No server found. Octo in Docker often can't see your network. If Navidrome runs in Octo's docker-compose, type http://navidrome:4533. Otherwise type its network address, such as http://192.168.1.10:4533.";
+const DEFAULT_TRUSTED_PROXIES = ['127.0.0.0/8', '::1/128'];
+
+// The last answer of /api/admin/library-status, kept for the line under the admin account.
+let libraryFacts = null;
+
+// One dotted line under the admin account fields, from what Octo has and the saved account.
+function renderNavidromeAdminLine() {
+  const line = document.getElementById('navidrome-admin-line');
+  if (!line) return;
+  if (!libraryFacts) { line.hidden = true; return; }
+  const user = currentSettings?.Subsonic?.AdminUsername || '';
+  let state;
+  let words;
+  if (libraryFacts.rescanAuthenticated && user) {
+    state = 'ok';
+    words = `Octo has admin access as ${user}.`;
+  } else if (libraryFacts.rescanAuthenticated) {
+    state = 'warn';
+    words = 'Octo has admin access now, from your sign-in. Save an account here so it keeps it after a restart.';
+  } else {
+    state = 'bad';
+    words = 'Octo has no admin access yet, so Navidrome may not notice new songs.';
+  }
+  line.querySelector('.status-dot').className = `status-dot ${state}`;
+  line.querySelector('.dot-line-body').textContent = words;
+  line.hidden = false;
+}
+
+// Tests what the Connection card holds right now, saved or not. Nothing is saved.
+async function testNavidromeConnection(button) {
+  const form = document.getElementById('subsonic-connection-form');
+  const value = id => document.getElementById(id)?.value ?? '';
+  button.disabled = true;
+  saveStatus(form, 'Testing…', 'busy');
+  try {
+    const response = await api('/api/admin/navidrome/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: value('f-subsonic-url'),
+        adminUsername: value('f-admin-user'),
+        adminPassword: value('f-admin-pass'),
+      }),
+    });
+    if (!response.ok) throw await failure(response, NAVIDROME_TEST_FAILED);
+    renderTestChecks('navidrome-test-list', await response.json());
+    saveStatus(form, '');
+  } catch (error) {
+    renderTestChecks('navidrome-test-list', { checks: [] });
+    saveStatus(form, failureWords(error, NAVIDROME_TEST_FAILED), 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+document.getElementById('navidrome-test-connection')?.addEventListener('click', event => testNavidromeConnection(event.currentTarget));
+
+// The reverse proxy fold opens by itself when a proxy is listed, needs attention, or is set by the environment.
+function syncProxyFold() {
+  const fold = document.getElementById('proxy-fold');
+  if (!fold) return;
+  const listed = new Set((document.getElementById('f-trusted-proxies')?.value || '').split(',').map(part => part.trim()).filter(Boolean));
+  const differs = listed.size > 0 && (listed.size !== DEFAULT_TRUSTED_PROXIES.length || !DEFAULT_TRUSTED_PROXIES.every(part => listed.has(part)));
+  const warning = document.getElementById('trusted-proxies-fix');
+  const environment = document.getElementById('trusted-proxies-environment');
+  openFoldOnce(fold, differs || !!(warning && !warning.hidden) || !!(environment && !environment.hidden));
+}
+// ── end Music server
 
 // ────────────────────────────────────────────────────────────────
 // Detect Subsonic/Navidrome server on the local network
@@ -5557,11 +8046,11 @@ detectBtn?.addEventListener('click', async () => {
   if (result) { result.hidden = false; result.textContent = 'Scanning the local network…'; }
   try {
     const r = await api('/api/admin/discover-servers', { cache: 'no-store' });
+    if (!r.ok) throw await failure(r, DETECT_FAILED);
     const data = await r.json();
     const servers = data.servers || [];
     if (!servers.length) {
-      if (result) result.innerHTML =
-        'No server found on this network. On a Docker bridge network Octo cannot see your LAN, so use host networking or type the URL in.';
+      if (result) result.textContent = DETECT_NONE;
     } else if (servers.length === 1) {
       urlInput.value = servers[0].url;
       urlInput.dispatchEvent(new Event('input', { bubbles: true }));
@@ -5580,7 +8069,7 @@ detectBtn?.addEventListener('click', async () => {
         }));
     }
   } catch (e) {
-    if (result) result.textContent = 'Scan failed: ' + (e?.message || 'unknown error');
+    if (result) result.textContent = failureWords(e, DETECT_FAILED);
   } finally {
     detectBtn.disabled = false;
     label.textContent = original;
@@ -5609,7 +8098,7 @@ function fmtSize(bytes) {
   const mb = bytes / 1048576;
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
 }
-// Hearted downloads still running, or failed in the last half hour. Finished ones are left to
+// Hearted downloads still running, or failed in the last three hours. Finished ones are left to
 // the log below, which gets them the moment they land. Polled while the pane is open and
 // something is still moving, and not otherwise.
 const ACQ_LABELS = {
@@ -5618,6 +8107,23 @@ const ACQ_LABELS = {
 };
 let acqTimer = null;
 let acqMoving = new Set();
+// Drawing the list replaces its buttons, and a button replaced between the press and the release
+// loses its click, so a list that comes in during a press is drawn once the press has ended (the
+// click it ends in comes first).
+let acqPressing = false;
+let acqDrawOwed = false;
+function acqPressEnded() {
+  if (!acqPressing) return;
+  acqPressing = false;
+  if (!acqDrawOwed) return;
+  acqDrawOwed = false;
+  setTimeout(loadAcquisitions, 0);
+}
+document.getElementById('acq-list')?.addEventListener('pointerdown', () => { acqPressing = true; });
+for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(ended, acqPressEnded);
+// A button let go outside the window is only seen when the pointer is back with none held.
+document.addEventListener?.('pointermove', event => { if (event.buttons === 0) acqPressEnded(); });
+globalThis.addEventListener?.('blur', acqPressEnded);
 async function loadAcquisitions() {
   const wrap = document.getElementById('acq-wrap');
   const list = document.getElementById('acq-list');
@@ -5629,13 +8135,21 @@ async function loadAcquisitions() {
     // A done row whose kept copy still waits for Lidarr is still waiting, so it stays.
     if (r.ok) rows = ((await r.json()).acquisitions || []).filter(a => a.state !== 'done' || a.waitsAside);
   } catch { /* the log below still loads */ }
+  if (acqPressing) {
+    acqDrawOwed = true;
+    return;
+  }
 
   const moving = new Set(rows.filter(a => a.state !== 'failed').map(a => a.id));
   // Something that was moving and no longer is has most likely just landed in the log.
   const landed = [...acqMoving].some(id => !moving.has(id));
   acqMoving = moving;
+  // What each card's Remove question says of its row is read from here, by key.
+  acqRows.clear();
+  for (const a of rows) if (a.key) acqRows.set(a.key, a);
 
-  wrap.hidden = rows.length === 0;
+  list.hidden = rows.length === 0;
+  acqFitWrap();
   const focused = dlogFocusKey(list);
   list.innerHTML = rows.map(a => {
     const pct = typeof a.progress === 'number' ? Math.round(a.progress * 100) : null;
@@ -5690,8 +8204,8 @@ async function loadAcquisitions() {
   if (landed) loadFetched({ withAcquisitions: false });
 }
 
-// One Fetched songs row: the file, where it came from, how it was tagged and its saved log. Also
-// what a Library health lookup lists.
+// One Fetched songs row: the file, where it came from, how it was tagged and its saved log. The
+// details under it always exist: where the file was saved, and the tagging report when there is one.
 function fetchedRow(d) {
   const fmt = (d.format || '?').toUpperCase();
   const badgeClass = fmt === 'FLAC' ? 'flac' : 'mp3';
@@ -5699,46 +8213,98 @@ function fetchedRow(d) {
   // loads one from Deezer itself.
   const art = findArt(d.cover);
   const size = fmtSize(d.sizeBytes);
-  // Absent on entries written before attribution existed, and whenever the setting
-  // is off, so the row has to read the same with and without it.
+  // Absent on entries written before attribution existed and while Show who asked is off; a row
+  // whose name the server holds back says Hidden. The row reads the same either way.
   const askers = Array.isArray(d.requestedBy) ? d.requestedBy.filter(Boolean) : [];
   const who = askers.length
     ? `<span class="dl-asker">${escapeHtml(askers.join(', '))}</span>`
-    : '';
+    : d.nameHidden ? '<span class="dl-asker dl-asker-hidden">Hidden</span>' : '';
   const by = [d.artist, d.album].filter(Boolean).map(escapeHtml).join(' <span class="dl-dash">·</span> ');
+  const saved = `<div class="dl-saved">Saved at <bdi>${escapeHtml(d.path)}</bdi></div>`;
+  const more = `<details class="dl-tagging"><summary>${d.tagging ? 'How it was tagged' : 'Where it was saved'}</summary>${saved}${d.tagging ? renderTagReport(d.tagging) : ''}</details>`;
   return `<div class="dl-item">
     ${art}
     <div class="dl-main">
       <div class="dl-title">${escapeHtml(d.title)}</div>
       <div class="dl-by">${by}</div>
-      <div class="dl-path" title="${escapeHtml(d.path)}"><bdi>${escapeHtml(d.path)}</bdi></div>
     </div>
     <div class="dl-side">
       <div class="dl-tags"><span class="dl-badge ${badgeClass}">${escapeHtml(fmt)}</span><span class="dl-source">${escapeHtml(d.source)}</span>${fetchedFindButton(d)}</div>
       <div class="dl-sub">${escapeHtml(relTime(d.downloadedAt))}${size ? ' · ' + size : ''}${who ? ' · ' + who : ''}</div>
     </div>
-  </div>${d.tagging ? `<details class="dl-tagging"><summary>How it was tagged</summary>${renderTagReport(d.tagging)}</details>` : ''}${fetchedLog(d)}`;
+  </div>${more}${fetchedLog(d)}`;
 }
 
 async function loadFetched({ withAcquisitions = true } = {}) {
   if (withAcquisitions) loadAcquisitions();
   const list = document.getElementById('fetched-list');
   if (!list) return;
+  // The filter's words are read here, so Refresh, the activity refresh and opening the page all
+  // keep the filter; an empty one lists the newest.
+  const q = (document.getElementById('fetched-q')?.value || '').trim();
+  const words = q ? "Couldn't search the fetched songs. Try again in a moment." : "Couldn't load the fetched songs. Try Refresh.";
+  const token = ++fetchedToken;
   try {
-    const r = await api('/api/admin/downloads', { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-    const items = data.downloads || [];
-    if (!items.length) {
-      list.innerHTML = stateBlock('empty', 'Nothing fetched yet. Heart a song Octo found for you in your music app, and it shows up here once it is in your library.');
-      return;
+    const r = await api(q ? `/api/admin/downloads?q=${encodeURIComponent(q)}` : '/api/admin/downloads', { cache: 'no-store' });
+    if (!r.ok) throw await failure(r, words);
+    const items = (await r.json()).downloads || [];
+    if (token !== fetchedToken) return;
+    delete list.dataset.empty;
+    if (items.length) {
+      list.innerHTML = items.map(fetchedRow).join('');
+    } else if (q) {
+      list.innerHTML = stateBlock('empty', 'No fetched song matches. Only songs Octo downloaded are listed, and only the newest 500 are kept.');
+    } else {
+      list.dataset.empty = 'true';
+      list.innerHTML = fetchedEmptyBlock();
     }
-    list.innerHTML = items.map(fetchedRow).join('');
-  } catch (e) {
-    list.innerHTML = stateBlock('error', `Couldn't load the log: ${e.message || 'error'}`);
+  } catch (error) {
+    if (token !== fetchedToken) return;
+    delete list.dataset.empty;
+    list.innerHTML = stateBlock('error', failureWords(error, words) || words);
   }
 }
 document.getElementById('fetched-refresh')?.addEventListener('click', loadFetched);
+
+// Only the newest answer to the typed words draws, so a slow earlier one never replaces it.
+let fetchedToken = 0;
+let fetchedFilterTimer = null;
+// The number of required setup steps missing at the last status read (null: none read, or an
+// older server), so the empty list is drawn again when it changes.
+let fetchedSetupMissing = null;
+
+// The empty list's words. While setup is unfinished they say so and point at Status.
+function fetchedEmptyBlock() {
+  const missing = lastStatus?.setup?.summary?.missing;
+  const setup = missing > 0
+    ? ' Setup isn\'t finished yet. <button type="button" class="link-button" data-open-tab="status">See Status</button>'
+    : '';
+  const words = 'Nothing fetched yet. Heart a song Octo found for you in your music app, and it shows up here once it is in your library.';
+  return `<div class="state state-empty">${icon('i-circle-dashed')}<span>${escapeHtml(words)}${setup}</span></div>`;
+}
+
+// Every drawn status read says how many required steps are missing; the empty list is drawn again
+// when that changes.
+function syncFetchedEmpty(missing) {
+  const next = typeof missing === 'number' ? missing : null;
+  if (next === fetchedSetupMissing) return;
+  fetchedSetupMissing = next;
+  const list = document.getElementById('fetched-list');
+  if (list?.dataset.empty === 'true') list.innerHTML = fetchedEmptyBlock();
+}
+
+// Typing waits 300 ms for the next key; Enter searches at once.
+const fetchedFilter = document.getElementById('fetched-q');
+fetchedFilter?.addEventListener('input', () => {
+  clearTimeout(fetchedFilterTimer);
+  fetchedFilterTimer = setTimeout(() => loadFetched({ withAcquisitions: false }), 300);
+});
+fetchedFilter?.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  clearTimeout(fetchedFilterTimer);
+  loadFetched({ withAcquisitions: false });
+});
 
 // ── Afterglow: the page takes its light from a fetched song's cover ─────────────────────────
 // Octo reads each cover with the station covers' colour rules (GET /api/admin/ambient): three
@@ -5813,7 +8379,7 @@ function renderLatestFetched(lights = false) {
   art.hidden = false;
   art.onerror = () => { art.onerror = null; art.src = NO_ART; };
   art.src = song.cover ? `${song.cover}&size=504` : NO_ART;
-  document.getElementById('latest-kicker').textContent = song === ambientSongs[0] ? 'Latest fetched' : 'Lighting the page';
+  document.getElementById('latest-kicker').textContent = song === ambientSongs[0] ? 'Latest fetched' : 'Coloring the dashboard';
   document.getElementById('latest-title').textContent = song.title;
   document.getElementById('latest-sub').textContent = [song.artist, song.album].filter(Boolean).join(' · ');
   const chips = [
@@ -5827,11 +8393,11 @@ function renderLatestFetched(lights = false) {
   const covers = document.getElementById('latest-covers');
   covers.innerHTML = ambientSongs.map((s, i) => {
     const on = s === song;
-    const label = `Light the page with ${s.title} by ${s.artist}${s.colors ? '' : ' (no color in this cover)'}`;
+    const label = `Color the dashboard from ${s.title}${s.colors ? '' : ' (no color in this cover)'}`;
     const img = s.cover
       ? `<img src="${escapeHtml(s.cover)}" alt="" loading="lazy" onerror="this.remove()">`
       : '';
-    return `<button type="button" class="now-cover" data-ambient="${i}" aria-pressed="${on}" aria-label="${escapeHtml(label)}" title="${escapeHtml(s.artist + ' · ' + s.title)}">${img}</button>`;
+    return `<button type="button" class="now-cover" data-ambient="${i}" aria-pressed="${on}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${img}</button>`;
   }).join('');
 }
 
@@ -5879,6 +8445,31 @@ function ensureKeepDaysChoice(days) {
     select.insertBefore(option, after || null);
   }
 }
+// Turns recording on from the Listening page itself: saves the one setting, tells the Recording
+// card (so it is not left showing off, and is marked changed only for the person's other edit),
+// and reads the page again. Answers true, or the words to show when it did not work.
+async function turnOnListeningRecording() {
+  const words = "Couldn't turn on recording. Use the Record listening switch below.";
+  try {
+    const r = await api('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ Listening: { Enabled: true } }),
+    });
+    if (!r.ok) throw await failure(r, words);
+  } catch (error) {
+    return failureWords(error, words) || words;
+  }
+  const input = document.getElementById('f-listening-enabled');
+  if (input) {
+    input.checked = true;
+    rebaseSaved(input.closest('form'), input);
+  }
+  if (currentSettings) currentSettings.Listening = { ...(currentSettings.Listening || {}), Enabled: true };
+  listeningPage?.reload();
+  return true;
+}
+
 // Mounted the first time the page opens. Leaving it gives the dashboard its own lights back;
 // coming back reloads it.
 function showListening(on) {
@@ -5900,6 +8491,7 @@ function showListening(on) {
   listeningPage = window.OctoListening.mount(holder, {
     title: 'Listening',
     canSeeEveryone: true,
+    turnOnRecording: turnOnListeningRecording,
     // The dashboard's own lights, as its song picks them; before they have loaded (the page
     // opened at #listening), the last ones kept, then the song's once they answer.
     restoreLights: () => {
@@ -5914,7 +8506,7 @@ function showListening(on) {
       const query = `range=${days}${user ? `&user=${encodeURIComponent(user)}` : ''}`;
       const r = await api(`/api/admin/listening?${query}`, { cache: 'no-store' });
       const data = await r.json().catch(() => null);
-      return { ok: r.ok, status: r.status, data, error: data?.error || `Octo answered ${r.status}.` };
+      return { ok: r.ok, status: r.status, data, error: serverWords(data ?? {}, "Couldn't load listening. Try again in a moment.") };
     },
   });
 }
@@ -5923,12 +8515,12 @@ document.getElementById('listening-clear')?.addEventListener('click', async () =
   if (!(await askConfirm('Clear listening history?', 'Every play on record is removed, for everyone, and the Listening pages start over.', 'Clear history', true))) return;
   try {
     const r = await api('/api/admin/listening/clear', { method: 'POST' });
+    if (!r.ok) throw await failure(r, "Couldn't clear the history. Try again in a moment.");
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
     toast(data.cleared === 1 ? 'Cleared 1 play' : `Cleared ${data.cleared ?? 0} plays`);
     listeningPage?.reload();
   } catch (e) {
-    toast(`Couldn't clear the history: ${e.message}`, 'err');
+    toast(failureWords(e, "Couldn't clear the history. Try again in a moment."), 'err');
   }
 });
 
@@ -5982,7 +8574,7 @@ document.getElementById('tags-preview-run')?.addEventListener('click', async () 
     title: document.getElementById('tags-preview-title')?.value.trim() || null,
     album: document.getElementById('tags-preview-album')?.value.trim() || null,
   };
-  if (!body.path && !(body.artist && body.title)) {
+  if (!body.path && !(body.artist && body.title)) { // error-words: request field
     status.textContent = 'Give a path inside the music folder, or an artist and a title.';
     status.hidden = false;
     return;
@@ -5997,13 +8589,13 @@ document.getElementById('tags-preview-run')?.addEventListener('click', async () 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+    if (!r.ok) throw await failure(r, "Couldn't try it. Check the path or the name, then try again.");
     const result = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(result.error || `HTTP ${r.status}`);
     out.innerHTML = renderTagReport(result);
     out.hidden = false;
     status.hidden = true;
   } catch (e) {
-    status.textContent = `Could not try it: ${e.message || 'error'}`;
+    status.textContent = failureWords(e, "Couldn't try it. Check the path or the name, then try again.");
   } finally {
     button.disabled = false;
   }
@@ -6014,17 +8606,18 @@ document.getElementById('tags-preview-run')?.addEventListener('click', async () 
 // ────────────────────────────────────────────────────────────────
 // Every call here needs a Navidrome admin's own sign-in (the recovery code is not enough: these
 // name peers and files), so a refusal opens the same Navidrome sign-in the Better quality page uses.
-async function parityFetch(path, options = {}, holder = null) {
+// With ask false, a refusal comes back as it is and no sign-in box opens.
+async function parityFetch(path, options = {}, holder = null, { ask = true } = {}) {
   let response = await api(path, { credentials: 'same-origin', cache: 'no-store', ...options });
-  if (response.status === 401 && await browseAuthenticate(holder)) {
+  if (response.status === 401 && ask && await browseAuthenticate(holder)) {
     response = await api(path, { credentials: 'same-origin', cache: 'no-store', ...options });
   }
   return response;
 }
 const parityJson = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-async function parityError(response) {
-  const body = await response.json().catch(() => ({}));
-  return body.error || body.title || `Octo answered ${response.status}.`;
+const PARITY_FALLBACK = "Octo couldn't do that. Try again in a moment.";
+async function parityError(response, fallback = PARITY_FALLBACK) {
+  return failureWords(await failure(response, fallback), fallback);
 }
 
 // "3:07" from seconds.
@@ -6112,11 +8705,11 @@ async function dlogLoad(cacheKey, key, at, holder) {
     const query = new URLSearchParams({ key });
     if (at) query.set('at', at);
     const response = await parityFetch(`/api/admin/downloads/log?${query}`, {}, holder);
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, "Couldn't read the download log. Try again in a moment.");
     const body = await response.json();
     dlog.cache.set(cacheKey, { kept: body.kept, events: body.event || [] });
   } catch (error) {
-    dlog.cache.set(cacheKey, { error: `Could not read the log: ${error.message}` });
+    dlog.cache.set(cacheKey, { error: failureWords(error, "Couldn't read the download log. Try again in a moment.") });
   } finally {
     dlog.loading.delete(cacheKey);
   }
@@ -6176,15 +8769,50 @@ document.getElementById('acq-list')?.addEventListener('click', event => {
 // ── A held download: Keep anyway ────────────────────────────────────────────
 // A held card offers Keep anyway (Keep these anyway on an album holding two or more tracks). It
 // acts for one person: its menu lists who may, read when it opens (only to a Navidrome admin's own
-// sign-in), each with the label the server gives (their name while Record who asked is on, else
+// sign-in), each with the label the server gives (their name while Show who asked is on, else
 // "Listener 1" and so on) and an opaque token that names them back. A person picked runs the
 // action the apps' keepAcquisitionAnyway runs, for that token. What the menu shows is kept here,
 // so the list's redraw every few seconds leaves an open menu as it was.
 const ACQ_MENUS = {
-  keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept' },
+  keep: { people: 'keepers', path: '/api/admin/acquisitions/keep', caption: 'Whose copy to keep', none: 'Nothing is waiting to be kept', doing: 'Keeping', done: 'Kept' },
+  remove: { people: 'removers', path: '/api/admin/acquisitions/remove', caption: 'Whose download to remove', none: 'Nothing to remove', doing: 'Removing', done: 'Removed' },
 };
-const acqMenu = { open: new Set(), people: new Map(), error: new Map(), busy: new Set() };
+// The rows of the list on screen, by key, so a card's Remove question can name what it removes.
+const acqRows = new Map();
+// Per menu: which are open, the refusal each shows and the label of the person it acts for right
+// now; per row: the people read for its menus, and whether they are being read.
+const acqMenu = { open: new Set(), people: new Map(), reading: new Set(), error: new Map(), busy: new Map() };
 const acqMenuId = (kind, key) => `${kind}|${key}`;
+
+// A menu's person in a sentence: "you" when they are the admin signed in, else their label.
+const acqIsViewer = label => Boolean(label && signedInAs) && label.toLowerCase() === signedInAs.toLowerCase();
+const acqFor = label => (acqIsViewer(label) ? 'you' : label || 'this person');
+// What a row is called: an album's row by its album.
+const acqName = row => (row.kind === 'album' ? row.album || row.title : row.title || row.album) || '';
+
+// The line above the In progress list saying what a Keep or a Remove did. It goes after a while, or
+// with the next act. Its words stay in place out of sight, so a line longer than the heading's own
+// leaves its room behind and nothing under it moves.
+let acqSaidTimer = null;
+function acqSay(words) {
+  const said = document.getElementById('acq-said');
+  if (!said) return;
+  clearTimeout(acqSaidTimer);
+  if (words) said.querySelector('span').textContent = words;
+  said.classList.toggle('on', Boolean(words));
+  acqFitWrap();
+  if (words) acqSaidTimer = setTimeout(() => acqSay(''), 8000);
+}
+
+// The In progress part shows while it has a row, or the line to say.
+function acqFitWrap() {
+  const wrap = document.getElementById('acq-wrap');
+  const list = document.getElementById('acq-list');
+  const said = document.getElementById('acq-said');
+  if (!wrap || !list) return;
+  wrap.hidden = list.hidden && !said?.classList.contains('on');
+  if (wrap.hidden && said) said.querySelector('span').textContent = '';
+}
 
 function acqKeepLabel(a) {
   return a.heldTracks >= 2 ? 'Keep these anyway' : 'Keep anyway';
@@ -6195,15 +8823,37 @@ function acqKeepLabel(a) {
 function acqOffersKeep(a) {
   return Boolean(a.key && a.keepAnyway);
 }
+// Whether a row draws its Remove menu: someone's heart on it can be taken back.
+function acqOffersRemove(a) {
+  return Boolean(a.key && a.removable);
+}
 function acqHeldMenus(a) {
-  return acqOffersKeep(a) ? acqMenuMarkup(a.key, 'keep', acqKeepLabel(a)) : '';
+  return [
+    acqOffersKeep(a) ? acqMenuMarkup(a.key, 'keep', acqKeepLabel(a)) : '',
+    acqOffersRemove(a) ? acqMenuMarkup(a.key, 'remove', 'Remove') : '',
+  ].join('');
+}
+
+// The words of the Remove question for a row and the person it is for, by what it is: a song's row,
+// a hearted album held before any track was fetched (both say Octo stops getting it), and an album
+// row with tracks still waiting (they are deleted; songs already in the library stay).
+function acqRemoveWords(a, label) {
+  const row = a || {};
+  const held = Number(row.heldTracks) || 0;
+  if (row.kind === 'album' && held > 0) {
+    const stay = `songs already in ${acqIsViewer(label) ? 'your' : 'their'} library stay.`;
+    return held > 1
+      ? `The ${held} songs of ${acqName(row)} that wait are deleted; ${stay}`
+      : `The song of ${acqName(row)} that waits is deleted; ${stay}`;
+  }
+  return `Octo stops getting ${acqName(row)} for ${acqFor(label)}.`;
 }
 
 function acqMenuMarkup(key, kind, label) {
   const id = acqMenuId(kind, key);
   const open = acqMenu.open.has(id);
   return `<details class="acq-menu" data-acq-menu="${kind}" data-acq-key="${escapeHtml(key)}"${open ? ' open' : ''}>
-    <summary class="btn btn-ghost btn-sm" data-focus-id="${escapeHtml(id)}"><span>${escapeHtml(label)}</span>${icon('i-caret-down')}</summary>
+    <summary class="btn btn-ghost btn-sm${kind === 'remove' ? ' btn-danger' : ''}" data-focus-id="${escapeHtml(id)}"><span>${escapeHtml(label)}</span>${icon('i-caret-down')}</summary>
     <div class="acq-menu-body" data-acq-menu-body="${kind}" data-acq-key="${escapeHtml(key)}">${open ? acqMenuBody(key, kind) : ''}</div>
   </details>`;
 }
@@ -6218,11 +8868,15 @@ function acqMenuBody(key, kind) {
     .filter(holder => holder && holder.token);
   const error = acqMenu.error.get(id);
   const busy = acqMenu.busy.has(id);
+  // While one runs, the caption's line says so, so nothing under it moves.
+  const caption = busy
+    ? `<div class="acq-menu-caption acq-busy" role="status">${icon('i-circle-notch')}<span>${escapeHtml(`${menu.doing} for ${acqFor(acqMenu.busy.get(id))}…`)}</span></div>`
+    : `<div class="acq-menu-caption">${escapeHtml(menu.caption)}</div>`;
   const list = holders.length
-    ? `<div class="acq-menu-caption">${escapeHtml(menu.caption)}</div>
-      <div class="acq-menu-people">${holders.map(holder => `<button type="button" class="btn btn-ghost btn-sm" data-acq-act="${kind}" data-acq-key="${escapeHtml(key)}" data-acq-token="${escapeHtml(holder.token)}" data-focus-id="${escapeHtml(`${id}|${holder.token}`)}"${busy ? ' disabled' : ''}>${escapeHtml(holder.label || '')}</button>`).join('')}</div>`
+    ? `${caption}
+      <div class="acq-menu-people">${holders.map(holder => `<button type="button" class="btn btn-ghost btn-sm" data-acq-act="${kind}" data-acq-key="${escapeHtml(key)}" data-acq-token="${escapeHtml(holder.token)}" data-acq-label="${escapeHtml(holder.label || '')}" data-focus-id="${escapeHtml(`${id}|${holder.token}`)}"${busy ? ' disabled' : ''}>${escapeHtml(holder.label || '')}</button>`).join('')}</div>`
     : stateBlock('empty', menu.none);
-  return `${list}${error ? `<div class="acq-error" role="alert">${escapeHtml(error)}</div>` : ''}`;
+  return `${list}${error ? `<div class="acq-error acq-refused" role="alert">${icon('i-x-circle-fill')}<span>${escapeHtml(error)}</span></div>` : ''}`;
 }
 
 // Every open body of the row's menus drawn again from what is kept.
@@ -6233,23 +8887,26 @@ function acqMenuFill(key) {
   });
 }
 
-// Who may keep the row, read fresh.
+// Who the row's menus can act for, read fresh.
 async function acqMenuLoad(key, holder) {
   acqMenu.people.delete(key);
+  acqMenu.reading.add(key);
   acqMenuFill(key);
   let people;
   try {
     const response = await parityFetch(`/api/admin/acquisitions/holders?key=${encodeURIComponent(key)}`, {}, holder);
-    people = response.ok ? await response.json() : { error: await parityError(response) };
+    if (!response.ok) throw await failure(response, "Couldn't read who is waiting. Try again in a moment.");
+    people = await response.json();
   } catch (error) {
-    people = { error: `Could not read who is waiting: ${error.message}` };
+    people = { error: failureWords(error, "Couldn't read who is waiting. Try again in a moment.") };
   }
+  acqMenu.reading.delete(key);
   acqMenu.people.set(key, people);
   acqMenuFill(key);
 }
 
 // A menu opened or closed by hand. A redraw of an open menu opens it again too, which reads
-// nothing new.
+// nothing new while its people are known or on their way.
 function acqMenuToggled(details) {
   const kind = details.dataset.acqMenu;
   const key = details.dataset.acqKey;
@@ -6259,33 +8916,54 @@ function acqMenuToggled(details) {
     acqMenu.error.delete(id);
     return;
   }
-  if (acqMenu.open.has(id)) return;
+  if (acqMenu.open.has(id) && (acqMenu.people.has(key) || acqMenu.reading.has(key))) return;
   acqMenu.open.add(id);
   acqMenuLoad(key, details.querySelector('[data-acq-menu-body]') || details);
 }
 
-// A person picked: their copy is kept. The card is drawn again either way: a done row offers it
-// no more, and a refusal shows its words in the menu.
+// A person picked: their copy is kept, or their download removed. The card is drawn again either
+// way: a done row offers it no more, and a refusal shows its words in the menu. The row's other
+// menu, still open, reads who is left.
 async function acqMenuAct(button) {
   const kind = button.dataset.acqAct;
   const key = button.dataset.acqKey;
   const token = button.dataset.acqToken;
+  const label = button.dataset.acqLabel || '';
   const id = acqMenuId(kind, key);
-  if (!ACQ_MENUS[kind] || acqMenu.busy.has(id)) return;
-  acqMenu.busy.add(id);
+  const menu = ACQ_MENUS[kind];
+  if (!menu || acqMenu.busy.has(id)) return;
+  const row = acqRows.get(key) || {};
+  // Remove takes a heart back, so it asks first, naming the person it acts for.
+  if (kind === 'remove') {
+    const title = acqIsViewer(label) ? 'Remove your download?' : `Remove this download for ${acqFor(label)}?`;
+    if (!(await askConfirm(title, acqRemoveWords(row, label), 'Remove', true))) return;
+  }
+  const holder = button.closest('[data-acq-menu-body]') || button;
+  acqMenu.busy.set(id, label);
   acqMenu.error.delete(id);
   acqMenuFill(key);
+  acqSay('');
+  let done = false;
   try {
-    const response = await parityFetch(ACQ_MENUS[kind].path, parityJson({ key, token }), button.closest('[data-acq-menu-body]') || button);
-    if (!response.ok) throw new Error(await parityError(response));
+    const response = await parityFetch(menu.path, parityJson({ key, token }), holder);
+    if (!response.ok) throw await failure(response, "Couldn't do that. Try again in a moment.");
+    done = true;
     acqMenu.open.delete(id);
     acqMenu.people.delete(key);
   } catch (error) {
-    acqMenu.error.set(id, error.message);
+    // The menu still lists the person, so the refusal says whom nothing is left for.
+    const said = failureWords(error, "Couldn't do that. Try again in a moment.");
+    acqMenu.error.set(id, said === menu.none ? `Octo has nothing left to ${kind} for ${acqFor(label)}.` : said);
   } finally {
     acqMenu.busy.delete(id);
   }
+  const reading = done && Object.keys(ACQ_MENUS).some(other => acqMenu.open.has(acqMenuId(other, key)))
+    ? acqMenuLoad(key, holder)
+    : null;
+  if (done) acqSay(`${menu.done} ${acqName(row) || 'the download'} for ${acqFor(label)}.`);
   await loadAcquisitions();
+  if (done) document.getElementById('acq-said')?.scrollIntoView({ block: 'nearest' });
+  await reading;
 }
 
 document.getElementById('acq-list')?.addEventListener('toggle', event => {
@@ -6326,34 +9004,6 @@ function fetchedLogToggle(event) {
   if (!cached || cached.error || cached.kept === 'live') dlogLoad(cacheKey, key, details.dataset.dlogAt, holder);
 }
 document.getElementById('fetched-list')?.addEventListener('toggle', fetchedLogToggle, true);
-document.getElementById('health-fetched-results')?.addEventListener('toggle', fetchedLogToggle, true);
-
-// Library health: look up one fetched song by name, however old, to see how it was tagged (the
-// release that won and its distance) and its download log. Searches every entry Octo kept. Only
-// the latest lookup draws its answer, so a slow earlier one never replaces it.
-let healthFetchedToken = 0;
-document.getElementById('health-fetched-form')?.addEventListener('submit', async event => {
-  event.preventDefault();
-  const out = document.getElementById('health-fetched-results');
-  const q = document.getElementById('health-fetched-q')?.value.trim() || '';
-  if (!out) return;
-  const token = ++healthFetchedToken;
-  out.hidden = false;
-  if (!q) { out.innerHTML = stateBlock('empty', 'Type a title, an artist or both.'); return; }
-  out.innerHTML = stateBlock('loading', 'Looking through the fetched songs…');
-  try {
-    const r = await api(`/api/admin/downloads?q=${encodeURIComponent(q)}`, { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const items = (await r.json()).downloads || [];
-    if (token !== healthFetchedToken) return;
-    out.innerHTML = items.length
-      ? items.map(fetchedRow).join('')
-      : stateBlock('empty', 'No fetched song matches. Only songs Octo downloaded are listed, and only the newest 500 are kept.');
-  } catch (e) {
-    if (token !== healthFetchedToken) return;
-    out.innerHTML = stateBlock('error', `Couldn't search the fetched songs: ${e.message || 'error'}`);
-  }
-});
 
 // ── Find songs ─────────────────────────────────────────────────────────────
 // The apps' Find songs: a song's search run again on the admin's own download sources, every
@@ -6400,33 +9050,48 @@ async function findSearch(query, reveal = false) {
   holder.hidden = false;
   holder.innerHTML = stateBlock('loading', 'Searching your library and beyond…');
   const token = ++finder.token;
+  const words = "Couldn't search your download sources. Try again in a moment.";
   const [library, outside] = await Promise.all([
     parityFetch(`/api/admin/lyrics/songs?q=${encodeURIComponent(q)}`, {}, holder)
-      .then(async r => (r.ok ? { songs: (await r.json()).songs || [] } : { error: await parityError(r) }))
-      .catch(error => ({ error: error.message })),
+      .then(async r => {
+        if (!r.ok) throw await failure(r, words);
+        return { songs: (await r.json()).songs || [] };
+      })
+      .catch(error => ({ error: failureWords(error, words) })),
     parityFetch(`/api/admin/find/outside?q=${encodeURIComponent(q)}`, {}, holder)
-      .then(async r => (r.ok ? await r.json() : { error: await parityError(r) }))
-      .catch(error => ({ error: error.message })),
+      .then(async r => {
+        if (!r.ok) throw await failure(r, words);
+        return r.json();
+      })
+      .catch(error => ({ error: failureWords(error, words) })),
   ]);
   if (token !== finder.token) return;
-  const row = (song, cover, where) => `<div class="dl-item find-hit">
+  const row = (song, cover, where) => {
+    const outside = where !== 'In your library';
+    const hint = `data-find-title="${escapeHtml(song.title || '')}" data-find-artist="${escapeHtml(song.artist || '')}" data-find-cover="${escapeHtml(outside ? (cover || '') : '')}"`;
+    // A song found online plays from a YouTube video, so it can be given another one.
+    const versions = outside
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-versions-id="${escapeHtml(song.id)}" ${hint}>${icon('i-stack')}<span>${VERSION_WORDS.menuRow}</span></button>`
+      : '';
+    return `<div class="dl-item find-hit">
       ${findArt(cover)}
       <div class="dl-main">
         <div class="dl-title">${escapeHtml(song.title || '?')}</div>
         <div class="dl-by">${[song.artist, song.album].filter(Boolean).map(escapeHtml).join(' <span class="dl-dash">·</span> ')}</div>
         <div class="dl-sub">${escapeHtml([where, parityLength(song.duration)].filter(Boolean).join(' · '))}</div>
       </div>
-      <div class="dl-side">
-        <button type="button" class="btn btn-ghost btn-sm" data-find-id="${escapeHtml(song.id)}" data-find-title="${escapeHtml(song.title || '')}" data-find-artist="${escapeHtml(song.artist || '')}" data-find-cover="${escapeHtml(where === 'In your library' ? '' : (cover || ''))}">${icon('i-magnifying-glass')}<span>Find copies</span></button>
+      <div class="dl-side find-hit-actions">
+        <button type="button" class="btn btn-ghost btn-sm" data-find-id="${escapeHtml(song.id)}" ${hint}>${icon('i-magnifying-glass')}<span>Find copies</span></button>
+        ${versions}
       </div>
     </div>`;
+  };
   const group = (title, body) => `<div class="find-group"><h4 class="find-group-title">${escapeHtml(title)}</h4>${body}</div>`;
   const libraryBody = library.error ? stateBlock('error', library.error)
     : library.songs.length ? library.songs.map(song => row(song, `/api/admin/find/cover?id=${encodeURIComponent(song.id)}`, 'In your library')).join('')
       : stateBlock('empty', 'No song in your library matches.');
   const outsideBody = outside.error ? stateBlock('error', outside.error)
-    : outside.available === false ? stateBlock('empty', 'Songs outside your library are found with Last.fm, which needs its API key under Last.fm radio.')
-      : (outside.songs || []).length ? outside.songs.map(song => row(song, song.coverUrl, 'Not in your library')).join('')
+    : (outside.songs || []).length ? outside.songs.map(song => row(song, song.coverUrl, 'Not in your library')).join('')
         : stateBlock('empty', 'Nothing outside your library matches.');
   holder.innerHTML = group('In your library', libraryBody) + group('Not in your library', outsideBody);
 }
@@ -6439,6 +9104,8 @@ findEl('find-form')?.addEventListener('submit', event => {
 async function findSongs(id, hint = {}) {
   const look = findEl('find-look');
   if (!look) return;
+  // One song at a time below the search: a look closes Choose the version.
+  closeVersions();
   clearTimeout(finder.timer);
   const token = ++finder.token;
   finder.look = null;
@@ -6450,14 +9117,14 @@ async function findSongs(id, hint = {}) {
   findShowSection();
   try {
     const response = await parityFetch('/api/admin/find', parityJson({ id }), look);
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, "Couldn't look for copies of this song. Try again in a moment.");
     if (token !== finder.token) return;
     finder.look = await response.json();
     renderFindLook();
     findFollow(token);
   } catch (error) {
     if (token !== finder.token) return;
-    look.innerHTML = findTargetHead({ title: hint.title, artist: hint.artist }, hint) + stateBlock('error', error.message);
+    look.innerHTML = findTargetHead({ title: hint.title, artist: hint.artist }, hint) + stateBlock('error', failureWords(error, "Couldn't look for copies of this song. Try again in a moment."));
   }
 }
 
@@ -6468,14 +9135,14 @@ function findFollow(token) {
     if (token !== finder.token) return;
     try {
       const response = await parityFetch(`/api/admin/find/${encodeURIComponent(finder.look.id)}`);
-      if (!response.ok) throw new Error(await parityError(response));
+      if (!response.ok) throw await failure(response, "Octo lost this search. Search again.");
       const body = await response.json();
       if (token !== finder.token) return;
       finder.look = body;
       renderFindLook();
     } catch (error) {
       if (token !== finder.token) return;
-      finder.look = { ...finder.look, state: 'failed', error: error.message };
+      finder.look = { ...finder.look, state: 'failed', error: failureWords(error, "Octo lost this search. Search again.") };
       renderFindLook();
       return;
     }
@@ -6625,11 +9292,11 @@ findEl('find-look')?.addEventListener('click', async event => {
     undo.disabled = true;
     try {
       const response = await parityFetch('/api/admin/trash/restore', parityJson({ id: undo.dataset.findUndo }), findEl('find-look'));
-      if (!response.ok) throw new Error(await parityError(response));
+      if (!response.ok) throw await failure(response, "Couldn't put it back. Try again in a moment.");
       const body = await response.json().catch(() => ({}));
       setFindStatus(copyId, { kind: body.state === 'applied' ? 'ok' : 'info', text: body.detail || 'Put back.' });
     } catch (error) {
-      setFindStatus(copyId, { kind: 'error', text: error.message });
+      setFindStatus(copyId, { kind: 'error', text: failureWords(error, "Couldn't put it back. Try again in a moment.") });
     }
     return;
   }
@@ -6643,7 +9310,7 @@ findEl('find-look')?.addEventListener('click', async event => {
   try {
     const send = async anyway => {
       const response = await parityFetch(`/api/admin/find/${encodeURIComponent(found.id)}/pick`, parityJson({ copy: copyId, anyway }), findEl('find-look'));
-      if (!response.ok) throw new Error(await parityError(response));
+      if (!response.ok) throw await failure(response, "Couldn't fetch this copy. Try again in a moment.");
       return response.json();
     };
     // A library song is asked about first: nothing is fetched until the person says yes, and
@@ -6675,15 +9342,347 @@ findEl('find-look')?.addEventListener('click', async event => {
     }
     if (queued) loadAcquisitions();
   } catch (error) {
-    note(pick, error.message, 'error');
+    note(pick, failureWords(error, "Couldn't fetch this copy. Try again in a moment."), 'error');
   } finally {
     pick.disabled = false;
   }
 });
 
+// ── Try another version ──────────────────────────────────────────────────────
+// The apps' Try another version, for a song found online: the YouTube videos the server offers,
+// the one playing marked, a pick that plays for everyone from each play's next start, and the
+// way back to Octo's pick. The words and the rules are the apps' own (StreamVersionWords and
+// StreamVersionsSheetState there), so the dashboard says and does what the phones do.
+// tests/song_versions.test.mjs runs this part outside the page.
+const VERSION_WORDS = {
+  menuRow: 'Try another version',
+  title: 'Choose the version',
+  done: 'Done',
+  playingNow: 'Playing now',
+  otherVersions: 'Other versions',
+  yourPick: 'Your pick',
+  pickedBySomeone: 'Picked by someone on this server',
+  pickFromBefore: 'A pick from before',
+  octosPick: "Octo's pick",
+  nextStart: 'Plays from your next start',
+  kindRelease: 'Official audio',
+  kindMusicVideo: 'Music video',
+  kindVideo: 'Video',
+  looking: 'Looking on YouTube',
+  couldNotReach: 'Could not reach YouTube just now.',
+  serverUnreachable: 'Could not reach your server just now.',
+  tryAgain: 'Try again',
+  nothing: 'No other versions found.',
+  missedYouTubeMusic: 'YouTube Music could not answer this time, so this list may be short.',
+  missedYouTube: 'YouTube could not answer this time, so this list may be short.',
+  checking: 'Checking',
+  playsFromDownload: "This server adds every song it plays to the library, so a song's version can't be chosen here.",
+  playsFromFile: "This song plays from a file in your library, so its version can't be chosen here.",
+  busy: 'This song is being added to your library right now. You can choose its version once that finishes.',
+  note: 'The version you choose plays for everyone on this server, on every device.',
+  goBack: "Go back to Octo's pick",
+  pickUnreachable: 'Could not reach your server. Try again.',
+};
+// The video a pick names to go back to Octo's own pick.
+const VERSION_AUTO = 'auto';
+const VERSIONS_CLOSED = { kind: 'closed' };
+
+const versionPickedBy = name => `Picked by ${name}`;
+// The panel's muted second line: the song and its artist.
+const versionSongLine = (title, artist) => (String(artist ?? '').trim() ? `${title} by ${artist}` : title);
+const versionLength = seconds => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+const versionKind = kind => ({ release: VERSION_WORDS.kindRelease, musicVideo: VERSION_WORDS.kindMusicVideo, video: VERSION_WORDS.kindVideo }[kind] ?? null);
+
+// A row's line under its title: channel, length and kind, each only when known.
+function versionRowDetail(channel, seconds, kind) {
+  return [
+    String(channel ?? '').trim() || null,
+    typeof seconds === 'number' && seconds >= 0 ? versionLength(seconds) : null,
+    versionKind(kind),
+  ].filter(Boolean).join(' · ');
+}
+
+// Who picked the video playing, and, when the signed-in admin last heard another, that this one
+// plays from their next start.
+function versionPlayingNote(playing, heardVideoId) {
+  const by = String(playing.pickedBy ?? '').trim();
+  const who = playing.picked === 'person'
+    ? (playing.mine ? VERSION_WORDS.yourPick : by ? versionPickedBy(by) : VERSION_WORDS.pickedBySomeone)
+    : playing.picked === 'earlier' ? VERSION_WORDS.pickFromBefore : VERSION_WORDS.octosPick;
+  return heardVideoId != null && heardVideoId !== playing.videoId ? `${who} · ${VERSION_WORDS.nextStart}` : who;
+}
+
+// The line above the list when it holds no choices or may be short; null when the list is whole.
+function versionNotice(answer) {
+  const missed = answer.missed || [];
+  if (answer.playsFrom === 'download') return VERSION_WORDS.playsFromDownload;
+  if (answer.playsFrom === 'file') return VERSION_WORDS.playsFromFile;
+  if (answer.busy) return VERSION_WORDS.busy;
+  if (missed.includes('youtubeMusic')) return VERSION_WORDS.missedYouTubeMusic;
+  if (missed.includes('youtube')) return VERSION_WORDS.missedYouTube;
+  return null;
+}
+
+// What a shown answer offers: picks while the song streams and no download of the admin's runs,
+// the video playing while it streams, and the way back while a person's pick (or one from
+// before) stands.
+const versionPicksOpen = state => state.answer.playsFrom === 'stream' && !state.answer.busy;
+const versionPlaying = state => (state.answer.playsFrom === 'stream' ? state.answer.playing || null : null);
+const versionRows = state => (versionPicksOpen(state) ? state.answer.version || [] : []);
+const versionCanUndo = state => state.answer.playsFrom === 'stream'
+  && (state.answer.playing?.picked === 'person' || state.answer.playing?.picked === 'earlier');
+
+// A listing that found no video at all because neither source answered could not reach YouTube.
+function versionsListed(song, answer) {
+  const missed = answer.missed || [];
+  if (answer.playsFrom === 'stream' && !(answer.version || []).length
+    && missed.includes('youtubeMusic') && missed.includes('youtube')) {
+    return { kind: 'couldNotReach', song, server: false };
+  }
+  return { kind: 'shown', song, answer, checking: null, refused: null, refusal: null };
+}
+
+// The panel after `event`. An event that does not apply hands back the same state, so a refused
+// pick is told from one that started. `checking` is the video a pick waits on (VERSION_AUTO while
+// going back); `refused` is the one the server turned down, its words in `refusal`.
+function versionsOn(state, event) {
+  switch (event.type) {
+    case 'open': return { kind: 'looking', song: event.song };
+    case 'close': return VERSIONS_CLOSED;
+    case 'listed':
+      return state.kind === 'looking' && event.answer?.id === state.song.id ? versionsListed(state.song, event.answer) : state;
+    case 'listFailed':
+      if (state.kind !== 'looking') return state;
+      return event.message == null
+        ? { kind: 'couldNotReach', song: state.song, server: true }
+        : { kind: 'unavailable', song: state.song, message: event.message };
+    case 'retry':
+      return state.kind === 'couldNotReach' ? { kind: 'looking', song: state.song } : state;
+    case 'pick':
+      return state.kind === 'shown' && !state.checking && versionRows(state).some(row => row.videoId === event.video)
+        ? { ...state, checking: event.video, refused: null, refusal: null } : state;
+    case 'undo':
+      return state.kind === 'shown' && !state.checking && versionCanUndo(state)
+        ? { ...state, checking: VERSION_AUTO, refused: null, refusal: null } : state;
+    case 'picked':
+      return state.kind === 'shown' && state.checking && event.answer?.id === state.song.id
+        ? { kind: 'shown', song: state.song, answer: event.answer, checking: null, refused: null, refusal: null } : state;
+    case 'pickFailed':
+      return state.kind === 'shown' && state.checking
+        ? { ...state, checking: null, refused: state.checking, refusal: event.message } : state;
+    default: return state;
+  }
+}
+
+// The panel as drawn from its state: its line (looking, could not reach, the server's words, or
+// the notice above the list), the video playing and who picked it, the others or the line saying
+// there are none, the row being checked and the one refused, and whether the footer and the way
+// back show.
+function versionsView(state) {
+  switch (state.kind) {
+    case 'looking': return { line: VERSION_WORDS.looking, busy: true, versions: [] };
+    case 'couldNotReach':
+      return { line: state.server ? VERSION_WORDS.serverUnreachable : VERSION_WORDS.couldNotReach, error: true, retry: true, versions: [] };
+    case 'unavailable': return { line: state.message, error: true, versions: [] };
+    case 'shown': {
+      const playing = versionPlaying(state);
+      const open = versionPicksOpen(state);
+      return {
+        line: versionNotice(state.answer),
+        listed: open,
+        playing,
+        playingNote: playing ? versionPlayingNote(playing, state.answer.heardVideoId ?? null) : null,
+        versions: versionRows(state),
+        empty: open && !(state.answer.version || []).length ? VERSION_WORDS.nothing : null,
+        checking: state.checking,
+        refused: state.refused,
+        refusal: state.refusal,
+        undo: versionCanUndo(state),
+        footer: state.answer.playsFrom === 'stream',
+      };
+    }
+    default: return { versions: [] };
+  }
+}
+
+// A line in place of rows: a spinner while it waits, else a mark (an error's in the error words).
+function versionLineHtml(text, { busy = false, error = false } = {}) {
+  const glyph = busy ? icon('i-circle-notch', 'ver-spin') : icon(error ? 'i-warning-circle' : 'i-info');
+  return `<div class="ver-line${error ? ' error' : ''}" role="${error ? 'alert' : 'status'}">${glyph}<span>${esc(text)}</span></div>`;
+}
+
+// The panel: the title with the song and Done; the version playing (accent fill and a check,
+// never a button) and the others, each a button; the footer's note and, while a person's pick
+// stands, the way back to Octo's pick. A row waiting on another pick is dimmed and does nothing.
+function versionsHtml(state) {
+  if (state.kind === 'closed') return '';
+  const view = versionsView(state);
+  const song = state.song;
+  const waiting = view.checking != null;
+  const head = `<div class="ver-head">
+      ${findArt(song.cover)}
+      <div class="dl-main">
+        <div class="ver-title-row">
+          <h4 class="ver-title" id="ver-title">${esc(VERSION_WORDS.title)}</h4>
+          <button type="button" class="btn btn-ghost btn-sm ver-done" id="ver-done" data-ver-focus="done">${esc(VERSION_WORDS.done)}</button>
+        </div>
+        <div class="ver-song">${esc(versionSongLine(song.title || '', song.artist || ''))}</div>
+      </div>
+    </div>`;
+  const parts = [];
+  if (view.playing) {
+    const p = view.playing;
+    const detail = versionRowDetail(p.channel, p.duration, p.kind);
+    parts.push(`<div class="ver-group">
+        <h5 class="ver-section">${esc(VERSION_WORDS.playingNow)}</h5>
+        <div class="ver-list"><div class="ver-row ver-playing" aria-current="true">
+          <span class="ver-main">
+            <span class="ver-row-title">${esc(p.title || p.videoId)}</span>
+            ${detail ? `<span class="ver-row-detail">${esc(detail)}</span>` : ''}
+            <span class="ver-row-note">${esc(view.playingNote || '')}</span>
+          </span>
+          <span class="ver-mark" aria-hidden="true">${icon('i-check')}</span>
+        </div></div>
+      </div>`);
+  }
+  if (!view.listed && view.line) parts.push(versionLineHtml(view.line, view));
+  if (view.retry) parts.push(`<div class="ver-retry"><button type="button" class="btn btn-sm" id="ver-retry" data-ver-focus="retry">${icon('i-arrow-clockwise')}<span>${esc(VERSION_WORDS.tryAgain)}</span></button></div>`);
+  if (view.listed) {
+    const rows = view.versions.map(row => {
+      const checking = view.checking === row.videoId;
+      const detail = checking ? VERSION_WORDS.checking : versionRowDetail(row.channel, row.duration, row.kind);
+      const refusal = view.refused === row.videoId && view.refusal
+        ? `<div class="ver-refusal" role="alert">${icon('i-warning-circle')}<span>${esc(view.refusal)}</span></div>` : '';
+      return `<button type="button" class="ver-row ver-pick${checking ? ' checking' : ''}${waiting && !checking ? ' waiting' : ''}"
+          data-ver-pick="${esc(row.videoId)}" data-ver-focus="pick:${esc(row.videoId)}"${waiting ? ' aria-disabled="true"' : ''}${checking ? ' aria-busy="true"' : ''}>
+          <span class="ver-main">
+            <span class="ver-row-title">${esc(row.title || row.videoId)}</span>
+            ${detail ? `<span class="ver-row-detail">${esc(detail)}</span>` : ''}
+          </span>
+          <span class="ver-mark" aria-hidden="true">${checking ? icon('i-circle-notch', 'ver-spin') : ''}</span>
+        </button>${refusal}`;
+    }).join('');
+    parts.push(`<div class="ver-group">
+        <h5 class="ver-section">${esc(VERSION_WORDS.otherVersions)}</h5>
+        ${view.line ? versionLineHtml(view.line) : ''}
+        ${view.empty ? versionLineHtml(view.empty) : ''}
+        ${rows ? `<div class="ver-list">${rows}</div>` : ''}
+      </div>`);
+  }
+  let foot = '';
+  if (view.footer) {
+    const undoing = view.checking === VERSION_AUTO;
+    const undo = view.undo
+      ? `<button type="button" class="btn btn-sm ver-undo" id="ver-undo" data-ver-focus="undo"${waiting ? ' aria-disabled="true"' : ''}${undoing ? ' aria-busy="true"' : ''}>${undoing ? icon('i-circle-notch', 'ver-spin') : icon('i-arrow-counter-clockwise')}<span>${esc(VERSION_WORDS.goBack)}</span></button>` : '';
+    const refusal = view.refused === VERSION_AUTO && view.refusal
+      ? `<div class="ver-refusal" role="alert">${icon('i-warning-circle')}<span>${esc(view.refusal)}</span></div>` : '';
+    foot = `<div class="ver-foot"><p class="ver-note">${esc(VERSION_WORDS.note)}</p>${undo}${refusal}</div>`;
+  }
+  return `${head}<div class="ver-body">${parts.join('')}</div>${foot}`;
+}
+
+// Choose the version on the page: one panel under the search, for one song at a time.
+const versions = { state: VERSIONS_CLOSED, token: 0 };
+
+// Draws the panel, keeping the keyboard on the control it was on, or on Done when that control
+// went (a picked row moves up to Playing now).
+function renderVersions() {
+  const holder = findEl('find-versions');
+  if (!holder) return;
+  const focused = holder.contains(document.activeElement) ? document.activeElement.closest('[data-ver-focus]')?.dataset.verFocus : null;
+  holder.hidden = versions.state.kind === 'closed';
+  holder.innerHTML = versionsHtml(versions.state);
+  if (focused) {
+    const again = [...holder.querySelectorAll('[data-ver-focus]')].find(el => el.dataset.verFocus === focused);
+    (again || findEl('ver-done'))?.focus({ preventScroll: true });
+  }
+}
+
+// Takes `event`; false when it does not apply, so nothing is sent for it.
+function setVersions(event) {
+  const next = versionsOn(versions.state, event);
+  if (next === versions.state) return false;
+  versions.state = next;
+  renderVersions();
+  return true;
+}
+
+function closeVersions() {
+  versions.token++;
+  setVersions({ type: 'close' });
+}
+
+// The server's words for a refusal, null when there are none (it could not be reached).
+async function versionRefusal(response) {
+  const body = await response.json().catch(() => null);
+  return serverWords(body ?? {}, null);
+}
+
+async function openVersions(id, hint = {}) {
+  // One song at a time below the search: Choose the version closes a look.
+  clearTimeout(finder.timer);
+  finder.token++;
+  finder.look = null;
+  const look = findEl('find-look');
+  if (look) { look.hidden = true; look.innerHTML = ''; }
+  versions.token++;
+  setVersions({ type: 'open', song: { id: String(id).trim(), title: hint.title || '', artist: hint.artist || '', cover: hint.cover || '' } });
+  const holder = findEl('find-versions');
+  holder?.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  findEl('ver-done')?.focus({ preventScroll: true });
+  await listVersions();
+}
+
+async function listVersions() {
+  const token = versions.token;
+  const id = versions.state.song?.id;
+  if (!id) return;
+  let event;
+  try {
+    const response = await parityFetch(`/api/admin/versions?id=${encodeURIComponent(id)}`, {}, findEl('find-versions'));
+    event = response.ok ? { type: 'listed', answer: await response.json() } : { type: 'listFailed', message: await versionRefusal(response) };
+  } catch {
+    event = { type: 'listFailed', message: null };
+  }
+  if (token === versions.token) setVersions(event);
+}
+
+// A pick (`video`) or the way back (null), sent once the panel takes it.
+async function chooseVersion(video) {
+  if (!setVersions(video == null ? { type: 'undo' } : { type: 'pick', video })) return;
+  const token = versions.token;
+  const id = versions.state.song.id;
+  let event;
+  try {
+    const response = await parityFetch('/api/admin/versions', parityJson({ id, video: video ?? VERSION_AUTO }), findEl('find-versions'));
+    event = response.ok
+      ? { type: 'picked', answer: await response.json() }
+      : { type: 'pickFailed', message: (await versionRefusal(response)) || VERSION_WORDS.pickUnreachable };
+  } catch {
+    event = { type: 'pickFailed', message: VERSION_WORDS.pickUnreachable };
+  }
+  if (token === versions.token) setVersions(event);
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-versions-id]');
+  if (!button) return;
+  event.preventDefault();
+  openVersions(button.dataset.versionsId, { title: button.dataset.findTitle, artist: button.dataset.findArtist, cover: button.dataset.findCover });
+});
+
+findEl('find-versions')?.addEventListener('click', event => {
+  if (event.target.closest('#ver-done')) { closeVersions(); return; }
+  if (event.target.closest('#ver-retry')) { if (setVersions({ type: 'retry' })) listVersions(); return; }
+  if (event.target.closest('#ver-undo')) { chooseVersion(null); return; }
+  const pick = event.target.closest('[data-ver-pick]');
+  if (pick) chooseVersion(pick.dataset.verPick);
+});
+
 // ── Recently removed ─────────────────────────────────────────────────────────
-// The apps' Put back: the songs still in the server's trash, who removed each and when, how
-// long the sweep keeps it, and the lyrics that went with it. Read whenever Library actions opens.
+// Put back on Library health: the songs still in the server's trash, who or which fix removed
+// each and when, how long the sweep keeps it, and the lyrics that went with it. Read whenever
+// Library health opens and when a fix ends, with no sign-in box unless a person asks.
 const TRASH_DAY = 24 * 3600 * 1000;
 function trashLeft(goneAt) {
   if (!goneAt) return { text: 'Kept until you empty the trash', tone: 'mp3' };
@@ -6692,21 +9691,31 @@ function trashLeft(goneAt) {
   return { text: `${days} days left`, tone: days <= 3 ? 'warn' : 'state' };
 }
 
-async function loadTrash() {
+async function loadTrash({ ask = true } = {}) {
   const list = findEl('trash-list');
   const summary = findEl('trash-summary');
   if (!list) return;
   list.innerHTML = stateBlock('loading', 'Reading the trash…');
   try {
-    const response = await parityFetch('/api/admin/trash', {}, list);
-    if (!response.ok) throw new Error(await parityError(response));
+    const response = await parityFetch('/api/admin/trash', {}, list, { ask });
+    if (response.status === 401 && !ask) {
+      summary.innerHTML = 'Needs your Navidrome admin sign-in. <button type="button" class="link-button" data-trash-signin>Sign in</button>';
+      list.innerHTML = '';
+      return;
+    }
+    if (!response.ok) throw await failure(response, 'Octo could not read the trash. Try Refresh.');
     const body = await response.json();
     const songs = body.songs || [];
     const keep = body.keepDays > 0 ? `The sweep deletes a song ${body.keepDays} ${body.keepDays === 1 ? 'day' : 'days'} after it was removed.` : 'Nothing is ever deleted from the trash.';
-    summary.textContent = `${songs.length} ${songs.length === 1 ? 'song' : 'songs'} in the trash. ${keep}`;
-    const rehearsal = body.dryRun ? `<div class="notice notice-warn">Library actions only rehearse while dry run is on, so Put back only says what it would do.</div>` : '';
-    if (!songs.length) { list.innerHTML = rehearsal + stateBlock('empty', 'Nothing has been removed lately.'); return; }
-    list.innerHTML = rehearsal + songs.map(song => {
+    summary.innerHTML = `${songs.length} ${songs.length === 1 ? 'song' : 'songs'} in the trash. ${escapeHtml(keep)} <a class="link-button" href="#libraryactions/history">Change how long</a>`;
+    const foot = findEl('health-foot-keep');
+    if (foot && typeof body.keepDays === 'number') {
+      foot.textContent = body.keepDays > 0
+        ? `Fixes move files to Octo's trash for ${body.keepDays} ${body.keepDays === 1 ? 'day' : 'days'}.`
+        : "Fixes move files to Octo's trash, where they stay.";
+    }
+    if (!songs.length) { list.innerHTML = stateBlock('empty', 'Nothing has been removed lately.'); return; }
+    list.innerHTML = songs.map(song => {
       const left = trashLeft(song.goneAt);
       const sidecars = (song.sidecars || []).length ? `with ${song.sidecars.join(', ')}` : '';
       const replaced = song.kind === 'replaced';
@@ -6730,12 +9739,15 @@ async function loadTrash() {
       </div>`;
     }).join('');
   } catch (error) {
-    summary.textContent = 'Needs your Navidrome admin sign-in, and you on the allowed list above.';
-    list.innerHTML = `<div class="notice notice-warn">${escapeHtml(error.message)}</div>`;
+    summary.textContent = 'Needs your Navidrome admin sign-in.';
+    list.innerHTML = stateBlock('error', failureWords(error, 'Octo could not read the trash. Try Refresh.'));
   }
 }
 
-findEl('trash-refresh')?.addEventListener('click', loadTrash);
+findEl('trash-refresh')?.addEventListener('click', () => loadTrash());
+findEl('trash-summary')?.addEventListener('click', event => {
+  if (event.target.closest('[data-trash-signin]')) loadTrash();
+});
 findEl('trash-list')?.addEventListener('click', async event => {
   const restore = event.target.closest('[data-trash-restore]');
   const allow = event.target.closest('[data-trash-allow]');
@@ -6746,29 +9758,31 @@ findEl('trash-list')?.addEventListener('click', async event => {
     const response = restore
       ? await parityFetch('/api/admin/trash/restore', parityJson({ id: restore.dataset.trashRestore }), findEl('trash-list'))
       : await parityFetch('/api/admin/library-actions/allow-download', parityJson({ key: allow.dataset.trashAllow }), findEl('trash-list'));
-    if (!response.ok) throw new Error(await parityError(response));
+    if (!response.ok) throw await failure(response, restore ? 'Octo could not put this song back. Try again.' : 'Octo could not allow this download. Try again.');
     const body = await response.json().catch(() => ({}));
     const done = restore ? body.state === 'applied' : true;
+    if (!done) { note(button, serverWords({ error: body.detail }, 'Octo could not put this song back. Try again.'), 'error'); button.disabled = false; return; }
     const words = restore ? body.detail || 'Put back.' : 'It can be downloaded again.';
-    if (!done) { note(button, words, body.state === 'rehearsed' ? 'info' : 'error'); button.disabled = false; return; }
     toast(restore ? `${words} Navidrome shows it after its next scan.` : words);
     await loadTrash();
   } catch (error) {
-    note(button, error.message, 'error');
+    const words = failureWords(error, restore ? 'Octo could not put this song back. Try again.' : 'Octo could not allow this download. Try again.');
+    if (words) note(button, words, 'error');
     button.disabled = false;
   }
 });
-// Read each time Library actions opens, without touching the shared tab switcher.
+// Read each time Library health opens, without touching the shared tab switcher, and with no
+// sign-in box: a missing sign-in shows as a line with a Sign in button instead.
 (() => {
-  const pane = document.querySelector('section[data-pane="libraryactions"]');
+  const pane = document.querySelector('section[data-pane="health"]');
   if (!pane) return;
   let wasActive = pane.classList.contains('active');
   new MutationObserver(() => {
     const active = pane.classList.contains('active');
-    if (active && !wasActive) loadTrash();
+    if (active && !wasActive) loadTrash({ ask: false });
     wasActive = active;
   }).observe(pane, { attributes: true, attributeFilter: ['class'] });
-  if (wasActive) ready.then(loadTrash);
+  if (wasActive) ready.then(() => loadTrash({ ask: false }));
 })();
 
 // ────────────────────────────────────────────────────────────────
@@ -6889,23 +9903,19 @@ function renderChartStatus() {
 }
 
 // Each person's charts: their own chart country and up to three pinned countries, from
-// /api/admin/charts/listeners. Saved on every change with their own PUT, one at a time, outside
-// the settings form.
+// /api/admin/charts/listeners. Saved on every change with their own PUT, outside the settings
+// form, one run per person.
 let chartPeople = null;
 let chartPeopleUser = null;
-let chartPeopleSaving = Promise.resolve();
-// Saves sent and not answered yet. The row is drawn again from an answer only when no later
-// save is waiting, so a quick second change is never undone on screen by the first answer.
-let chartPeoplePending = 0;
-// Per person, how many times a save was refused because their row had changed. A save queued
-// before a refusal is dropped, not sent on top of the newer row.
-const chartPeopleEpoch = {};
+
+// What a run compares for one person: their country and pinned countries.
+function chartPersonState(country, pinned) {
+  return JSON.stringify({ country, pinned });
+}
 
 async function loadChartPeople() {
   const row = document.getElementById('charts-people');
   if (!row) return;
-  // What is saving goes first, so the rows read back hold it.
-  await chartPeopleSaving;
   let r;
   try {
     r = await api('/api/admin/charts/listeners', { cache: 'no-store' });
@@ -6918,7 +9928,8 @@ async function loadChartPeople() {
     return;
   }
   const body = await r.json();
-  if (chartPeoplePending) return;
+  // The person on screen draws from the answer to their own save, not from this older read.
+  if (chartPeopleUser && inlineBusy(`chart:${chartPeopleUser}`)) return;
   chartPeople = body;
   row.hidden = false;
   renderChartPeople();
@@ -6946,7 +9957,9 @@ function fillChartCountries(select, first, saved, missing) {
   select.value = saved || first[0];
 }
 
-function renderChartPeople() {
+function renderChartPeople(force = false) {
+  // A row being saved shows what was chosen until its run ends; the person picker forces a draw.
+  if (!force && chartPeopleUser && inlineBusy(`chart:${chartPeopleUser}`)) return;
   const people = chartPeople?.people || [];
   const person = document.getElementById('charts-person');
   const country = document.getElementById('charts-person-country');
@@ -6981,41 +9994,38 @@ function renderChartPeople() {
 
 function saveChartPeople() {
   const user = chartPeopleUser;
+  if (!user) return Promise.resolve();
   const country = document.getElementById('charts-person-country')?.value || 'auto';
   const pinned = Array.from(document.querySelectorAll('#charts-people .charts-pin'))
     .map(select => select.value)
     .filter(Boolean);
-  const epoch = chartPeopleEpoch[user] || 0;
-  chartPeoplePending += 1;
-  chartPeopleSaving = chartPeopleSaving.then(async () => {
-    try {
-      // A conflict since this save was queued means it was based on a row that is gone.
-      if ((chartPeopleEpoch[user] || 0) !== epoch) return;
-      // The row as the last answer left it, so a quick second save builds on the first.
-      const current = (chartPeople?.people || []).find(p => p.user.toLowerCase() === user.toLowerCase());
-      const revision = current?.revision || 0;
+  const mine = () => (chartPeople?.people || []).find(p => p.user.toLowerCase() === user.toLowerCase());
+  return saveInline(`chart:${user}`, {
+    was: chartPersonState(mine()?.country || 'auto', mine()?.pinned || []),
+    want: chartPersonState(country, pinned),
+    save: async sent => {
+      const wanted = JSON.parse(sent);
+      // The row as the last answer left it, so a second save builds on the first.
       const r = await api('/api/admin/charts/listeners', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user, country, pinned, revision }),
+        body: JSON.stringify({ user, country: wanted.country, pinned: wanted.pinned, revision: mine()?.revision || 0 }),
       });
-      const body = await r.json().catch(() => ({}));
-      if (r.status === 409 && body.people) {
-        chartPeopleEpoch[user] = epoch + 1;
-        chartPeople = body;
-        chartPeopleNote(body.error || 'Changed elsewhere just now; showing the latest.', 'error');
-        return;
+      if (r.status === 409) {
+        // A refusal for a row that changed elsewhere carries the latest rows.
+        const latest = await r.clone().json().catch(() => null);
+        if (latest?.people) chartPeople = latest;
+        throw await failure(r, 'Changed elsewhere just now; showing the latest.');
       }
-      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-      chartPeople = body;
-      chartPeopleNote('Saved.');
+      if (!r.ok) throw await failure(r, 'Not saved. Try again in a moment.');
+      chartPeople = await r.json();
+    },
+    restore: () => { if (chartPeopleUser === user) renderChartPeople(); },
+    row: document.getElementById('charts-people'),
+    after: () => {
       refreshChartCountries();
-    } catch (error) {
-      chartPeopleNote(`Could not save: ${error.message}`, 'error');
-    } finally {
-      chartPeoplePending -= 1;
-      if (!chartPeoplePending && chartPeopleUser === user) renderChartPeople();
-    }
+      if (chartPeopleUser === user) renderChartPeople();
+    },
   });
 }
 
@@ -7051,7 +10061,7 @@ async function refreshChartCountries() {
 
 document.getElementById('charts-person')?.addEventListener('change', event => {
   chartPeopleUser = event.currentTarget.value;
-  renderChartPeople();
+  renderChartPeople(true);
 });
 document.getElementById('charts-person-country')?.addEventListener('change', saveChartPeople);
 document.querySelectorAll('#charts-people .charts-pin').forEach(select => {
@@ -7112,7 +10122,9 @@ function syncSegment(seg, animate) {
   if (active && thumb && active.offsetWidth) {
     if (!animate) thumb.style.transition = 'none';
     thumb.style.left = active.offsetLeft + 'px';
+    thumb.style.top = active.offsetTop + 'px';
     thumb.style.width = active.offsetWidth + 'px';
+    thumb.style.height = active.offsetHeight + 'px';
     thumb.style.opacity = '1';
     if (!animate) requestAnimationFrame(() => { thumb.style.transition = ''; });
   }
@@ -7161,35 +10173,84 @@ function bindCopy(buttonId, getAddress) {
   });
 }
 
-function localOctoAddress() {
-  const here = new URL(location.href);
-  return `${here.protocol}//${here.hostname}:${here.port || '5274'}`;
+const ADDRESS_FINDING = 'Finding the address…';
+
+// Where music apps reach Octo on this network, from the status read's appAddress and from how
+// this page was opened. Returns { url, sentence, hint, port }; exactly one of url and sentence is
+// set. The first row that fits wins: not read yet; opened on this machine (any install); no
+// appAddress or one port; a port the server guessed; opened through another port than the admin
+// page's own; opened on the admin port. The host is location.hostname as the browser gives it.
+function appAddress() {
+  const info = lastStatus?.appAddress;
+  const pagePort = location.port || '5274';
+  const says = port => `Use this server's network address with port ${port}.`;
+  if (!lastStatus) return { url: null, sentence: ADDRESS_FINDING, hint: null, port: null };
+  const loopback = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/i.test(location.hostname);
+  if (loopback) {
+    const port = info?.split ? info.appPort : pagePort;
+    return { url: null, sentence: says(port), hint: null, port };
+  }
+  if (!info?.split) return { url: location.origin, sentence: null, hint: null, port: pagePort };
+  if (info.appPortGuessed) {
+    const hint = info.publicUrl
+      ? 'This is the port Octo listens on. If Docker maps it to a different port, use that one.'
+      : 'This is the port Octo listens on. If Docker maps it to a different port, use that one, or set the outside address on Music server.';
+    return { url: null, sentence: says(info.appPort), hint, port: info.appPort };
+  }
+  const openedOn = Number(location.port || (location.protocol === 'https:' ? 443 : 80));
+  if (openedOn !== info.adminPort) return { url: null, sentence: says(info.appPort), hint: null, port: info.appPort };
+  return { url: `${location.protocol}//${location.hostname}:${info.appPort}`, sentence: null, hint: null, port: info.appPort };
 }
 
 // Where Lidarr's Webhook connection posts. Lidarr usually runs beside Octo, so the address on
-// this network is the one to paste.
+// this network is the one to paste; the outside address is never used here.
 function lidarrWebhookAddress() {
-  return `${localOctoAddress()}/api/lidarr/webhook`;
+  const where = appAddress();
+  if (where.url) return `${where.url}/api/lidarr/webhook`;
+  if (where.port === null) return ADDRESS_FINDING;
+  return `Use this server's network address with port ${where.port}, followed by /api/lidarr/webhook.`;
+}
+
+// The outside address as saved: from the status read when it carries appAddress, else from the
+// settings (an older server).
+function publicAddressValue() {
+  return lastStatus?.appAddress ? lastStatus.appAddress.publicUrl : currentSettings?.Server?.PublicUrl;
 }
 
 function renderOctoAddresses() {
-  const el = document.getElementById('octo-address');
-  if (el) el.textContent = localOctoAddress();
+  const where = appAddress();
+  const code = document.getElementById('octo-address');
+  const words = document.getElementById('octo-address-words');
+  const copy = document.getElementById('copy-octo-address');
+  const hint = document.getElementById('octo-address-hint');
+  if (code) { code.textContent = where.url || ''; code.hidden = !where.url; }
+  if (words) { words.textContent = where.sentence || ''; words.hidden = !!where.url; }
+  if (copy) copy.hidden = !where.url;
+  if (hint) { hint.textContent = where.hint || ''; hint.hidden = !where.hint; }
   const webhook = document.getElementById('lidarr-webhook-address');
   if (webhook) webhook.textContent = lidarrWebhookAddress();
+  const webhookCopy = document.getElementById('copy-lidarr-webhook-address');
+  if (webhookCopy) webhookCopy.hidden = !where.url;
 
+  // Away from home: the outside address with Copy, or "Not set." and the way to set one.
   const row = document.getElementById('octo-public-address-row');
-  const code = document.getElementById('octo-public-address');
-  if (!row || !code) return;
-  const publicAddr = normalizeAddress(currentSettings?.Server?.PublicUrl);
-  code.textContent = publicAddr;
-  row.hidden = !publicAddr;
+  const publicCode = document.getElementById('octo-public-address');
+  if (!row || !publicCode) return;
+  const publicAddr = normalizeAddress(publicAddressValue());
+  row.hidden = !lastStatus && !currentSettings;
+  publicCode.textContent = publicAddr;
+  publicCode.hidden = !publicAddr;
+  const publicCopy = document.getElementById('copy-octo-public-address');
+  if (publicCopy) publicCopy.hidden = !publicAddr;
+  const notSet = document.getElementById('octo-public-address-words');
+  if (notSet) notSet.hidden = !!publicAddr;
+  const setLink = document.getElementById('octo-public-address-set');
+  if (setLink) setLink.hidden = !!publicAddr;
 }
 
-bindCopy('copy-octo-address', localOctoAddress);
-bindCopy('copy-lidarr-webhook-address', lidarrWebhookAddress);
-bindCopy('copy-octo-public-address',
-  () => normalizeAddress(currentSettings?.Server?.PublicUrl));
+bindCopy('copy-octo-address', () => appAddress().url);
+bindCopy('copy-lidarr-webhook-address', () => (appAddress().url ? lidarrWebhookAddress() : null));
+bindCopy('copy-octo-public-address', () => normalizeAddress(publicAddressValue()) || null);
 renderOctoAddresses();
 
 // ────────────────────────────────────────────────────────────────
@@ -7275,33 +10336,60 @@ function labelSettingControls() {
 // ────────────────────────────────────────────────────────────────
 // Setup checklist (Status)
 // ────────────────────────────────────────────────────────────────
-// Built only from answers Octo already gives (status, settings, library status), so it can
-// never disagree with the pages it links to.
-function heartSourceReachable() {
-  const services = lastStatus?.services || {};
-  const steps = currentSettings?.Subsonic?.HeartDownloadSources || [];
-  const enabled = steps.filter(step => step.SongEnabled || step.AlbumEnabled).map(step => step.Source);
-  if (!enabled.length) return { ok: false, detail: 'No heart source is switched on, so a heart downloads nothing.' };
-  // A service answers when it is set up, reachable and not warning. The Soulseek step answers
-  // through slskd, or through Mornye, which takes its place when switched on.
-  const answers = probe => !!probe?.ok && probe.configured !== false && !probe.warning;
-  const reachable = enabled.flatMap(source => {
-    if (source === 'Soulseek') {
-      return [['Soulseek', services.slskd], ['Mornye', services.mornye]]
-        .filter(([, probe]) => answers(probe)).map(([name]) => name);
+// The rows come from the status read (`setup`): the server owns them, so the list can never
+// disagree with the pages it links to.
+
+// One checklist row: the mark, the title with its hidden state label, the words, and one button
+// (Connect for the AcoustID row that asks for it, else the row's fix).
+function setupRowMarkup(row) {
+  const button = row.action === 'acoustidConnect'
+    ? '<button type="button" class="btn btn-primary btn-sm" data-acoustid="connect">Connect AcoustID</button>'
+    : fixButton(row.fix, row.title);
+  return `<li class="setup-row">
+      <span class="setup-state ${escapeHtml(row.state)}" aria-hidden="true"></span>
+      <span class="setup-copy">
+        <span class="setup-title">${escapeHtml(row.title)}<span class="visually-hidden">: ${stateWord(row.state, row.fix, false)}</span></span>
+        <span class="setup-detail">${escapeHtml(row.text)}</span>
+      </span>
+      ${button}
+    </li>`;
+}
+
+// The required rows numbered, the rest under their own heading.
+function setupMarkup(rows) {
+  const required = rows.filter(row => row.required);
+  const others = rows.filter(row => !row.required);
+  return (required.length ? `<ol class="setup-list">${required.map(setupRowMarkup).join('')}</ol>` : '')
+    + (others.length ? `<h4 class="setup-group">Also worth setting up</h4><ul class="setup-list">${others.map(setupRowMarkup).join('')}</ul>` : '');
+}
+
+// The summary line: the server's words, and a meter of the required steps done (left out while
+// any are still being checked).
+function setupSummaryMarkup(summary) {
+  const text = `<span class="setup-summary-text">${escapeHtml(summary.text)}</span>`;
+  if (summary.checking > 0 || !(summary.required > 0)) return text;
+  return `${text}<span class="setup-meter" role="img" aria-label="${summary.done} of ${summary.required} required steps done"><span style="width:${Math.round(100 * summary.done / summary.required)}%"></span></span>`;
+}
+
+// The sidebar marks the page where each missing required step is fixed, so setup shows from every
+// page. A page two rows point at keeps its flag while either is missing; a row whose tab does not
+// resolve is skipped.
+function syncSetupFlags(rows) {
+  const paneOf = row => (row.fix?.tab ? resolveTab(row.fix.tab)?.pane : null);
+  const flagged = new Set(rows.filter(row => row.required && row.state === 'bad').map(paneOf).filter(Boolean));
+  document.querySelectorAll('.sidebar-nav-item[data-tab]').forEach(item => {
+    const flag = item.querySelector('.nav-flag[data-setup]');
+    const wanted = flagged.has(item.dataset.tab);
+    if (wanted && !flag) {
+      const made = document.createElement('span');
+      made.className = 'nav-flag';
+      made.dataset.setup = '1';
+      made.innerHTML = '<span class="visually-hidden"> (needs setting up)</span>';
+      item.appendChild(made);
+    } else if (!wanted && flag) {
+      flag.remove();
     }
-    if (source === 'YouTube') return services.ytDlpShim?.ok ? ['YouTube'] : [];
-    // A warning about Lidarr's indexers is not its setup: it answers, and its card says the rest.
-    if (source === 'Lidarr') {
-      const lidarr = services.lidarr;
-      return answers(lidarr) || (answers({ ...lidarr, warning: false }) && lidarr?.indexers) ? ['Lidarr'] : [];
-    }
-    if (source === 'Deezer') return services.deezer?.ok && services.deezer?.configured !== false ? ['Deezer'] : [];
-    return [];
   });
-  return reachable.length
-    ? { ok: true, detail: `${reachable.join(', ')} answering.` }
-    : { ok: false, detail: `${enabled.join(', ')} ${enabled.length === 1 ? 'is' : 'are'} switched on but not answering.` };
 }
 
 function renderSetupChecklist() {
@@ -7309,88 +10397,32 @@ function renderSetupChecklist() {
   const summary = document.getElementById('setup-summary');
   const wrap = document.getElementById('setup-checklist-wrap');
   if (!holder || !summary || !wrap) return;
-  const services = lastStatus?.services;
-  const pending = { state: 'pending', detail: 'Checking…' };
-  const heart = services && currentSettings ? heartSourceReachable() : null;
-  const notificationsOn = !!(currentSettings?.Notifications?.NtfyUrl || currentSettings?.Notifications?.DiscordWebhookUrl);
-
-  const rows = [
-    {
-      title: 'Music server', required: true, tab: 'subsonic',
-      ...(services ? (services.navidrome?.ok
-        ? { state: 'ok', detail: 'Navidrome answers.' }
-        : { state: 'bad', detail: services.navidrome?.detail || 'Not answering.' }) : pending),
-    },
-    {
-      title: 'A library folder Octo can write to', required: true, tab: 'library',
-      ...(lastLibraryStatus ? (lastLibraryStatus.writable
-        ? { state: 'ok', detail: `Downloads go to ${lastLibraryStatus.effectiveDownloadPath || 'the configured folder'}.` }
-        : { state: 'bad', detail: 'Octo cannot write to the download folder.' }) : pending),
-    },
-    {
-      title: 'A heart source that answers', required: true, tab: 'downloads',
-      ...(heart ? { state: heart.ok ? 'ok' : 'bad', detail: heart.detail } : pending),
-    },
-    {
-      title: 'Song discovery and radio', required: false, tab: 'lastfm',
-      ...(services ? (services.lastfm?.configured === false
-        ? { state: 'optional', detail: 'Optional. A Last.fm key adds songs you do not own to search, and radio.' }
-        : services.lastfm?.ok ? { state: 'ok', detail: 'Last.fm answers.' }
-          : { state: 'bad', detail: services.lastfm?.detail || 'Last.fm is not answering.' }) : pending),
-    },
-    {
-      title: 'Notifications', required: false, tab: 'notifications',
-      ...(currentSettings ? (notificationsOn
-        ? { state: 'ok', detail: 'A transport is set. Send a test from Notifications.' }
-        : { state: 'optional', detail: 'Optional. The only way to hear that a heart failed.' }) : pending),
-    },
-  ];
-
-  const stateLabel = { ok: 'Done', bad: 'Needs attention', optional: 'Optional', pending: 'Checking' };
-  const markup = `<ol class="setup-list">${rows.map(row => `
-    <li class="setup-row">
-      <span class="setup-state ${row.state}" aria-hidden="true"></span>
-      <span class="setup-copy">
-        <span class="setup-title">${esc(row.title)}<span class="visually-hidden">: ${stateLabel[row.state]}</span></span>
-        <span class="setup-detail">${esc(row.detail)}</span>
-      </span>
-      <button type="button" class="btn ${row.state === 'bad' ? '' : 'btn-ghost '}btn-sm" data-open-tab="${row.tab}" aria-label="${row.state === 'bad' ? 'Fix' : 'Open'} ${esc(row.title)}">${row.state === 'bad' ? 'Fix' : 'Open'}${icon('i-caret-right')}</button>
-    </li>`).join('')}</ol>`;
-  // Only when something changed, so a status refresh does not pull focus off a button.
-  if (holder.dataset.rendered !== markup) {
+  const setup = lastStatus?.setup;
+  // A server older than this page sends no rows: there is nothing to show, and nothing to flag.
+  if (lastStatus && !setup) {
+    wrap.hidden = true;
+    syncSetupFlags([]);
+    return;
+  }
+  wrap.hidden = false;
+  const rows = Array.isArray(setup?.rows) ? setup.rows : [];
+  const markup = setupMarkup(rows);
+  // Only when something changed, so a status refresh does not pull focus off a button, and never
+  // during a press.
+  if (holder.dataset.rendered !== markup && pressGuard(holder, renderSetupChecklist)) {
     holder.innerHTML = markup;
     holder.dataset.rendered = markup;
   }
-
-  const required = rows.filter(row => row.required);
-  const missing = required.filter(row => row.state === 'bad');
-  const checking = required.some(row => row.state === 'pending');
-  const summaryText = checking ? 'Checking setup…'
-    : missing.length ? `Setup: ${missing.length} of ${required.length} required step${required.length === 1 ? '' : 's'} need${missing.length === 1 ? 's' : ''} attention`
-      : 'Setup complete. Point your apps at the address below.';
-  const done = required.filter(row => row.state === 'ok').length;
-  const summaryMarkup = `<span class="setup-summary-text">${esc(summaryText)}</span>`
-    + (checking ? '' : `<span class="setup-meter" role="img" aria-label="${done} of ${required.length} required steps done"><span style="width:${Math.round(100 * done / required.length)}%"></span></span>`);
+  const summaryMarkup = setup?.summary ? setupSummaryMarkup(setup.summary) : '<span class="setup-summary-text">Checking setup…</span>';
   if (summary.innerHTML !== summaryMarkup) summary.innerHTML = summaryMarkup;
-  wrap.classList.toggle('needs-attention', missing.length > 0);
-  // The sidebar marks where each missing step is fixed, so setup is visible from every page.
-  rows.filter(row => row.required).forEach(row => {
-    const item = document.querySelector(`.sidebar-nav-item[data-tab="${row.tab}"]`);
-    if (!item) return;
-    const flagged = row.state === 'bad';
-    let flag = item.querySelector('.nav-flag');
-    if (flagged && !flag) {
-      flag = document.createElement('span');
-      flag.className = 'nav-flag';
-      flag.innerHTML = '<span class="visually-hidden"> (needs setting up)</span>';
-      item.appendChild(flag);
-    } else if (!flagged && flag) {
-      flag.remove();
-    }
-  });
-  // Open when something required is missing; otherwise stay out of the way, unless the user
-  // opened it themselves.
-  if (!wrap.dataset.userToggled) wrap.open = missing.length > 0;
+  syncSetupFlags(rows);
+  if (!setup?.summary) return;
+  const missing = setup.summary.missing > 0;
+  wrap.classList.toggle('needs-attention', missing);
+  // Open while something required is missing, closed once nothing is, unless the person opened
+  // or closed it themselves.
+  if (missing) openFoldOnce(wrap, true);
+  else closeFoldOnce(wrap);
 }
 // Once the user opens or closes it themselves, stop opening and closing it for them.
 document.getElementById('setup-summary')?.addEventListener('click', () => {
@@ -7549,8 +10581,9 @@ async function lyricsFetch(url, options = {}, retry = true, holderId = 'lyrics-b
   return response;
 }
 
+const LYRICS_FALLBACK = "Couldn't reach the lyrics sources. Try again in a moment.";
 async function lyricsError(response) {
-  try { return (await response.json()).error || `HTTP ${response.status}`; } catch { return `HTTP ${response.status}`; }
+  return failureWords(await failure(response, LYRICS_FALLBACK), LYRICS_FALLBACK);
 }
 
 // ---- Better lyrics ------------------------------------------------------
@@ -8030,7 +11063,7 @@ document.getElementById('lyrics-choices-list')?.addEventListener('click', async 
 // Better quality: the library's lossy songs, found again in higher quality
 // ────────────────────────────────────────────────────────────────
 const lossy = {
-  rows: [], picked: new Set(), shown: 200, timer: null, view: null, open: 0,
+  rows: [], picked: new Set(), shown: 200, timer: null, view: null, viewError: null, open: 0,
   // What one press may send and how many songs may wait at once; the server's answer replaces these.
   limits: { perPress: 2000, openJobs: 5000 },
   // Why the last pick stopped short, until the picks change again.
@@ -8040,6 +11073,8 @@ const LOSSY_PAGE = 200;
 const LOSSY_RECENT_MS = 28 * 24 * 3600 * 1000;
 const LOSSY_DAY_MS = 24 * 3600 * 1000;
 const lossyFilterIds = ['lossy-q', 'lossy-format', 'lossy-bitrate', 'lossy-match', 'lossy-added', 'lossy-genre', 'lossy-youtube', 'lossy-hide-tried'];
+// The filters inside the More filters fold.
+const lossyFoldFilterIds = ['lossy-bitrate', 'lossy-match', 'lossy-added', 'lossy-genre', 'lossy-youtube', 'lossy-hide-tried'];
 const lossyNum = n => Number(n).toLocaleString();
 const lossySongs = n => `${lossyNum(n)} ${n === 1 ? 'song' : 'songs'}`;
 const upgradeWords = {
@@ -8064,8 +11099,8 @@ async function loadLossy(refresh = false) {
   list.innerHTML = stateBlock('loading', 'Reading your library…');
   try {
     const response = await lossyFetch(`/api/admin/lossy${refresh ? '?refresh=true' : ''}`);
+    if (!response.ok) throw await failure(response, 'Octo could not read your library. Try Refresh.');
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || body.title || `HTTP ${response.status}`);
     lossy.rows = body.songs || [];
     if (body.limits) lossy.limits = body.limits;
     lossy.shown = LOSSY_PAGE;
@@ -8086,26 +11121,39 @@ async function loadLossy(refresh = false) {
     genreSelect.value = genres.has(genre) ? genre : '';
     await loadUpgrades();
   } catch (error) {
-    list.innerHTML = stateBlock('error', error.message);
+    list.innerHTML = stateBlock('error', failureWords(error, 'Octo could not read your library. Try Refresh.'));
   }
 }
 
 async function loadUpgrades() {
   clearTimeout(lossy.timer);
-  const response = await lossyFetch('/api/admin/upgrades');
-  if (!response.ok) { renderLossy(); return; }
-  lossy.view = await response.json();
-  const jobs = new Map((lossy.view.jobs || []).map(job => [job.id, job]));
-  for (const row of lossy.rows) {
-    const job = jobs.get(row.id);
-    if (job) row.job = job;
+  let open = lossy.open;
+  try {
+    const response = await lossyFetch('/api/admin/upgrades');
+    if (response.status === 401) {
+      lossy.view = null;
+      lossy.viewError = null;
+      renderLossy();
+      return;
+    }
+    if (!response.ok) throw await failure(response, 'Octo could not check the upgrade queue. Try again.');
+    lossy.view = await response.json();
+    lossy.viewError = null;
+    const jobs = new Map((lossy.view.jobs || []).map(job => [job.id, job]));
+    for (const row of lossy.rows) {
+      const job = jobs.get(row.id);
+      if (job) row.job = job;
+    }
+    open = (lossy.view.jobs || []).filter(isOpenJob).length;
+    const finishedSome = lossy.open > 0 && open < lossy.open;
+    lossy.open = open;
+    renderLossy();
+    // A song that became lossless leaves the list, so the list is read again once work ends.
+    if (finishedSome && open === 0) { loadLossy(true); return; }
+  } catch (error) {
+    lossy.viewError = failureWords(error, 'Octo could not check the upgrade queue. Try again.');
+    renderLossy();
   }
-  const open = (lossy.view.jobs || []).filter(isOpenJob).length;
-  const finishedSome = lossy.open > 0 && open < lossy.open;
-  lossy.open = open;
-  renderLossy();
-  // A song that became lossless leaves the list, so the list is read again once work ends.
-  if (finishedSome && open === 0) { loadLossy(true); return; }
   if (open > 0 && document.querySelector('section[data-pane="lossy"].active')) {
     lossy.timer = setTimeout(loadUpgrades, 2000);
   }
@@ -8139,16 +11187,56 @@ function lossyVisible() {
     && (!hideTried || !row.lastTried || now - Date.parse(row.lastTried.atUtc) > LOSSY_RECENT_MS));
 }
 
+// Whether one filter narrows the list.
+function lossyFilterSet(id) {
+  const input = document.getElementById(id);
+  return !!input && (input.type === 'checkbox' ? input.checked : String(input.value ?? '').trim() !== '');
+}
+
 // Whether any filter narrows the list.
 function lossyFiltered() {
-  return lossyFilterIds.some(id => {
-    const input = document.getElementById(id);
-    return input && (input.type === 'checkbox' ? input.checked : input.value.trim() !== '');
-  });
+  return lossyFilterIds.some(id => lossyFilterSet(id));
+}
+
+// The More filters fold: its summary counts the filters set inside it, and it opens by itself
+// while one is set, so a set filter is never out of sight. A fold the person closed stays closed.
+function syncLossyFilterFold() {
+  const fold = document.getElementById('lossy-filter-fold');
+  const summary = fold?.querySelector('summary');
+  if (!summary) return;
+  const set = lossyFoldFilterIds.filter(id => lossyFilterSet(id)).length;
+  summary.textContent = set ? `More filters · ${set}` : 'More filters';
+  if (set) summary.setAttribute('aria-label', `More filters, ${set} set`);
+  else summary.removeAttribute('aria-label');
+  if (typeof openFoldOnce === 'function') openFoldOnce(fold, set > 0);
 }
 
 // How many more songs may be picked before one press is full.
 const lossyRoom = () => Math.max(0, lossy.limits.perPress - lossy.picked.size);
+
+// What the select button takes: the songs the filters show that are not running or picked yet,
+// as many as one press still takes. `all` is true when that is every one of them.
+function lossyOffer(visible = lossyVisible()) {
+  const unpicked = visible.filter(row => !isOpenJob(row.job) && !lossy.picked.has(row.id)).length;
+  const n = Math.min(unpicked, lossyRoom());
+  return { n, all: n === unpicked };
+}
+
+// The select button's label.
+function lossySelectWords(n, all) {
+  return all ? `Select all ${lossyNum(n)} that match` : `Select ${lossyNum(n)} more that match`;
+}
+
+// Picks what the select button offers.
+function lossySelectMatching() {
+  const candidates = lossyVisible().filter(row => !isOpenJob(row.job) && !lossy.picked.has(row.id));
+  return lossyPick(candidates.slice(0, lossyRoom()));
+}
+
+// The first status line: how many compressed songs, and how many of them came from YouTube.
+function lossyTotalWords(total, youTube) {
+  return `${lossyNum(total)} compressed ${total === 1 ? 'song' : 'songs'}${youTube ? `, ${lossyNum(youTube)} of them from YouTube` : ''}.`;
+}
 
 // Picks `rows` in order until one press is full; says so when that stopped it.
 function lossyPick(rows) {
@@ -8174,22 +11262,19 @@ function lossyMatchWords(row) {
   return match.by === 'tagCheck' ? 'tag check unsure' : `AcoustID unsure${score}`;
 }
 
+// Why the page can't find copies now, or null. The server says it, with the pages that fix it.
 function lossyGateClosed() {
+  if (lossy.viewError) return lossy.viewError;
   const gate = lossy.view?.gate;
   if (!gate) return 'Sign in with your Navidrome admin account to use this page.';
-  if (lossy.view.sourceReady === false) {
-    return `Better quality looks for copies on ${lossy.view.source}, which is not set up on this server.`;
-  }
-  if (!gate.enabled || !gate.betterQuality || gate.dryRun || !gate.allowed) {
-    return `Better quality needs library actions on, the Better quality action on, you (${gate.user}) on the allowed list, and rehearsal mode off.`;
-  }
+  if (gate.open === false) return gate.why;
   return null;
 }
 
 // What a running upgrade is doing, from its download's own row.
 const stageWords = {
   Queued: 'Waiting for a download slot', Searching: 'Searching', Downloading: 'Downloading',
-  Verifying: 'Checking it is the same song and really lossless', Importing: 'Swapping it in',
+  Verifying: 'Checking it is the same song and really full quality', Importing: 'Swapping it in',
 };
 const mb = bytes => typeof bytes === 'number' && bytes > 0 ? `${(bytes / 1048576).toFixed(1)} MB` : '';
 
@@ -8227,32 +11312,42 @@ function renderLossy() {
   const visible = lossyVisible();
   const view = lossy.view;
   const youTube = lossy.rows.filter(row => row.fromYouTube).length;
-  const parts = [`${lossy.rows.length} songs are not lossless${youTube ? `, ${youTube} of them from YouTube` : ''}.`];
-  const jobs = view?.jobs || [];
+  const total = document.getElementById('lossy-total');
+  if (total) total.textContent = lossyTotalWords(lossy.rows.length, youTube);
+  const jobs = Array.isArray(view?.jobs) ? view.jobs : [];
   const count = state => jobs.filter(job => job.state === state).length;
   const tally = [
-    [count('working'), 'running'], [count('queued'), 'waiting'], [count('waiting'), 'waiting for Soulseek'],
-    [count('upgraded'), 'upgraded'], [count('notFound'), 'with no copy found'], [count('failed'), 'failed'],
-  ].filter(([n]) => n > 0).map(([n, label]) => `${n} ${label}`);
-  if (tally.length) parts.push(`Queue: ${tally.join(', ')}.`);
-  if (view?.source) parts.push(`Copies come from ${view.source}.`);
-  if (view) parts.push(`${view.why}`);
-  // Soulseek's state matters only while Soulseek is one of the sources, and with another source
-  // beside it an outage just means the others are asked without it. With Mornye on, it
-  // takes Soulseek's turn meanwhile, so nothing waits.
-  const plan = view?.plan || ['Soulseek'];
-  const spotiflac = /Mornye/.test(view?.source || '');
-  const others = plan.filter(source => source !== 'Soulseek').concat(spotiflac ? ['Mornye'] : []);
+    [count('working'), 'running', 'state'], [count('queued'), 'waiting', 'state'],
+    [count('waiting'), 'waiting for Soulseek', 'warn'], [count('upgraded'), 'upgraded', 'good'],
+    [count('notFound'), 'with no copy found', 'warn'], [count('failed'), 'failed', 'failed'],
+  ].filter(([n]) => n > 0);
+  const queue = document.getElementById('lossy-queue');
+  if (queue) {
+    queue.hidden = !tally.length;
+    queue.innerHTML = tally.map(([n, label, tone]) => `<span class="dl-badge ${tone}">${esc(`${lossyNum(n)} ${label}`)}</span>`).join('');
+  }
+  const from = [];
+  if (view?.source) from.push(`Copies come from ${view.source}.`);
+  if (view?.why) from.push(view.why);
+  // Soulseek's state matters only while Soulseek is one of the sources, and with Lidarr beside
+  // it an outage just means Lidarr is asked alone.
+  const plan = Array.isArray(view?.plan) ? view.plan : ['Soulseek'];
   if (view?.soulseek?.warning && plan.includes('Soulseek'))
-    parts.push(others.length ? `${view.soulseek.detail} ${others.join(' and ')} ${others.length > 1 ? 'are' : 'is'} asked without it until it is back.` : view.soulseek.detail);
-  document.getElementById('lossy-status').textContent = parts.join(' ');
+    from.push(plan.includes('Lidarr') ? `${view.soulseek.detail} Lidarr is asked alone until it is back.` : view.soulseek.detail);
+  const sourceLine = document.getElementById('lossy-source');
+  if (sourceLine) {
+    sourceLine.textContent = from.join(' ');
+    sourceLine.hidden = !from.length;
+  }
 
   const closed = lossyGateClosed();
   const gate = document.getElementById('lossy-gate');
   gate.hidden = !closed;
   if (closed) {
-    gate.innerHTML = `${esc(closed)} <button type="button" class="link-btn" id="lossy-open-actions">Open Library actions</button>`;
-    document.getElementById('lossy-open-actions')?.addEventListener('click', () => openTab('libraryactions'));
+    const fixTabs = !lossy.viewError && Array.isArray(view?.gate?.fixTabs) ? view.gate.fixTabs : [];
+    const fixes = fixTabs.filter(fix => fix?.tab && fix?.label)
+      .map(fix => ` <button type="button" class="link-button" data-open-tab="${esc(fix.tab)}">${esc(fix.label)}</button>`);
+    gate.innerHTML = `${esc(closed)}${fixes.join('')}`;
   }
 
   const shownLine = document.getElementById('lossy-shown');
@@ -8273,8 +11368,13 @@ function renderLossy() {
     });
   }
 
+  syncLossyFilterFold();
+
+  // A song that started meanwhile is no longer something to pick.
+  for (const row of lossy.rows) if (isOpenJob(row.job)) lossy.picked.delete(row.id);
+
   if (!lossy.rows.length) {
-    list.innerHTML = stateBlock('empty', 'Every song in your library is lossless.');
+    list.innerHTML = stateBlock('empty', 'Every song in your library is already FLAC or another full-quality format.');
   } else if (!visible.length) {
     list.innerHTML = stateBlock('empty', 'No song matches these filters.');
   } else {
@@ -8309,13 +11409,10 @@ function renderLossy() {
     document.getElementById('lossy-more')?.addEventListener('click', () => { lossy.shown += LOSSY_PAGE; renderLossy(); });
   }
 
-  // A song that started meanwhile is no longer something to pick.
-  for (const row of lossy.rows) if (isOpenJob(row.job)) lossy.picked.delete(row.id);
   const n = lossy.picked.size;
 
-  // The box in the header is this page's rows; Select is the first songs the filters show,
-  // drawn or not, that are not already running or picked, as many as one press still takes.
-  const pickable = visible.filter(row => !isOpenJob(row.job));
+  // The box in the header is this page's rows; the select button takes the songs the filters
+  // show, drawn or not, that are not running or picked yet, as many as one press still takes.
   const onPage = visible.slice(0, lossy.shown).filter(row => !isOpenJob(row.job));
   const pickedOnPage = onPage.filter(row => lossy.picked.has(row.id)).length;
   const all = document.getElementById('lossy-pick-all');
@@ -8324,16 +11421,10 @@ function renderLossy() {
     all.indeterminate = pickedOnPage > 0 && pickedOnPage < onPage.length;
     all.disabled = onPage.length === 0;
   }
-  const unpicked = pickable.filter(row => !lossy.picked.has(row.id)).length;
-  const offer = Math.min(unpicked, lossyRoom());
-  const amount = document.getElementById('lossy-amount');
-  amount.max = String(Math.max(1, offer));
-  amount.placeholder = String(offer);
-  document.getElementById('lossy-of').textContent = n
-    ? `of the ${lossySongs(unpicked)} shown and not picked yet`
-    : `of the ${lossySongs(unpicked)} shown`;
-  document.getElementById('lossy-amount-group').hidden = offer === 0;
-  document.getElementById('lossy-all').disabled = offer === 0;
+  const offer = lossyOffer(visible);
+  const select = document.getElementById('lossy-all');
+  select.hidden = offer.n === 0;
+  select.textContent = lossySelectWords(offer.n, offer.all);
   document.getElementById('lossy-none').hidden = n === 0;
   document.getElementById('lossy-count').textContent = n ? `${lossySongs(n)} picked` : 'Nothing picked';
   // What pressing Find does with these picks: how many go, how many run at once, and how many
@@ -8409,17 +11500,10 @@ for (const id of lossyFilterIds) {
   input?.addEventListener(id === 'lossy-q' ? 'input' : 'change', () => { lossy.shown = LOSSY_PAGE; renderLossy(); });
 }
 document.getElementById('lossy-refresh')?.addEventListener('click', () => loadLossy(true));
-// The first songs the filters show, drawn or not, as many as asked (all that fit when blank).
+// The select button: what the filters show, drawn or not, as many as one press still takes.
 document.getElementById('lossy-all')?.addEventListener('click', () => {
-  const candidates = lossyVisible().filter(row => !isOpenJob(row.job) && !lossy.picked.has(row.id));
-  const asked = Math.floor(Number(document.getElementById('lossy-amount').value));
-  const wanted = asked > 0 ? asked : candidates.length;
-  lossyPick(candidates.slice(0, wanted));
-  document.getElementById('lossy-amount').value = '';
+  lossySelectMatching();
   renderLossy();
-});
-document.getElementById('lossy-amount')?.addEventListener('keydown', event => {
-  if (event.key === 'Enter') { event.preventDefault(); document.getElementById('lossy-all').click(); }
 });
 document.getElementById('lossy-none')?.addEventListener('click', () => { lossy.picked.clear(); lossy.note = ''; renderLossy(); });
 
@@ -8428,18 +11512,25 @@ document.getElementById('lossy-go')?.addEventListener('click', async () => {
   if (!songs.length) return;
   const n = songs.length;
   const pace = typeof lossy.view?.parallel === 'number' ? ` ${lossyNum(lossy.view.parallel)} run at a time; the rest wait their turn.` : '';
-  if (!(await askConfirm(`Find higher quality for ${lossySongs(n)}?`, `Octo looks for a lossless copy of each on ${lossy.view?.source ?? 'the upgrade source'}.${pace} Each original is kept in quarantine until its replacement passes the checks.`, 'Find higher quality'))) return;
-  const response = await lossyFetch('/api/admin/upgrades', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      songs: songs.map(row => ({
-        navidromeId: row.id, title: row.title, artist: row.artist, album: row.album, suffix: row.suffix, attemptKey: row.attemptKey,
-      })),
-    }),
-  });
+  if (!(await askConfirm(`Find higher quality for ${lossySongs(n)}?`, `Octo looks for a FLAC copy of each on ${lossy.view?.source ?? 'the upgrade source'}.${pace} Each original stays in Octo's trash until its replacement passes the checks.`, 'Find higher quality'))) return;
+  const failed = 'Octo could not queue these songs. Try again.';
+  let response;
+  try {
+    response = await lossyFetch('/api/admin/upgrades', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        songs: songs.map(row => ({
+          navidromeId: row.id, title: row.title, artist: row.artist, album: row.album, suffix: row.suffix, attemptKey: row.attemptKey,
+        })),
+      }),
+    });
+    if (!response.ok) throw await failure(response, failed);
+  } catch (error) {
+    toast(failureWords(error, failed), 'error');
+    return;
+  }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { toast(body.error || `HTTP ${response.status}`, 'error'); return; }
   toast(`Looking for higher quality for ${lossySongs(body.queued)}.${body.refused ? ` ${body.refused}` : ''}`);
   lossy.picked.clear();
   lossy.note = '';
@@ -8449,19 +11540,32 @@ document.getElementById('lossy-go')?.addEventListener('click', async () => {
 document.getElementById('lossy-cancel')?.addEventListener('click', async () => {
   const ids = (lossy.view?.jobs || []).filter(job => ['queued', 'waiting'].includes(job.state)).map(job => job.id);
   if (!ids.length) return;
-  const response = await lossyFetch('/api/admin/upgrades/cancel', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
-  });
+  const failed = 'Octo could not take these songs back. Try again.';
+  let response;
+  try {
+    response = await lossyFetch('/api/admin/upgrades/cancel', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
+    });
+    if (!response.ok) throw await failure(response, failed);
+  } catch (error) {
+    toast(failureWords(error, failed), 'error');
+    return;
+  }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { toast(body.error || `HTTP ${response.status}`, 'error'); return; }
   toast(`Took back ${body.cancelled} ${body.cancelled === 1 ? 'song' : 'songs'}.`);
   for (const row of lossy.rows) if (ids.includes(row.id)) row.job = null;
   await loadUpgrades();
 });
 
 document.getElementById('lossy-clear')?.addEventListener('click', async () => {
-  const response = await lossyFetch('/api/admin/upgrades/clear', { method: 'POST' });
-  if (!response.ok) { toast(`HTTP ${response.status}`, 'error'); return; }
+  const failed = 'Octo could not clear the finished songs. Try again.';
+  try {
+    const response = await lossyFetch('/api/admin/upgrades/clear', { method: 'POST' });
+    if (!response.ok) throw await failure(response, failed);
+  } catch (error) {
+    toast(failureWords(error, failed), 'error');
+    return;
+  }
   for (const row of lossy.rows) if (row.job && !isOpenJob(row.job)) row.job = null;
   await loadUpgrades();
 });
@@ -8582,9 +11686,10 @@ function updateRunActive(info = updateInfo) {
   return !!info && (info.pending || (!!info.run && UPDATE_RUNNING.includes(info.run.state)));
 }
 
-// Update now needs a helper on the host, and not one from 2026.10.05 or earlier.
+// Update now needs a helper on the host, and not one from 2026.10.05 or earlier. Octo run from
+// a release's Linux files is never updated by one.
 function updateHelperReady(info = updateInfo) {
-  return !!info?.helper?.installed && !info.helper.outdated;
+  return !!info?.helper?.installed && !info.helper.outdated && info.install !== 'native';
 }
 
 // Opens About with the update card in view and the keyboard on it, from any page,
@@ -8606,6 +11711,61 @@ document.getElementById('update-card')?.addEventListener('animationend', event =
   if (event.target === event.currentTarget) event.currentTarget.classList.remove('is-pointed');
 });
 
+// A long path breaks once, at the slash nearest its middle, so neither part is a stub.
+function pathParts(word) {
+  const cuts = [...word.matchAll(/[^/]\/(?=[^/])/g)].map(m => m.index + 2);
+  if (!cuts.length) return [word];
+  const mid = word.length / 2;
+  const at = cuts.reduce((best, cut) => (Math.abs(cut - mid) < Math.abs(best - mid) ? cut : best));
+  return [word.slice(0, at), word.slice(at)];
+}
+
+// Code words break only at a space, or after a slash inside a long path; a short command stays whole.
+function codeBreaks(text) {
+  const html = escapeHtml(text);
+  if (html.length <= 24) return `<span class="nobr">${html}</span>`;
+  return html.split(' ').map(word => (word.length > 24 ? pathParts(word) : [word])
+    .map(part => `<span class="nobr">${part}</span>`).join('<wbr>')).join(' ');
+}
+
+// The update card's words for Octo run from a release's Linux files: where it runs and the steps
+// (download this CPU's files, check SHA256SUMS, replace the files, add the memory drop-in, restart
+// the units), as escaped HTML, the same steps as one command, and what stays.
+function nativeUpdateSteps(native, latest) {
+  const tag = escapeHtml(latest?.tag || 'the new release');
+  const code = text => `<code>${codeBreaks(text)}</code>`;
+  if (!native.command) {
+    return {
+      where: `This Octo runs without Docker, from ${code(native.dir)}. Releases carry no build for its CPU (${escapeHtml(native.cpu)}), so update it the way you built it.`,
+      items: [],
+      command: null,
+      fine: '',
+    };
+  }
+  const [octoFile, shimFile, sums] = native.files;
+  const cpu = { amd64: 'x86-64', arm64: 'ARM64' }[native.arch] || native.arch;
+  const release = latest?.url
+    ? `<a href="${escapeHtml(latest.url)}" target="_blank" rel="noopener">the release</a>`
+    : 'the release';
+  return {
+    where: `This Octo runs without Docker, from ${code(native.dir)}. To update it to ${tag}, as root on this server:`,
+    items: [
+      `From ${release}, download ${code(octoFile)} (Octo for this ${escapeHtml(cpu)} server), ${code(shimFile)} and ${code(sums)}.`,
+      `Check them: ${code(`sha256sum -c --ignore-missing ${sums}`)}.`,
+      `Replace ${code(native.dir)} with the new Octo folder (the old one stays as ${code(`${native.dir}.previous`)}), and the shim's Python files and ${code('requirements.txt')} in ${code(native.shimDir)}, then install its requirements again.`,
+      `Add Octo's memory setting, so memory it frees goes back to the system: the small systemd file ${code('/etc/systemd/system/octo.service.d/memory.conf')}, then ${code('systemctl daemon-reload')}.`,
+      `Restart both: ${code('systemctl restart octo-yt-dlp-shim octo')}.`,
+    ],
+    command: native.command,
+    fine: `${native.keeps ? `Settings and everything Octo keeps in ${code(native.keeps)} stay as they are. ` : ''}The commands use the README's shim folder, ${code(native.shimDir)}; change it in them if yours is elsewhere.`,
+  };
+}
+
+function setUpdateDot(state) {
+  const dot = document.getElementById('update-dot');
+  if (dot) dot.className = `status-dot ${state}`;
+}
+
 function renderUpdate() {
   const info = updateInfo;
   if (!info) return;
@@ -8616,34 +11776,50 @@ function renderUpdate() {
   const run = info.run;
   const ours = !!run && !!updateRequestId && run.id === updateRequestId;
 
+  // The last check's failure in words a person can act on, or '' when it worked.
+  const checkProblem = info.error ? serverWords(info, "Couldn't check for updates. Try again in a moment.") : ''; // error-words: a presence test; the words come from serverWords
   let line;
-  if (!info.enabled) line = 'Looking for new releases is off.';
+  if (!info.enabled && !info.askedByHand) line = 'Automatic checks are off. Check for updates looks once.';
   else if (active) line = `Updating to ${run?.tag || latest?.tag || 'the newest release'}…`;
   else if (info.updateAvailable) {
-    const behind = info.newer.length > 1 ? ` That is ${info.newer.length} releases ahead.` : '';
-    line = `Octo ${latest.tag} is out. You run ${info.running}.${behind}`;
+    // The version this server runs is the panel's heading, so the line names only the new one.
+    const behind = info.newer.length > 1 ? `, ${info.newer.length} releases newer than yours` : '';
+    line = `Octo ${latest.tag} is out${behind}.`;
   } else if (latest) {
     const checked = info.checkedUtc ? `, checked ${relTime(info.checkedUtc)}` : '';
     line = info.standing === 'ahead'
       ? `Up to date: this build is newer than the newest release, ${latest.tag}${checked}.`
       : info.standing === 'current' ? `Up to date${checked}.`
         : `The newest release is ${latest.tag}${checked}. This build names no release, so Octo cannot compare.`;
-  } else line = info.error ? '' : 'Not checked yet.';
-  if (info.enabled && info.error) line = `${line} ${info.error}`.trim();
+  } else line = checkProblem ? '' : 'Not checked yet.';
+  if (checkProblem && (info.enabled || info.askedByHand)) line = `${line} ${checkProblem}`.trim();
+  // With checks off the line says what Check for updates found, then that checks are off.
+  if (!info.enabled && info.askedByHand) line = `${line} Automatic checks are off.`.trim();
   byId('update-line').textContent = line;
+  // The dot beside it: green when current, the accent when a release waits, amber when the check
+  // failed, a pulse while updating, and hollow when checks are off and nobody has checked by hand,
+  // or nothing is known yet.
+  setUpdateDot(!info.enabled && !info.askedByHand ? 'off'
+    : active ? 'pending'
+      : info.updateAvailable ? 'new'
+        : checkProblem ? 'warn'
+          : latest && (info.standing === 'current' || info.standing === 'ahead') ? 'ok' : 'off');
 
   // A helper from 2026.10.05 or earlier would restart the same Octo and call it an update, so it
   // gets reinstalled first. An update reinstalls it as its last step; this shows when that failed.
   const helperOld = !!helper && !!info.helper?.outdated;
+  // Octo run from a release's Linux files has no helper: its owner replaces the files.
+  const native = info.install === 'native' ? info.native : null;
   byId('update-now').hidden = !(info.updateAvailable && updateHelperReady(info) && !active);
   const old = byId('update-helper-old');
-  old.hidden = !helperOld || active;
+  old.hidden = !helperOld || active || !!native;
   if (!old.hidden) {
     byId('update-helper-old-where').textContent = info.helper?.dir ? `in ${info.helper.dir}` : 'in your Octo folder';
-    byId('update-reinstall-command').textContent = info.reinstallCommand || 'scripts/updater/install-updater.sh';
+    byId('update-reinstall-command').innerHTML = codeBreaks(info.reinstallCommand || 'scripts/updater/install-updater.sh');
   }
   byId('update-notes').hidden = !latest;
-  byId('update-check').hidden = !info.enabled;
+  // Check for updates works with automatic checks off too: it looks once.
+  byId('update-check').hidden = active;
   byId('update-check').disabled = active;
 
   // The steps, while a run is under way or just after one this page started.
@@ -8677,8 +11853,30 @@ function renderUpdate() {
   // The command, when there is no helper or it did not answer.
   const manual = byId('update-manual');
   const unanswered = !!info.unanswered && info.unanswered === updateRequestId;
-  manual.hidden = !(info.updateAvailable && !active && (!helper || unanswered || helperOld));
-  if (!manual.hidden) {
+  manual.hidden = !(info.updateAvailable && !active && (native || !helper || unanswered || helperOld));
+  const command = byId('update-command');
+  if (!manual.hidden && native) {
+    const steps = nativeUpdateSteps(native, latest);
+    byId('update-manual-where').innerHTML = steps.where;
+    const list = byId('update-native-steps');
+    list.innerHTML = steps.items.map(item => `<li>${item}</li>`).join('');
+    list.hidden = !steps.items.length;
+    byId('update-native-all').hidden = !steps.command;
+    byId('update-command-row').hidden = !steps.command;
+    command.textContent = steps.command || '';
+    command.classList.add('is-script');
+    requestAnimationFrame(() => updateCommandFade(command));
+    byId('update-image-line').hidden = true;
+    byId('update-helper-hint').hidden = true;
+    const fine = byId('update-native-fine');
+    fine.innerHTML = steps.fine;
+    fine.hidden = !steps.fine;
+  } else if (!manual.hidden) {
+    byId('update-native-steps').hidden = true;
+    byId('update-native-all').hidden = true;
+    byId('update-native-fine').hidden = true;
+    byId('update-command-row').hidden = false;
+    command.classList.remove('is-script');
     const where = info.helper?.dir ? `in ${info.helper.dir}` : 'in your Octo folder';
     const image = info.helper?.mode === 'image';
     byId('update-manual-where').textContent = unanswered
@@ -8686,9 +11884,9 @@ function renderUpdate() {
       : helperOld ? `Or update by hand: run this ${where}:`
         : image ? `To update, set OCTO_IMAGE_TAG=latest in .env if it is not set, then run this ${where}:`
           : `To update, run this ${where}:`;
-    byId('update-command').textContent = image ? info.imageCommand : info.command;
+    command.innerHTML = codeBreaks(image ? info.imageCommand : info.command);
     byId('update-image-line').hidden = image;
-    byId('update-image-command').textContent = info.imageCommand;
+    byId('update-image-command').innerHTML = codeBreaks(info.imageCommand);
     byId('update-helper-hint').hidden = !!helper;
   }
 
@@ -8717,10 +11915,13 @@ async function loadUpdate({ check = false } = {}) {
     const response = check
       ? await api('/api/admin/update/check', { method: 'POST' })
       : await api('/api/admin/update', { cache: 'no-store' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'update');
     updateInfo = await response.json();
   } catch {
-    if (!updateInfo) document.getElementById('update-line').textContent = "Couldn't ask Octo about new releases.";
+    if (!updateInfo) {
+      document.getElementById('update-line').textContent = "Couldn't ask Octo about new releases.";
+      setUpdateDot('warn');
+    }
     return;
   }
   updatePageRunning ??= updateInfo.running;
@@ -8761,7 +11962,7 @@ async function pollUpdateNow() {
   updatePollBusy = true;
   try {
     const response = await api('/api/admin/update', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'update');
     updateInfo = await response.json();
     updateOutageSince = null;
   } catch {
@@ -8771,6 +11972,7 @@ async function pollUpdateNow() {
       updatePollTimer = null;
       updateOutageSince = null;
       document.getElementById('update-line').textContent = 'Octo has not come back after the update. "docker compose logs octo" on the host says why.';
+      setUpdateDot('bad');
       return;
     }
     renderUpdate();
@@ -8818,13 +12020,21 @@ async function startUpdate() {
   if (!(await askConfirm(`Update to ${tag}?`,
     `Octo fetches ${tag}, builds it, and restarts. Playback through Octo stops for a minute or two. If the build fails, nothing changes.${unsavedNote}`,
     'Update now'))) return;
-  const response = await api('/api/admin/update', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tag }),
-  });
+  let response;
+  try {
+    response = await api('/api/admin/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tag }),
+    });
+    if (!response.ok) throw await failure(response, 'Octo could not start the update. Try again.');
+  } catch (error) {
+    const words = failureWords(error, 'Octo could not start the update. Try again.');
+    if (words) toast(words, 'error');
+    await loadUpdate();
+    return;
+  }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { toast(body.error || `HTTP ${response.status}`, 'error'); await loadUpdate(); return; }
   updateRequestId = body.id;
   updateInfo = { ...updateInfo, pending: true, pendingId: body.id };
   renderUpdate();
@@ -8883,6 +12093,27 @@ function renderSlskdOpen() {
   if (open) open.href = slskdWebUrl();
 }
 
+// Smallest file is typed in megabytes while the setting stays in bytes. Only typing in the
+// megabytes box writes the bytes field, so showing 4.8 for 5,000,000 bytes never changes them.
+const mbFromBytes = bytes => String(Math.round(bytes / 104857.6) / 10);
+const bytesFromMb = text => {
+  if (String(text ?? '').trim() === '') return '';
+  const mb = Number(text);
+  return Number.isFinite(mb) && mb >= 0 ? String(Math.round(mb * 1048576)) : '';
+};
+
+function syncMinSizeMb() {
+  const bytes = document.querySelector('[name="Soulseek.MinFileSizeBytes"]');
+  const mb = document.getElementById('f-slskd-minsize-mb');
+  if (!bytes || !mb) return;
+  mb.value = bytes.value === '' ? '' : mbFromBytes(Number(bytes.value));
+}
+
+document.getElementById('f-slskd-minsize-mb')?.addEventListener('input', event => {
+  const bytes = document.querySelector('[name="Soulseek.MinFileSizeBytes"]');
+  if (bytes) bytes.value = bytesFromMb(event.currentTarget.value);
+});
+
 const shareSize = bytes => {
   const units = ['bytes', 'KB', 'MB', 'GB', 'TB'];
   let value = bytes, unit = 0;
@@ -8903,12 +12134,40 @@ function sharePortText(port) {
   switch (port?.state) {
     case 'Open': return `${number}, open: other people can connect${when}`;
     case 'Closed': return `${number}, closed: other people cannot connect${when}`;
-    case 'Off': return `${number}, not tested (the test is off below)`;
+    case 'Off': return `${number}, not tested (the port check is off)`;
     default: return `${number}, ${port?.error ? `not known. ${port.error}` : 'not tested yet'}`;
   }
 }
 
 let shareScanTimer = null;
+
+// Switches a control in the Sharing card off or on from what Soulseek reported. A hold from Use
+// Soulseek belongs to the dependents code, so a held control is never switched back on here.
+function shareControlOff(el, off) {
+  if (!el) return;
+  if (!off && el.closest('.is-held')) return;
+  el.toggleAttribute('disabled', !!off);
+}
+
+// Says Octo cannot reach Soulseek, with Connection as a link to the address field. While Use
+// Soulseek is off in the saved settings, "cannot reach" only means it is off, which the held line
+// of the Sharing card already says, so nothing is drawn.
+function showShareUnreachable(line) {
+  if (currentSettings?.Soulseek?.Enabled === false) {
+    line.textContent = '';
+    return;
+  }
+  const link = document.createElement('button');
+  link.type = 'button';
+  link.className = 'link-button';
+  link.textContent = 'Connection';
+  link.addEventListener('click', () => {
+    const field = document.getElementById('f-slskd-url');
+    field?.scrollIntoView({ block: 'center' });
+    field?.focus();
+  });
+  line.replaceChildren("Octo can't reach Soulseek. Test the address and sign-in under ", link, '.');
+}
 
 function renderSharing(report) {
   const line = document.getElementById('share-line');
@@ -8919,19 +12178,19 @@ function renderSharing(report) {
   const shared = (report.folders || []).filter(folder => !folder.excluded);
   const choice = report.switch || {};
   const toggle = document.getElementById('share-switch');
-  if (toggle && !toggle.dataset.busy) {
+  if (toggle && !inlineBusy('share')) {
     toggle.checked = !!choice.on;
-    toggle.disabled = !report.reachable;
+    shareControlOff(toggle, !report.reachable);
   }
-  const outside = choice.control === 'Outside' ? ' slskd\'s shares are set outside Octo, so the switch above stands aside.' : '';
-  if (!report.reachable) line.textContent = 'Octo cannot reach slskd right now.';
+  const outside = choice.control === 'Outside' ? " Your shared folders are set outside Octo, in slskd.yml, so the switch above stands aside." : '';
+  if (!report.reachable) showShareUnreachable(line);
   else if (shared.length === 0 && !choice.on && choice.control !== 'Outside')
     line.textContent = 'Sharing is off, so nothing in your library is shared. Many people on Soulseek send files more readily to someone who shares, so turning it on can help your own downloads.';
   else if (shared.length === 0) line.textContent = `You share nothing yet.${outside}`;
   else {
     let text = report.files == null ? 'Sharing.'
       : `Sharing ${sharePlural(report.files, 'file')} in ${sharePlural(report.directories ?? 0, 'folder')}.`;
-    if (report.scanning) text += ` slskd is looking through your folders now${report.scanProgress != null ? ` (${Math.round(report.scanProgress * 100)}%)` : ''}.`;
+    if (report.scanning) text += ` Soulseek is reading your folders now${report.scanProgress != null ? ` (${Math.round(report.scanProgress * 100)}%)` : ''}.`;
     if (report.networkFiles != null && report.files != null && report.networkFiles !== report.files && !report.scanning)
       text += ` Soulseek has ${sharePlural(report.networkFiles, 'file')} on record for you.`;
     line.textContent = text + outside;
@@ -8949,12 +12208,12 @@ function renderSharing(report) {
       ? `${sharePlural(up.files, 'file')}, ${shareSize(up.bytes)}, to ${sharePlural(up.people, 'person', 'people')}${up.failed ? `; ${up.failed.toLocaleString()} failed` : ''}`
       : `nothing downloaded from you${up.failed ? `; ${up.failed.toLocaleString()} failed` : ''}`]);
     if (up.lastUploadAt) rows.push(['Last upload', new Date(up.lastUploadAt).toLocaleString()]);
-    const slots = report.uploadSlots != null ? `${report.uploadSlots.toLocaleString()} at a time` : 'slskd did not say';
+    const slots = report.uploadSlots != null ? `${report.uploadSlots.toLocaleString()} at a time` : 'not known';
     const speed = report.uploadSpeedLimitKiB != null ? `${report.uploadSpeedLimitKiB.toLocaleString()} KiB/s in all` : 'no speed limit';
     rows.push(['Upload limits', `${slots}, ${speed}`]);
     rows.push(['Rescans', report.rescanMinutes
       ? `every ${shareEvery(report.rescanMinutes)}`
-      : 'when slskd starts, or when you press Rescan']);
+      : 'when Soulseek starts, or when you press Rescan']);
     rows.push(['Listening port', sharePortText(report.port)]);
   }
   facts.innerHTML = rows.map(([term, value]) => `<div><dt>${esc(term)}</dt><dd>${esc(value)}</dd></div>`).join('');
@@ -8964,14 +12223,16 @@ function renderSharing(report) {
   warnings.innerHTML = list.map(warning => `<div class="notice notice-warn" role="status">${esc(warning.text)}</div>`).join('');
   warnings.hidden = list.length === 0;
 
-  document.getElementById('share-rescan').disabled = !report.reachable || shared.length === 0 || report.scanning;
+  shareControlOff(document.getElementById('share-rescan'), !report.reachable || shared.length === 0 || report.scanning);
 
   // While slskd looks through the folders, look again every few seconds until the count settles.
   clearTimeout(shareScanTimer);
   if (report.scanning && document.querySelector('[data-pane="soulseek"].active'))
     shareScanTimer = setTimeout(() => loadSharing(), 4000);
-  document.getElementById('share-test-port').disabled = !report.reachable || report.port?.state === 'Off' || report.listenPort == null;
+  shareControlOff(document.getElementById('share-test-port'), !report.reachable || report.port?.state === 'Off' || report.listenPort == null);
 }
+
+const SHARING_CHECK_FAILED = "Couldn't check sharing. Try again in a moment.";
 
 async function loadSharing({ testPort = false } = {}) {
   const line = document.getElementById('share-line');
@@ -8980,42 +12241,70 @@ async function loadSharing({ testPort = false } = {}) {
     const r = testPort
       ? await api('/api/admin/soulseek/sharing/test-port', { method: 'POST' })
       : await api('/api/admin/soulseek/sharing', { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, SHARING_CHECK_FAILED);
     const report = await r.json();
     renderSharing(report);
     return report;
   } catch (e) {
-    line.textContent = `Octo did not answer: ${e.message}`;
+    line.textContent = failureWords(e, SHARING_CHECK_FAILED);
     return null;
   }
 }
 
 document.getElementById('share-refresh')?.addEventListener('click', () => loadSharing());
-document.getElementById('share-switch')?.addEventListener('change', async event => {
+const SHARE_SAVE_FAILED = 'Not saved. Try again in a moment.';
+
+// The share switch saves as soon as it changes, one run at a time under the key `share`: the
+// run sends the state the person ended on, and a refusal puts the switch back.
+document.getElementById('share-switch')?.addEventListener('change', event => {
   const toggle = event.currentTarget;
-  const on = toggle.checked;
-  toggle.dataset.busy = '1';
-  toggle.disabled = true;
-  note(document.getElementById('share-line'), on ? 'Turning sharing on…' : 'Turning sharing off…', 'busy');
-  try {
-    const r = await api('/api/admin/soulseek/sharing/share', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ on }),
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-    delete toggle.dataset.busy;
-    renderSharing(body);
-    const problem = body.switch?.problem;
-    if (problem) note(document.getElementById('share-line'), 'Saved, but slskd did not take it. See the note below.', 'error');
-    else note(document.getElementById('share-line'), on ? 'Sharing is on. slskd is looking through your library.' : 'Sharing is off. Nothing is shared.', 'ok');
-  } catch (e) {
-    delete toggle.dataset.busy;
-    toggle.checked = !on;
-    toggle.disabled = false;
-    note(document.getElementById('share-line'), e.message || 'Octo did not answer.', 'error');
-  }
+  const want = toggle.checked;
+  const line = document.getElementById('share-line');
+  note(line, want ? 'Turning sharing on…' : 'Turning sharing off…', 'busy');
+  saveInline('share', {
+    was: !want,
+    want,
+    row: toggle.closest('.set-row'),
+    save: async state => {
+      const r = await api('/api/admin/soulseek/sharing/share', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ on: state }),
+      });
+      if (!r.ok) throw await failure(r, SHARE_SAVE_FAILED);
+      const body = await r.json().catch(() => ({}));
+      renderSharing(body);
+      if (body.switch?.problem) note(line, "Saved, but Soulseek didn't take it. See the note below.", 'error');
+      else note(line, state ? 'Sharing is on. Soulseek is reading your library.' : 'Sharing is off. Nothing is shared.', 'ok');
+    },
+    restore: state => {
+      toggle.checked = state;
+      note(line, '');
+    },
+  });
+});
+
+// The port check saves as soon as it changes, under the key `port-check`, and the sharing report
+// is read again once a save went through, so its port line follows the switch.
+document.getElementById('f-port-check')?.addEventListener('change', event => {
+  const box = event.currentTarget;
+  const want = box.checked;
+  saveInline('port-check', {
+    was: !want,
+    want,
+    row: box.closest('.set-row'),
+    save: async state => {
+      const r = await api('/api/admin/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ Soulseek: { CheckListenPort: state } }),
+      });
+      if (!r.ok) throw await failure(r, SHARE_SAVE_FAILED);
+      if (currentSettings) currentSettings.Soulseek = { ...(currentSettings.Soulseek || {}), CheckListenPort: state };
+    },
+    restore: state => { box.checked = state; },
+    after: loadSharing,
+  });
 });
 document.getElementById('share-test-port')?.addEventListener('click', async event => {
   const button = event.currentTarget;
@@ -9023,7 +12312,7 @@ document.getElementById('share-test-port')?.addEventListener('click', async even
   note(button, 'Asking Soulseek\'s port test…', 'busy');
   const report = await loadSharing({ testPort: true });
   const state = report?.port?.state;
-  if (state === 'Open') note(button, 'Open. Other people can connect to slskd.', 'ok');
+  if (state === 'Open') note(button, 'Open. Other people can connect to you.', 'ok');
   else if (state === 'Closed') note(button, 'Closed. See the note below.', 'error');
   else note(button, report?.port?.error || 'No answer from the port test.', 'info');
 });
@@ -9031,9 +12320,9 @@ document.getElementById('share-rescan')?.addEventListener('click', async event =
   const button = event.currentTarget;
   button.disabled = true;
   const r = await api('/api/admin/soulseek/sharing/rescan', { method: 'POST' }).catch(() => null);
-  const body = await r?.json().catch(() => ({}));
-  if (r?.ok) note(button, 'slskd is looking through your shared folders. A big library takes a while.', 'ok');
-  else note(button, body?.error || 'Octo did not answer.', 'error');
+  const body = r ? await r.json().catch(() => ({})) : {};
+  if (r?.ok) note(button, 'Soulseek is reading your shared folders. A big library takes a while.', 'ok');
+  else note(button, serverWords(body, "Couldn't start the rescan. Try again in a moment."), 'error');
   setTimeout(() => loadSharing(), 2000);
 });
 
@@ -9144,9 +12433,35 @@ async function impPost(path, body, anchor) {
     body: body instanceof FormData ? body : JSON.stringify(body ?? {}),
   });
   const answer = await response.json().catch(() => ({}));
-  const message = answer.message || answer.error || `HTTP ${response.status}`;
-  if (anchor) note(anchor, message, response.ok ? 'ok' : 'error');
-  return { ok: response.ok, answer };
+  const message = response.ok ? answer.message || '' : impRefusal(answer, "Couldn't reach Octo. Try again in a moment.");
+  if (anchor && message) note(anchor, message, response.ok ? 'ok' : 'error');
+  return { ok: response.ok, answer, message };
+}
+
+// An import route's refusal in words: its `message` (the import routes answer
+// `{ok: false, message}`), else its `error`, each only when it reads as a sentence, else
+// `fallback`.
+function impRefusal(answer, fallback) {
+  return peopleText(answer?.message) || serverWords(answer, fallback);
+}
+
+// The error for a refused import call, carrying the route's own words when they read as a
+// sentence.
+async function impFailure(response, fallback) {
+  const refused = await failure(response.clone(), fallback);
+  if (!refused.noAnswer) refused.message = impRefusal(await response.json().catch(() => null), refused.message);
+  return refused;
+}
+
+// The three switches on each list row, by the name in their `data-imp-<kind>` attribute and in
+// the address they post to.
+const IMP_SWITCH_KINDS = ['stream', 'playlist', 'fetch'];
+
+// The cell of one list's switch as the lists are drawn now, or null.
+function impSwitchCell(id, kind) {
+  const input = [...(impEl('imp-lists')?.querySelectorAll(`[data-imp-${kind}]`) ?? [])]
+    .find(found => found.getAttribute(`data-imp-${kind}`) === id);
+  return input?.closest('.imp-switch-cell') ?? null;
 }
 
 // Only TuneMyMusic's own https pages are opened from the guide.
@@ -9178,7 +12493,7 @@ async function loadImportServices() {
   const response = await impFetch('/api/admin/imports/services').catch(() => null);
   const body = await response?.json().catch(() => null);
   if (!response?.ok || !Array.isArray(body?.services)) {
-    impEl('imp-services').innerHTML = `<p class="set-info-d">${esc(body?.error || 'Octo could not list the services. Reload the page to try again.')}</p>`;
+    impEl('imp-services').innerHTML = `<p class="set-info-d">Octo couldn't list the services. Reload the page to try again.</p>`;
     return;
   }
   imp.services = body.services.filter(service => impExportUrl(service.exportUrl));
@@ -9339,7 +12654,7 @@ async function impUpload(file) {
     if (answer.status >= 200 && answer.status < 300 && answer.body.ok !== false) {
       await impFinished(answer.body, file.name);
     } else {
-      impShowResult({ error: answer.body.message || answer.body.error || `Octo answered HTTP ${answer.status}.` });
+      impShowResult({ error: impRefusal(answer.body, "Couldn't read that file. Try again in a moment.") });
     }
   } finally {
     imp.busy = false;
@@ -9405,7 +12720,7 @@ function impShowResult({ error = null, list = null, message = '', from = '' }) {
     </div>
     <span class="lossy-meter imp-result-meter" aria-hidden="true"><span style="width:${pct}%"></span></span>
     <div class="imp-result-actions">
-      ${list.streamWithoutDownloading ? `<span class="imp-result-note">${icon('i-check')}Streaming snapshot in Octo</span>`
+      ${list.streamWithoutDownloading ? `<span class="imp-result-note">${icon('i-check')}Streaming in Octo</span>`
         : `<button type="button" class="btn btn-primary" data-imp-result-stream="${esc(list.id)}">${icon('i-playlist')}<span>Stream without downloading</span></button>`}
       ${missing && !fetching ? `<button type="button" class="btn btn-primary" data-imp-result-fetch="${esc(list.id)}">${icon('i-tray-arrow-down')}<span>Get the ${missing.toLocaleString()} missing</span></button>` : ''}
       ${fetching ? `<span class="imp-result-note">${icon('i-check')}Getting the missing songs</span>` : ''}
@@ -9439,8 +12754,8 @@ impEl('imp-result')?.addEventListener('click', async event => {
   if (!button) return;
   const id = button.dataset.impResultFetch ?? button.dataset.impResultPlaylist ?? button.dataset.impResultStream;
   button.disabled = true;
-  const { ok, answer } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(id)}/${fetchBtn ? 'fetch' : streamBtn ? 'stream' : 'playlist'}`, { on: true }, null);
-  toast(answer.message || 'Done.', ok ? 'ok' : 'error');
+  const { ok, message } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(id)}/${fetchBtn ? 'fetch' : streamBtn ? 'stream' : 'playlist'}`, { on: true }, null);
+  toast(message || 'Done.', ok ? 'ok' : 'error');
   await loadImports();
   const list = imp.view?.lists?.find(l => l.id === id);
   if (list) impShowResult({ list, from: imp.resultFrom });
@@ -9455,16 +12770,18 @@ async function loadImports() {
   const forUser = imp.forUser;
   try {
     const response = await impFetch('/api/admin/imports');
-    const body = await response.json().catch(() => ({}));
+    const failed = response.ok ? null : await impFailure(response, "Couldn't load your lists. Try again in a moment.");
+    const body = failed ? null : await response.json().catch(() => ({}));
     // A pick changed while this was read: the newer read shows its own person.
     if (imp.forUser !== forUser) return;
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    if (failed) throw failed;
     imp.view = body.overview;
     imp.user = body.user;
     renderImports();
     if (imp.open) await loadImportDetail(imp.open, false);
   } catch (error) {
-    impEl('imp-lists').innerHTML = stateBlock('error', error.message);
+    const words = failureWords(error, "Couldn't load your lists. Try again in a moment.");
+    if (words) impEl('imp-lists').innerHTML = stateBlock('error', words);
   }
   // Live while something is moving and the page is open.
   const moving = imp.view && (imp.view.trickle?.queued > 0 || imp.view.trickle?.downloading > 0);
@@ -9499,6 +12816,9 @@ function renderImportLists() {
       : 'No lists yet. Pick where your music is now, above, to bring your first one.');
     return;
   }
+  // A row whose switch is saving stays as it is, so its switch, tick and reason are not drawn over.
+  const busy = [...holder.querySelectorAll('[data-imp-row]')]
+    .filter(row => IMP_SWITCH_KINDS.some(kind => inlineBusy(`import:${row.getAttribute('data-imp-row')}:${kind}`)));
   holder.innerHTML = `
     <div class="config-table">
       <div class="config-row config-row-head imp-row">
@@ -9517,14 +12837,14 @@ function renderImportLists() {
         const counts = [`${list.have} of ${total}`, list.missing ? `${list.missing} missing` : null,
           coming ? `${coming} coming` : null, list.notFound ? `${list.notFound} not found` : null].filter(Boolean).join(' · ');
         return `
-          <div class="config-row imp-row${imp.open === list.id ? ' picked' : ''}">
+          <div class="config-row imp-row${imp.open === list.id ? ' picked' : ''}" data-imp-row="${esc(list.id)}">
             <span class="key imp-list-name">${impLogo(list.source === 'file' ? 'file' : 'spotify', 'imp-logo-s')}<span class="imp-list-words">
               <button type="button" class="link-btn imp-name" data-imp-open="${esc(list.id)}">${esc(list.name)}</button>
               <span class="lossy-sub">${esc(sub)}</span>
               ${list.partial ? `<span class="lossy-detail">${esc(list.partial)}</span>` : ''}
               ${list.playlistNote ? `<span class="lossy-detail">${esc(list.playlistNote)}</span>` : ''}</span></span>
             <span><span class="lossy-sub">${esc(counts)}</span><span class="lossy-meter"><span style="width:${pct}%"></span></span></span>
-            <span class="imp-switch-cell"><span class="imp-cell-label">Stream without downloading</span><label class="switch" title="Show the saved snapshot in Octo, its missing songs streamed from YouTube. Does not queue downloads. Get missing songs is independent."><input type="checkbox" data-imp-stream="${esc(list.id)}" ${list.streamWithoutDownloading ? 'checked' : ''}
+            <span class="imp-switch-cell"><span class="imp-cell-label">Stream without downloading</span><label class="switch" title="Stream without downloading"><input type="checkbox" data-imp-stream="${esc(list.id)}" ${list.streamWithoutDownloading ? 'checked' : ''}
               aria-label="Stream ${esc(list.name)} in Octo without downloading" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
             <span class="imp-switch-cell"><span class="imp-cell-label">Keep as playlist</span><label class="switch" title="Keep as playlist"><input type="checkbox" data-imp-playlist="${esc(list.id)}" ${list.keepPlaylist ? 'checked' : ''}
               aria-label="Keep ${esc(list.name)} as a Navidrome playlist" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
@@ -9537,6 +12857,11 @@ function renderImportLists() {
           </div>`;
       }).join('')}
     </div>`;
+  for (const row of busy) {
+    const id = row.getAttribute('data-imp-row');
+    const drawn = [...holder.querySelectorAll('[data-imp-row]')].find(found => found.getAttribute('data-imp-row') === id);
+    drawn?.replaceWith(row);
+  }
 }
 
 async function loadImportDetail(id, scroll = true) {
@@ -9547,9 +12872,19 @@ async function loadImportDetail(id, scroll = true) {
     imp.picked.clear();
     box.innerHTML = stateBlock('loading', 'Reading the list…');
   }
-  const response = await impFetch(`/api/admin/imports/lists/${encodeURIComponent(id)}`);
+  let response;
+  try {
+    response = await impFetch(`/api/admin/imports/lists/${encodeURIComponent(id)}`);
+  } catch (error) {
+    const words = failureWords(error, "Couldn't open this list. Try again in a moment.");
+    if (words) box.innerHTML = stateBlock('error', words);
+    return;
+  }
+  if (!response.ok) {
+    box.innerHTML = stateBlock('error', (await impFailure(response, "Couldn't open this list. Try again in a moment.")).message);
+    return;
+  }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { box.innerHTML = stateBlock('error', body.error || `HTTP ${response.status}`); return; }
   imp.detail = body;
   renderImportDetail();
   renderImportLists();
@@ -9596,18 +12931,16 @@ function renderImportDetail() {
     </div>`;
 }
 
-// While songs wait or are fetched and the server checks them with Octo's own AcoustID key (at the
-// pace work nobody waits on goes), the card says a free key of the person's own checks them
-// faster, with where to get one. The words are the server's.
+// While songs wait or are fetched and the server checks them with Octo's own AcoustID application
+// key (at the pace work nobody waits on goes), the card says at what pace. The words are the
+// server's.
 function renderImportKeyLine(key, t) {
   const line = impEl('imp-acoustid-key');
   if (!line) return;
   const moving = (t?.queued ?? 0) > 0 || (t?.downloading ?? 0) > 0;
   const shown = Boolean(moving && key?.text);
   line.hidden = !shown;
-  line.innerHTML = shown
-    ? `${escapeHtml(key.text)}.${key.link ? ` <a href="${escapeHtml(key.link)}" target="_blank" rel="noopener">Get a free key</a>` : ''}`
-    : '';
+  line.innerHTML = shown ? `${escapeHtml(key.text)}.` : '';
 }
 
 function renderTrickle() {
@@ -9626,17 +12959,17 @@ function renderTrickle() {
   impEl('imp-trickle-title').textContent = t.label || words[t.state] || t.state;
   const parts = [];
   if (t.state === 'yielding') parts.push('Someone\'s own downloads come first; it goes on once they finish.');
-  if (t.state === 'waitingForSoulseek') parts.push('slskd is not logged in to Soulseek; it goes on once it is back.');
-  if (t.state === 'waitingForMornye') parts.push('Mornye is the only lossless source, and it is not answering or cannot download now (its card on the Mornye page says why); it goes on once it can.');
+  if (t.state === 'waitingForSoulseek') parts.push("Soulseek isn't logged in; it goes on once it is back.");
+  if (t.state === 'waitingForMornye') parts.push('Mornye is the only FLAC source, and it is not answering or cannot download now (its card on the Mornye page says why); it goes on once it can.');
   if (t.state === 'waitingForMornyeCheck') parts.push("Mornye could not pass its check and Soulseek cannot be used; it goes on when Mornye may try its check again, or once you pass it on the Mornye page.");
   if (t.state === 'waitingForMusicDatabase') parts.push('MusicBrainz is not answering; songs it has to check go on once it is back.');
-  if (t.state === 'off') parts.push('Songs an hour is 0, so nothing starts. Change it above.');
+  if (t.state === 'off') parts.push(impOffLine());
   else parts.push(`Up to ${t.perHour}\u00a0${t.perHour === 1 ? 'song' : 'songs'} an hour.`);
   if (t.state === 'running' && t.nextUtc && !t.downloading) parts.push(`Next song at ${impWhen(t.nextUtc)}.`);
   const tally = [[t.queued, 'waiting'], [t.downloading, 'fetching'], [t.done, 'fetched'], [t.notFound, 'not found'], [t.skipped, 'skipped']]
     .filter(([count]) => count > 0).map(([count, label]) => `${count}\u00a0${label}`);
   if (tally.length) parts.push(`${tally.join(', ')}.`);
-  impEl('imp-trickle-line').textContent = parts.join(' ');
+  impEl('imp-trickle-line').replaceChildren(...parts.flatMap((part, i) => (i ? [' ', part] : [part])));
   renderImportKeyLine(imp.view.acoustIdKey, t);
 
   const pause = impEl('imp-pause');
@@ -9670,6 +13003,26 @@ function renderTrickle() {
   impEl('imp-trickle-rows').innerHTML = sections.join('');
 }
 
+// The off line: Songs an hour is 0, with a button that opens Import settings at that field.
+function impOffLine() {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'link-button';
+  button.setAttribute('data-imp-open-settings', '');
+  button.textContent = 'Import settings';
+  const line = document.createElement('span');
+  line.append('Songs an hour is 0, so nothing starts. Change it in ', button, ' below.');
+  return line;
+}
+
+// "Import settings" in the off line opens the settings fold and puts the cursor in Songs an hour.
+impEl('imp-trickle-line')?.addEventListener('click', event => {
+  if (!event.target.closest('[data-imp-open-settings]')) return;
+  const fold = impEl('imp-settings');
+  if (fold) fold.open = true;
+  impEl('imports-form')?.querySelector('[name="Imports.SongsPerHour"]')?.focus();
+});
+
 impEl('imp-link-add')?.addEventListener('click', async event => {
   const button = event.currentTarget;
   const url = impEl('imp-link').value.trim();
@@ -9678,7 +13031,7 @@ impEl('imp-link-add')?.addEventListener('click', async event => {
   note(button, 'Reading the link…', 'busy');
   const { ok, answer } = await impPost('/api/admin/imports/link', { url }, null);
   button.disabled = false;
-  note(button, ok ? '' : answer.message || answer.error || 'Octo could not read that link.', 'error');
+  note(button, ok ? '' : impRefusal(answer, 'Octo could not read that link.'), 'error');
   if (ok) {
     impEl('imp-link').value = '';
     await impFinished(answer);
@@ -9704,7 +13057,7 @@ impEl('imp-paste-add')?.addEventListener('click', async event => {
   note(button, 'Reading the list and checking your library…', 'busy');
   const { ok, answer } = await impPost('/api/admin/imports/text', { name, text }, null);
   button.disabled = false;
-  note(button, ok ? '' : answer.message || answer.error || 'Octo could not read that list.', 'error');
+  note(button, ok ? '' : impRefusal(answer, 'Octo could not read that list.'), 'error');
   if (ok) {
     impEl('imp-paste-text').value = '';
     impEl('imp-paste-name').value = '';
@@ -9729,24 +13082,43 @@ impEl('imp-lists')?.addEventListener('click', async event => {
       'Octo forgets the list and stops getting its missing songs. A playlist it made stays in Navidrome, and fetched songs stay in your library.', 'Remove', true))) return;
     const response = await impFetch(`/api/admin/imports/lists/${encodeURIComponent(remove.dataset.impRemove)}`, { method: 'DELETE' });
     const answer = await response.json().catch(() => ({}));
-    toast(answer.message || `HTTP ${response.status}`, response.ok ? 'ok' : 'error');
+    toast(response.ok ? answer.message || 'Removed.' : impRefusal(answer, "Couldn't remove the list. Try again in a moment."), response.ok ? 'ok' : 'error');
     if (imp.open === remove.dataset.impRemove) { imp.open = null; imp.detail = null; impEl('imp-detail').hidden = true; }
     await loadImports();
   }
 });
 
-impEl('imp-lists')?.addEventListener('change', async event => {
+// A list's three switches each save on their own: the change is sent after a moment, the tick
+// or the reason shows beside that switch, and the lists are read again once it saved.
+impEl('imp-lists')?.addEventListener('change', event => {
   const playlist = event.target.closest('[data-imp-playlist]');
   const fetchSwitch = event.target.closest('[data-imp-fetch]');
   const streamSwitch = event.target.closest('[data-imp-stream]');
   const input = playlist ?? fetchSwitch ?? streamSwitch;
   if (!input) return;
   const id = input.dataset.impPlaylist ?? input.dataset.impFetch ?? input.dataset.impStream;
-  input.disabled = true;
-  const { ok, answer } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(id)}/${playlist ? 'playlist' : streamSwitch ? 'stream' : 'fetch'}`,
-    { on: input.checked }, null);
-  toast(answer.message || 'Done.', ok ? 'ok' : 'error');
-  await loadImports();
+  const kind = playlist ? 'playlist' : streamSwitch ? 'stream' : 'fetch';
+  const cell = input.closest('.imp-switch-cell');
+  saveInline(`import:${id}:${kind}`, {
+    was: !input.checked,
+    want: input.checked,
+    save: async on => {
+      const response = await impFetch(`/api/admin/imports/lists/${encodeURIComponent(id)}/${kind}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ on }),
+      });
+      if (!response.ok) throw await impFailure(response, "Couldn't change that list. Try again in a moment.");
+    },
+    restore: on => { input.checked = on; },
+    row: cell,
+    after: async () => {
+      const mark = cell?.querySelector('.set-saved');
+      await loadImports();
+      const now = impSwitchCell(id, kind);
+      if (mark && now && now !== cell) now.insertBefore(mark, now.lastElementChild);
+    },
+  });
 });
 
 impEl('imp-detail')?.addEventListener('change', event => {
@@ -9768,8 +13140,8 @@ impEl('imp-detail')?.addEventListener('click', async event => {
   }
   const get = event.target.closest('#imp-get');
   if (get && imp.picked.size) {
-    const { ok, answer } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(imp.open)}/songs`, { keys: [...imp.picked] }, null);
-    toast(answer.message || 'Done.', ok ? 'ok' : 'error');
+    const { ok, message } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(imp.open)}/songs`, { keys: [...imp.picked] }, null);
+    toast(message || 'Done.', ok ? 'ok' : 'error');
     imp.picked.clear();
     await loadImports();
   }
@@ -9805,7 +13177,8 @@ impEl('imports-form')?.addEventListener('submit', () => setTimeout(loadImports, 
 // GET /api/admin/health is the report; every fix is previewed first (POST .../preview), then
 // run on the server one song at a time (POST .../apply, .../lookup) while this page follows
 // GET .../run. A finished run says what it did beside an Undo. Only a Navidrome admin gets an
-// answer; the fixes also need library actions on, with them on the allowed list.
+// answer. The fixes work with library actions on or off, and the copies they remove wait in
+// Recently removed, at the foot of the page.
 // How many sets of copies or split albums, and how many songs, a finding shows before Show more.
 const HEALTH_PAGE = 50;
 const HEALTH_GROUPS = 12;
@@ -9836,7 +13209,7 @@ async function healthCall(path, body = undefined) {
     const data = await r.json().catch(() => ({}));
     return { ok: r.ok, status: r.status, data };
   } catch {
-    return { ok: false, status: 0, data: { error: 'Octo did not answer.' } };
+    return { ok: false, status: 0, data: { error: NO_ANSWER } };
   }
 }
 
@@ -9855,7 +13228,8 @@ async function loadHealth({ fresh = false } = {}) {
   if (refresh) refresh.disabled = false;
   if (!ok) {
     healthReport = null;
-    body.innerHTML = stateBlock('error', data.error || 'Library health could not be read.');
+    healthPendingSpot = null;
+    body.innerHTML = stateBlock('error', serverWords(data, "Couldn't load Library health. Try Refresh."));
     return;
   }
   healthReport = data;
@@ -9867,14 +13241,21 @@ function renderHealth() {
   const report = healthReport;
   const body = document.getElementById('health-body');
   if (!report || !body) return;
+  // A deep link that arrived before the report scrolls once more, after this first render.
+  const pendingSpot = healthPendingSpot;
+  healthPendingSpot = null;
+  if (pendingSpot) requestAnimationFrame(() => showSpot(pendingSpot));
   const read = report.readUtc ? ` Read from Navidrome ${relTime(report.readUtc)}.` : '';
   document.getElementById('health-overview').textContent = report.overview + read;
 
   const gate = document.getElementById('health-gate');
   gate.hidden = !report.can?.why;
   if (report.can?.why) {
-    gate.innerHTML = `<span>${esc(report.can.why)} The findings are listed either way. </span>`
-      + `<button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>`;
+    // The same rule as healthWords: a link to Library actions only when the words name that page.
+    const why = String(report.can.why);
+    gate.innerHTML = `<span>${esc(why)}</span>`
+      + (why.includes('Library actions')
+        ? ' <button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>' : '');
   }
 
   if (report.clean) {
@@ -9932,17 +13313,30 @@ function healthFixes(check) {
   return { all, lookUp, busy };
 }
 
-// Why a check's fix is not offered when the server could otherwise fix things from here.
+// Who can fix a check, and why a fix is not offered here: the server's words, one line each.
 function healthWhyNot(check, fixes) {
   const can = healthReport.can || {};
-  if (can.why || fixes.all) return '';
-  if (check.check === 'duplicates' && !can.remove) return 'Removing a copy needs the Delete action, which is off. Turn it on under Library actions to fix these here.';
-  if (check.check === 'noLength' && !can.upgrade) return 'Finding a higher quality copy needs the Better quality action and Deezer, Soulseek or Lidarr. Turn it on under Library actions.';
-  if (check.check === 'noCover' && !can.addCover) return 'This server cannot look covers up.';
+  if (fixes.all) return '';
+  // The server says who can fix it, unless the banner above the findings already does.
+  if (check.whoCanFix) return check.whoCanFix;
+  if (can.why) return '';
   if (['noYear', 'noGenre', 'noAlbumArtist'].includes(check.check) && can.edit && !check.fixAllLabel)
     return 'No song here has an album that agrees on it, so they can only be looked up.';
   if (check.check === 'tags' && can.edit && check.noneSure) return check.noneSure;
   return '';
+}
+
+// The words under a check's title: what the fix does (or the advice, where there is no hand
+// line), who can fix it, and what to do by hand.
+function healthWords(check, fixable, whyNot) {
+  const lead = fixable ? check.fixMeaning : (check.handLine ? '' : check.advice);
+  const open = whyNot.includes('Library actions')
+    ? ' <button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>' : '';
+  return [
+    lead ? `<div class="set-info-d">${esc(lead)}</div>` : '',
+    whyNot ? `<div class="set-info-d hw-who">${esc(whyNot)}${open}</div>` : '',
+    check.handLine && !fixable ? `<div class="set-info-d${lead || whyNot ? ' hw-hand' : ''}">${esc(check.handLine)}</div>` : '',
+  ].join('');
 }
 
 function healthSection(check) {
@@ -9964,31 +13358,34 @@ function healthSection(check) {
         <div class="set-row">
           <div class="set-info">
             <div class="set-info-t">${fixable ? 'Fix them' : 'What to do'}</div>
-            <div class="set-info-d">${esc(fixable ? check.fixMeaning : check.advice)}</div>
-            ${whyNot ? `<div class="set-info-d">${esc(whyNot)}${whyNot.includes('Library actions') ? ' <button type="button" class="link-button" data-open-tab="libraryactions">Open Library actions</button>' : ''}</div>` : ''}
+            ${healthWords(check, fixable, whyNot)}
             ${fixable ? '<div class="set-info-more">Every fix below shows what it changes first. The buttons on each item fix that one alone.</div>' : ''}
             ${fixes.lookUp ? '<div class="set-info-more">A lookup takes a few seconds a song and runs on the server, so you can leave this page. What it finds waits here for you to look over; nothing is written until you say.</div>' : ''}
           </div>
           ${buttons ? `<div class="set-ctrl health-ctrl">${buttons}</div>` : ''}
         </div>
-        ${check.check === 'tags' ? healthTagCheckRow() : ''}
+        ${check.check === 'tags' ? '<div class="set-row"><div class="set-info-d">Change how many songs an hour Octo checks under <a class="link-button" href="#health/tag-check">Tag check</a> below.</div></div>' : ''}
         ${healthKeepRatedRow(check)}
         <div class="set-row stack health-preview" id="health-preview-${check.check}" hidden></div>
+        ${fixable && check.handLine ? `<div class="set-row health-hand-row"><div class="set-info-d hw-hand">${esc(check.handLine)}</div></div>` : ''}
       </div>
       ${healthItems(check)}
     </div>`;
 }
 
-// The switch beside Fix on the duplicates page, saved as a setting the moment it changes.
+// The switch beside Fix on the duplicates page, saved as a setting the moment it changes. While a
+// save of it runs, a redraw keeps the switch where the person left it.
 function healthKeepRatedRow(check) {
   if (check.check !== 'duplicates' || !check.keepRatedLabel || !(healthReport.can || {}).remove) return '';
-  return `<div class="set-row">
+  const on = inlineBusy('keep-rated') ? !!document.getElementById('health-keep-rated')?.checked : !!check.keepRated;
+  return `<div class="set-row" data-own-save>
           <div class="set-info">
             <div class="set-info-t" id="health-keep-rated-label">${esc(check.keepRatedLabel)}</div>
             <div class="set-info-d" id="health-keep-rated-meaning">${esc(check.keepRatedMeaning)}</div>
             <div class="set-info-more">${esc(check.keepRatedMore)}</div>
           </div>
-          <label class="switch"><input type="checkbox" id="health-keep-rated" aria-labelledby="health-keep-rated-label" aria-describedby="health-keep-rated-meaning"${check.keepRated ? ' checked' : ''} /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+          <span class="set-saved" role="status"></span>
+          <label class="switch"><input type="checkbox" id="health-keep-rated" aria-labelledby="health-keep-rated-label" aria-describedby="health-keep-rated-meaning"${on ? ' checked' : ''} /><span class="sw-track"></span><span class="sw-thumb"></span></label>
         </div>`;
 }
 
@@ -10033,17 +13430,17 @@ function healthItems(check) {
         const first = healthSong(part.songs[0]);
         const titles = part.songs.map(id => healthSong(id).title).join(', ');
         return `<div class="health-part">
-          <div class="dl-by">${index === 0 ? 'Joined onto: ' : ''}${esc(healthPlural(part.songs.length, 'song'))}, album artist ${esc(first.albumArtist || 'none')}${first.year ? `, ${first.year}` : ''}</div>
+          <div class="dl-by">${index === 0 && !album.crossLibrary ? 'Joined onto: ' : ''}${esc(healthPlural(part.songs.length, 'song'))}, album artist ${esc(first.albumArtist || 'none')}${first.year ? `, ${first.year}` : ''}</div>
           <div class="dl-sub">${esc(titles)}</div>
         </div>`;
       }).join('');
-      const join = can.joinAlbums ? `<div class="health-actions"><button class="btn btn-sm" type="button" data-health-join="${esc(album.key)}"${off}>Join this album</button></div>` : '';
+      const join = healthJoinButton(album, can, off);
       return `
         <div class="health-group">
           <div class="acq-head"><div class="dl-title">${esc(album.heading)}</div></div>
           <div class="dl-sub">${esc(album.summary)}</div>
           <div class="health-copies">${parts}</div>
-          <div class="dl-sub">${esc(album.join.words)}</div>
+          ${album.crossLibrary ? '' : `<div class="dl-sub">${esc(album.join.words)}</div>`}
           ${join}
         </div>`;
     }).join('');
@@ -10164,7 +13561,6 @@ function healthVersionSection(check) {
             <div class="set-info-more">Retag goes through the same undoable edits as the other fixes. Replace finds the version the tags name through the download checks; the old file waits in Recently removed.</div>
           </div>
         </div>
-        ${healthTagCheckRow()}
         ${healthVersionFindRow()}
         <div class="set-row stack health-preview" id="health-preview-versions" hidden></div>
       </div>
@@ -10193,8 +13589,8 @@ function healthVersionFindRow() {
 async function versionPost(path, body, where) {
   const { ok, data } = await healthCall(path, body);
   if (!ok) {
-    if (where) note(where, data.error || 'That did not work.', 'error');
-    else showHealthResult(data.error || 'That did not work.', false);
+    if (where) note(where, serverWords(data, "Couldn't do that. Try again in a moment."), 'error');
+    else showHealthResult(serverWords(data, "Couldn't do that. Try again in a moment."), false);
   }
   return { ok, data };
 }
@@ -10205,7 +13601,7 @@ async function versionFind(query) {
   if (!query.trim()) { box.innerHTML = ''; return; }
   box.innerHTML = stateBlock('loading', 'Looking in your library…');
   const { ok, data } = await healthCall('/api/admin/health/versions/find', { id: query.trim() });
-  if (!ok) { box.innerHTML = stateBlock('error', data.error || 'The library could not be searched.'); return; }
+  if (!ok) { box.innerHTML = stateBlock('error', serverWords(data, "Couldn't do that. Try again in a moment.")); return; }
   if (!data.songs?.length) { box.innerHTML = '<p class="set-info-d">No song in the library matches that.</p>'; return; }
   box.innerHTML = `<div class="dl-list">${data.songs.map(song => healthRow(song, '', `<div class="health-actions"><button class="btn btn-ghost btn-sm" type="button" data-version-check="${esc(song.id)}">Check now</button></div>`)).join('')}</div>`;
 }
@@ -10303,17 +13699,6 @@ function versionHandle(target, d) {
   return false;
 }
 
-// The tag check's line, with Pause and Start over, as the Library actions card shows it.
-function healthTagCheckRow() {
-  const t = healthReport.tagCheck;
-  if (!t) return '';
-  return `<div class="set-row">
-    <div class="set-info"><div class="set-info-t">Tag check</div><div class="set-info-d">${esc(tagCheckWords(t, true))}</div></div>
-    <button class="btn btn-ghost" type="button" data-tag-check="toggle" data-paused="${t.paused ? 'true' : 'false'}"${t.perHour === 0 ? ' disabled' : ''}><span>${t.paused ? 'Start' : 'Pause'}</span></button>
-    <button class="btn btn-ghost" type="button" data-tag-check="reset">${icon('i-arrow-counter-clockwise')}<span>Start over</span></button>
-  </div>`;
-}
-
 // Each song the tag check found: what its audio is, what disagrees, what the fix writes.
 function healthTagItems(check) {
   const shown = healthShown[check.check] ?? healthPage(check.check);
@@ -10358,9 +13743,17 @@ function healthPreviewHolder(check) {
   return document.getElementById(`health-preview-${check}`);
 }
 
+// Opens or closes a check's preview holder. The card's by-hand line is advice for the card at rest,
+// so it is out of the way while a preview is open and comes back when the preview closes.
+function setHealthPreviewOpen(holder, open) {
+  holder.hidden = !open;
+  const hand = holder.parentElement?.querySelector('.health-hand-row');
+  if (hand) hand.hidden = open;
+}
+
 function closeHealthPreview(check) {
   const holder = healthPreviewHolder(check);
-  if (holder) { holder.hidden = true; holder.innerHTML = ''; }
+  if (holder) { setHealthPreviewOpen(holder, false); holder.innerHTML = ''; }
   delete healthPreviews[check];
 }
 
@@ -10368,12 +13761,12 @@ async function openHealthPreview(check, request) {
   const holder = healthPreviewHolder(check);
   if (!holder) return;
   if (check === 'duplicates' && request.keepRated === undefined) request = { ...request, keepRated: healthKeepRated() };
-  holder.hidden = false;
+  setHealthPreviewOpen(holder, true);
   holder.innerHTML = stateBlock('loading', 'Working out what this would change…');
   holder.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   const { ok, data } = await healthCall('/api/admin/health/preview', { check, ...request });
   if (!ok) {
-    holder.innerHTML = `${stateBlock('error', data.error || 'The preview could not be made.')}${healthPreviewButtons(check, null)}`;
+    holder.innerHTML = `${stateBlock('error', serverWords(data, "Couldn't do that. Try again in a moment."))}${healthPreviewButtons(check, null)}`;
     return;
   }
   healthPreviews[check] = { request, data };
@@ -10392,12 +13785,40 @@ function healthLines(lines, limit = 120) {
   return shown + (lines.length > limit ? `<p class="set-info-d">And ${(lines.length - limit).toLocaleString()} more.</p>` : '');
 }
 
+// The split albums' join plans. The server's line about a library server that groups albums by
+// folder goes under the words of the one album a Join previews, a step quieter, and once above
+// the list of a Fix all.
+function healthAlbumPlans(albums, request) {
+  const one = !!(request && request.keys && request.keys.length);
+  const plans = healthLines(albums.map(album => `<div class="health-plan">
+      <div class="set-info-t">${esc(album.heading)}</div>
+      <div class="set-info-d">${esc([...album.reasons, album.words].join(' '))}</div>
+      ${one && album.sheetLine ? `<div class="set-info-d hw-hand">${esc(album.sheetLine)}</div>` : ''}
+      ${album.diff.map(part => `<div class="config-table health-diff" style="--cols: 2">
+        <div class="config-row config-row-head"><span>${esc(healthPlural(part.songs, 'song'))} moving</span><span>Now</span><span>After</span></div>
+        ${part.fields.map(field => `<div class="config-row${field.now !== field.after ? ' changes' : ''}"><span class="key">${esc(field.label)}</span><span class="value${field.now ? '' : ' empty'}">${esc(field.now ?? 'none')}</span><span class="value${field.after ? '' : ' empty'}">${esc(field.after ?? 'none')}</span></div>`).join('')}
+      </div>`).join('')}
+    </div>`));
+  const line = one ? null : albums.map(album => album.sheetLine).find(Boolean);
+  return (line ? `<div class="set-info-d hw-hand">${esc(line)}</div>` : '') + plans;
+}
+
+// A split album's Join button: none for an album whose songs are in different libraries, which
+// no join can make one.
+function healthJoinButton(album, can, off) {
+  if (!can.joinAlbums || album.crossLibrary) return '';
+  return `<div class="health-actions"><button class="btn btn-sm" type="button" data-health-join="${esc(album.key)}"${off}>Join this album</button></div>`;
+}
+
 function renderHealthPreview(check) {
   const holder = healthPreviewHolder(check);
   const preview = healthPreviews[check];
   if (!holder || !preview) return;
+  // A redraw rebuilds the card with the holder closed; a preview that was open stays open.
+  setHealthPreviewOpen(holder, true);
   const data = preview.data;
   let detail = '';
+  let choices = '';
   if (data.sets) {
     const one = data.sets.length === 1;
     const skipped = data.skippedLine ? `<div class="set-info-d"><strong>${esc(data.skippedLine)}</strong></div>` : '';
@@ -10405,17 +13826,11 @@ function renderHealthPreview(check) {
       <div class="set-info-t">${esc(set.heading)}</div>
       <div class="set-info-d">${esc(one ? set.why : set.line)}${set.note ? ` ${esc(set.note)}` : ''}</div>
       ${healthStaysAndGoes(set)}
-      ${one && !set.skipped ? healthDuplicateDetail(set, preview.request) : ''}
+      ${one && !set.skipped ? healthDuplicateDetail(set) : ''}
     </div>`));
+    if (one && !data.sets[0].skipped) choices = healthDuplicateChoices(data.sets[0], preview.request);
   } else if (data.albums) {
-    detail = healthLines(data.albums.map(album => `<div class="health-plan">
-      <div class="set-info-t">${esc(album.heading)}</div>
-      <div class="set-info-d">${esc([...album.reasons, album.words].join(' '))}</div>
-      ${album.diff.map(part => `<div class="config-table health-diff" style="--cols: 2">
-        <div class="config-row config-row-head"><span>${esc(healthPlural(part.songs, 'song'))} moving</span><span>Now</span><span>After</span></div>
-        ${part.fields.map(field => `<div class="config-row${field.now !== field.after ? ' changes' : ''}"><span class="key">${esc(field.label)}</span><span class="value${field.now ? '' : ' empty'}">${esc(field.now ?? 'none')}</span><span class="value${field.after ? '' : ' empty'}">${esc(field.after ?? 'none')}</span></div>`).join('')}
-      </div>`).join('')}
-    </div>`));
+    detail = healthAlbumPlans(data.albums, preview.request);
   } else if (data.lines) {
     detail = `<div class="health-plan">${healthLines(data.lines.map(line => `<div class="set-info-d"><strong>${esc(line.title)}</strong>: ${esc(line.words)}</div>`))}</div>`;
   }
@@ -10424,11 +13839,14 @@ function renderHealthPreview(check) {
   holder.innerHTML = `
     <div class="set-info">
       <div class="set-info-t">${esc(data.title)}</div>
-      <div class="set-info-d">${esc(data.meaning || '')}</div>
+      ${data.meaning ? `<div class="set-info-d">${esc(data.meaning)}</div>` : ''}
     </div>
     ${why}
-    <div class="health-plans">${detail}</div>
+    ${detail ? `<div class="health-plans">${detail}</div>` : ''}
+    ${choices}
     ${healthPreviewButtons(check, data.canFix === false ? null : data.go, steps > 0 || !!data.upgrade)}`;
+  const plans = holder.querySelector?.('.health-plans');
+  if (plans) updateHealthPlansFade(plans);
 }
 
 // Every copy of one set by name, in what stays and what goes to the trash, with who starred or
@@ -10440,9 +13858,8 @@ function healthStaysAndGoes(set) {
   return list('Stays', set.kept) + (set.removed.length ? list('Goes to the trash', set.removed) : '');
 }
 
-// One set of copies: every tag of every copy side by side, what the kept copy ends with, the
-// blanks it can take from the others, and a pick where the copies disagree.
-function healthDuplicateDetail(set, request) {
+// One set of copies: every tag of every copy side by side, and what the kept copy ends with.
+function healthDuplicateDetail(set) {
   const diff = set.diff;
   if (!diff) return '';
   const cols = diff.copies.length + 1;
@@ -10452,6 +13869,17 @@ function healthDuplicateDetail(set, request) {
     ${row.values.map(value => `<span class="value${value ? '' : ' empty'}">${esc(value ?? 'none')}</span>`).join('')}
     <span class="value${row.after ? '' : ' empty'}">${esc(row.after ?? 'none')}</span>
   </div>`).join('');
+  return `<div class="config-table health-diff" style="--cols: ${cols}">
+      <div class="config-row config-row-head"><span>Tag</span>${head}<span>After</span></div>
+      ${rows}
+    </div>`;
+}
+
+// The choices a set's preview carries: the blanks the kept copy can take from the others, and a
+// pick where the copies disagree. They sit in the preview's footer, above its buttons, so a
+// long list of tags never scrolls them out of sight.
+function healthDuplicateChoices(set, request) {
+  if (!set.diff) return '';
   const picked = request.fills ?? set.fills.map(fill => fill.tag);
   const fills = set.fills.length ? `<div class="health-picks">
     <div class="set-info-t">Fill in from the other copies</div>
@@ -10464,10 +13892,14 @@ function healthDuplicateDetail(set, request) {
       ${[...new Set(choice.values.map(v => v.value))].map(value => `<button class="btn btn-ghost btn-sm" type="button" data-health-choose="${esc(choice.tag)}" data-key="${esc(set.key)}" data-value="${esc(value)}" aria-pressed="${choice.picked === value}">${esc(value)}</button>`).join('')}
     </div>`).join('')}
   </div>` : '';
-  return `<div class="config-table health-diff" style="--cols: ${cols}">
-      <div class="config-row config-row-head"><span>Tag</span>${head}<span>After</span></div>
-      ${rows}
-    </div>${fills}${differs}`;
+  return fills || differs ? `<div class="health-choices">${fills}${differs}</div>` : '';
+}
+
+// A long list of plans scrolls inside its box; a soft fade at the edge with more to see says so.
+function updateHealthPlansFade(plans) {
+  const away = plans.scrollHeight - plans.clientHeight - plans.scrollTop;
+  plans.classList.toggle('fade-bottom', away > 1);
+  plans.classList.toggle('fade-top', plans.scrollTop > 1);
 }
 
 async function runHealthPreview(check) {
@@ -10495,8 +13927,8 @@ async function startHealthRun(path, body, check) {
   if (go) go.disabled = true;
   const { ok, data } = await healthCall(path, body);
   if (!ok) {
-    if (holder && !holder.hidden) note(holder.querySelector('.health-preview-actions') || holder, data.error || 'That did not start.', 'error');
-    else showHealthResult(data.error || 'That did not start.', false);
+    if (holder && !holder.hidden) note(holder.querySelector('.health-preview-actions') || holder, serverWords(data, "Couldn't do that. Try again in a moment."), 'error');
+    else showHealthResult(serverWords(data, "Couldn't do that. Try again in a moment."), false);
     if (go) go.disabled = false;
     return;
   }
@@ -10557,6 +13989,8 @@ function followHealthRun(run, undoCount) {
   }
   // A run that ended before this page was opened is not news; one that ended while it watched is.
   if (fresh && run.finishedUtc && Date.now() - Date.parse(run.finishedUtc) > 120000) return;
+  // A fix or an undo moved files to the trash or back, so Recently removed reads again.
+  loadTrash({ ask: false });
   const text = run.state === 'failed' ? `${run.label} stopped: ${run.error || 'something went wrong'}.` : run.summary;
   showHealthResult(text, run.kind === 'fix' && undoCount > 0);
 }
@@ -10609,7 +14043,7 @@ function renderHealthLookups(run) {
     : !changes ? 'The tags already say what was found. Nothing to change.'
       : `Found tags for ${healthPlural(found.length, 'song')}${run.state === 'stopped' ? `, stopped after ${healthPlural(run.done, 'song')} of ${run.total.toLocaleString()}` : ''}. Sure matches and blanks are picked; look over the rest.`;
   const many = found.filter(lookup => lookup.changes.length).length > 1;
-  holder.hidden = false;
+  setHealthPreviewOpen(holder, true);
   healthPreviews[holder.id.replace('health-preview-', '')] = { lookupRun: run };
   holder.innerHTML = `
     <div class="set-info">
@@ -10625,7 +14059,27 @@ function renderHealthLookups(run) {
       <button class="btn btn-ghost" type="button" data-health-cancel="${holder.id.replace('health-preview-', '')}" data-run="${esc(run.id)}">Close</button>
       ${changes ? `<button class="btn btn-primary" type="button" data-health-write="${esc(run.check || '')}">${icon('i-check')}<span>Write the picked changes</span></button>` : ''}
     </div>`;
+  const plans = holder.querySelector?.('.health-plans');
+  if (plans) updateHealthPlansFade(plans);
 }
+
+// A plan list's fades follow where it is scrolled; a scroll does not bubble, so it is caught on
+// the way down, and a resize can add or remove the overflow.
+document.getElementById('health-body')?.addEventListener('scroll', event => {
+  if (event.target.classList?.contains('health-plans')) updateHealthPlansFade(event.target);
+}, true);
+window.addEventListener('resize', () => document.querySelectorAll('.health-plans').forEach(updateHealthPlansFade));
+
+// A command wider than its box scrolls sideways; a soft fade marks the side with more to see.
+function updateCommandFade(code) {
+  code.classList.toggle('fade-end', code.scrollWidth - code.clientWidth - code.scrollLeft > 1);
+  code.classList.toggle('fade-start', code.scrollLeft > 1);
+}
+const updateCommandCode = document.getElementById('update-command');
+updateCommandCode?.addEventListener('scroll', () => updateCommandFade(updateCommandCode), { passive: true });
+window.addEventListener('resize', () => {
+  if (updateCommandCode?.classList.contains('is-script')) updateCommandFade(updateCommandCode);
+});
 
 function healthWriteLookups(check, holder) {
   const byId = new Map();
@@ -10647,15 +14101,10 @@ document.getElementById('health-undo')?.addEventListener('click', async event =>
   button.disabled = true;
   const { ok, data } = await healthCall('/api/admin/health/undo', {});
   button.disabled = false;
-  if (!ok) { showHealthResult(data.error || 'Undo did not start.', false); return; }
+  if (!ok) { showHealthResult(serverWords(data, "Couldn't do that. Try again in a moment."), false); return; }
   document.getElementById('health-result').hidden = true;
   if (healthReport) healthReport.run = data.run;
   followHealthRun(data.run, 0);
-});
-document.getElementById('health-trash-link')?.addEventListener('click', () => {
-  openTab('libraryactions');
-  const trash = document.getElementById('trash-section');
-  if (trash) setTimeout(() => trash.scrollIntoView({ block: 'start' }), 0);
 });
 
 document.querySelector('section[data-pane="health"]')?.addEventListener('click', event => {
@@ -10692,8 +14141,6 @@ document.querySelector('section[data-pane="health"]')?.addEventListener('click',
   }
   if (d.healthTagsUse) { openHealthPreview('tags', { keys: [d.healthTagsUse] }); return; }
   if (target.type !== 'checkbox' && versionHandle(target, d)) return;
-  if (d.tagCheck === 'toggle') { tagCheckToggle(target); return; }
-  if (d.tagCheck === 'reset') { tagCheckReset(target); return; }
   if (d.healthFixSet) { openHealthPreview('duplicates', { keys: [d.healthFixSet] }); return; }
   if (d.healthKeep) { openHealthPreview('duplicates', { keys: [d.healthKeep], keep: d.id }); return; }
   if (d.healthJoin) { openHealthPreview('splitAlbums', { keys: [d.healthJoin] }); return; }
@@ -10708,14 +14155,12 @@ document.querySelector('section[data-pane="health"]')?.addEventListener('click',
     const request = { ...preview.request, keys: [d.key] };
     if (d.healthChoose) request.choose = { ...(request.choose || {}), [d.healthChoose]: d.value };
     if (d.healthFillTag !== undefined) {
-      request.fills = [...target.closest('.health-plan').querySelectorAll('[data-health-fill-tag]:checked')].map(box => box.dataset.healthFillTag);
+      request.fills = [...target.closest('.health-choices').querySelectorAll('[data-health-fill-tag]:checked')].map(box => box.dataset.healthFillTag);
     }
     openHealthPreview('duplicates', request);
   }
 });
 
-// "Keep every rated copy" is saved as a setting as soon as it changes; an open preview of the
-// duplicates is worked out again with it.
 // A pick on the version check's songs, or Select all of the ones shown.
 document.getElementById('health-body')?.addEventListener('change', event => {
   const box = event.target;
@@ -10741,23 +14186,36 @@ document.getElementById('health-body')?.addEventListener('submit', event => {
   versionFind(document.getElementById('version-find-q')?.value || '');
 });
 
-document.getElementById('health-body')?.addEventListener('change', async event => {
+// "Keep every rated copy" is saved as a setting as soon as it changes, one request at a time; an
+// open preview of the duplicates is worked out again with what was saved.
+document.getElementById('health-body')?.addEventListener('change', event => {
   const box = event.target.closest?.('#health-keep-rated');
   if (!box || !healthReport) return;
-  const on = box.checked;
-  box.disabled = true;
-  const { ok, data } = await healthCall('/api/admin/settings', { LibraryActions: { KeepRatedCopies: on } });
-  box.disabled = false;
-  if (!ok) {
-    box.checked = !on;
-    note(box.closest('.set-row') || box, `Not saved: ${data.error || 'the server said no'}`, 'error');
-    return;
-  }
-  const duplicates = healthReport.checks.find(check => check.check === 'duplicates');
-  if (duplicates) duplicates.keepRated = on;
-  if (currentSettings?.LibraryActions) currentSettings.LibraryActions.KeepRatedCopies = on;
-  const open = healthPreviews.duplicates;
-  if (open?.request) openHealthPreview('duplicates', { ...open.request, keepRated: on });
+  const want = box.checked;
+  saveInline('keep-rated', {
+    was: !want,
+    want,
+    save: async state => {
+      const response = await api('/api/admin/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ LibraryActions: { KeepRatedCopies: state } }),
+      });
+      if (!response.ok) throw await failure(response, "Couldn't do that. Try again in a moment.");
+      const duplicates = healthReport?.checks.find(check => check.check === 'duplicates');
+      if (duplicates) duplicates.keepRated = state;
+      if (currentSettings?.LibraryActions) currentSettings.LibraryActions.KeepRatedCopies = state;
+    },
+    restore: state => {
+      const live = document.getElementById('health-keep-rated');
+      if (live) live.checked = state;
+    },
+    row: box.closest('.set-row') || box,
+    after: () => {
+      const open = healthPreviews.duplicates;
+      if (open?.request) return openHealthPreview('duplicates', { ...open.request, keepRated: healthKeepRated() });
+    },
+  });
 });
 
 // The findings menu is one tab stop; the arrow keys, Home and End move along it.
@@ -10773,12 +14231,13 @@ document.getElementById('health-body')?.addEventListener('keydown', event => {
 });
 
 // ────────────────────────────────────────────────────────────────
-// Family: shown only on a server that answers /api/admin/family
+// Family: the page and its entry, hidden only on a server that has no Family
 // ────────────────────────────────────────────────────────────────
+// ── Family
 // A server without Family (an older build serving these same files) answers that route with a
-// 404, so the entry stays hidden there. The answer is asked for once per sign-in: only "sign in
-// first" (401) or no answer at all is asked again on the next status read. A refusal (403) or
-// a 404 stands until someone signs in again.
+// 404, so the entry hides there and only there. The answer is asked for once per sign-in: "sign
+// in first" (401) or no answer at all is asked again on the next status read. A refusal (403)
+// keeps the entry, and the page shows the server's sentence.
 let familySupport = null;
 let familySupportFor;
 
@@ -10787,15 +14246,15 @@ function detectFamily() {
   familySupport = fetch('/api/admin/family', { credentials: 'same-origin' })
     .then(r => {
       if (r.status === 401) familySupport = null;
-      return r.ok;
+      return r.status;
     })
     .catch(() => {
       familySupport = null;
-      return false;
+      return 0;
     })
-    .then(supported => {
-      updateFamilyEntry(supported);
-      return supported;
+    .then(status => {
+      updateFamilyEntry(status);
+      return status;
     });
   return familySupport;
 }
@@ -10807,11 +14266,11 @@ function forgetFamilySupport(user) {
   familySupport = null;
 }
 
-function updateFamilyEntry(supported) {
+function updateFamilyEntry(status) {
   const nav = document.getElementById('family-nav');
   const pane = document.getElementById('family-pane');
-  if (nav) nav.hidden = !supported;
-  if (pane) pane.hidden = !supported;
+  if (nav) nav.hidden = status === 404;
+  if (pane) pane.hidden = status === 404;
 }
 
 function familyEl(tag, props, ...children) {
@@ -10831,20 +14290,37 @@ function familyEl(tag, props, ...children) {
 
 const familyRoles = { CoAdmin: 'Co-admin', Member: 'Member', Listener: 'Listener', Kid: 'Kid' };
 
+const FAMILY_READ_FAILED = "Couldn't read the family settings. Reload the page to try again.";
+const FAMILY_CHANGE_FAILED = "Couldn't change Family. Try again in a moment.";
+
+// Family on or off, kept where the Notifications rows read it. The settings answer lists `Family`
+// only once it is in use, so it is made here when it is missing.
+function setFamilyEnabled(on) {
+  if (!currentSettings) return;
+  currentSettings.Family = { ...(currentSettings.Family || {}), Enabled: on };
+  syncFamilyAlertRows();
+}
+
+// The Family alert rows on Notifications show while Family is on. Their values stay either way.
+function syncFamilyAlertRows() {
+  const on = currentSettings?.Family?.Enabled === true;
+  document.querySelectorAll('[data-family-alert]').forEach(row => { row.hidden = !on; });
+}
+
 async function loadFamily() {
-  const box = document.getElementById('family-card');
-  const notices = document.getElementById('family-notices');
+  const box = document.getElementById('family-sections');
   if (!box) return;
   let data;
   try {
     const r = await api('/api/admin/family');
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    if (!r.ok) throw await failure(r, FAMILY_READ_FAILED);
     data = await r.json();
   } catch (e) {
-    box.replaceChildren(familyEl('p', { class: 'notice notice-error', role: 'alert' }, `Octo could not read the family: ${e.message}`));
+    box.replaceChildren(familyEl('p', { class: 'notice notice-error', role: 'alert' }, failureWords(e, FAMILY_READ_FAILED)));
     return;
   }
-  const result = familyEl('p', { class: 'set-info-d', id: 'family-result', 'aria-live': 'polite' });
+  setFamilyEnabled(data.enabled === true);
+  const result = familyEl('p', { class: 'family-result set-info-d', id: 'family-result', 'aria-live': 'polite' });
   // Where members' music goes, chosen before Family is turned on (a server that does not say
   // keeps its members folder setting, shown as before).
   const place = data.membersPlace || null;
@@ -10857,9 +14333,9 @@ async function loadFamily() {
     if (!on) {
       const names = data.members.map(m => m.displayName);
       const who = names.length
-        ? `${names.join(', ')} will not be able to sign in or listen until it is on again.`
+        ? `${names.join(', ')} can't sign in or listen until Family is on again.`
         : 'No one is in the family yet.';
-      if (!confirm(`Turn Family off? ${who}`)) return;
+      if (!await askConfirm('Turn Family off?', who, 'Turn off Family', true)) return;
     }
     const request = { enabled: on };
     if (on && place) {
@@ -10876,94 +14352,30 @@ async function loadFamily() {
         request.membersPath = 'NextToMusic';
       }
     }
-    const r = await api('/api/admin/family/enable', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) {
+    let body;
+    try {
+      const r = await api('/api/admin/family/enable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(request),
+      });
+      if (!r.ok) throw await failure(r, FAMILY_CHANGE_FAILED);
+      body = await r.json().catch(() => ({}));
+    } catch (e) {
       result.className = 'notice notice-error';
-      result.textContent = body.error || `HTTP ${r.status}`;
+      result.textContent = failureWords(e, FAMILY_CHANGE_FAILED);
       return;
     }
+    setFamilyEnabled(on);
     await loadFamily();
     const after = document.getElementById('family-result');
     if (after) {
-      after.className = body.links === 'Copy' ? 'notice notice-warn' : 'set-info-d';
+      after.className = body.links === 'Copy' ? 'notice notice-warn' : 'family-result set-info-d';
       after.textContent = body.message;
     }
     refreshStatus();
   };
 
-  const children = [];
-  children.push(familyEl('h3', { class: 'info-card-title' }, data.enabled ? 'Family is on' : 'Family is off'));
-  if (data.enabled) {
-    const waiting = data.pendingRequests;
-    children.push(familyEl('p', null,
-      `${data.members.length} ${data.members.length === 1 ? 'member' : 'members'}, `,
-      `${data.devices} signed-in ${data.devices === 1 ? 'device' : 'devices'}, `,
-      `${waiting} ${waiting === 1 ? 'request' : 'requests'} waiting, ${data.liveStreams} playing now. Owner: `,
-      familyEl('strong', null, data.owner || 'nobody yet'), '.'));
-    if (data.members.length) {
-      children.push(familyEl('ul', { class: 'family-members' }, data.members.map(m =>
-        familyEl('li', null,
-          familyEl('strong', null, m.displayName), ` (${m.username}) · ${familyRoles[m.role] || m.role}`,
-          m.suspended ? ' · paused' : '', m.joined ? '' : ' · has not joined yet',
-          ` · ${m.devices} ${m.devices === 1 ? 'device' : 'devices'}`))));
-    }
-    if (place) {
-      // Where members' music is, and whether each song is one copy (linked) or copied.
-      const copies = (place.linkMode || data.links) === 'Copy';
-      children.push(familyEl('p', null,
-        'Members’ music: ', familyEl('code', null, place.path), copies ? ' · Copies, ' : ' · One copy per song',
-        copies ? familyEl('a', { href: '#family', onclick: (e) => { e.preventDefault(); fix.hidden = !fix.hidden; } }, 'see how to fix') : null));
-      const fix = familyEl('p', { class: 'notice notice-warn', hidden: true }, place.message || data.linksMessage || '');
-      if (copies) children.push(fix);
-    } else if (data.linksMessage) {
-      children.push(familyEl('p', { class: 'notice notice-warn' }, data.linksMessage));
-    }
-  } else if (place) {
-    const customRow = familyEl('div', { class: 'set-row stack', hidden: where !== 'Custom' },
-      familyEl('label', { class: 'set-info', for: 'family-members-path' },
-        familyEl('span', { class: 'set-info-t' }, 'Folder for members’ music'),
-        familyEl('span', { class: 'set-info-d' }, 'Mount this folder at the same path in both Octo and Navidrome.')),
-      customPath);
-    const option = (value, title, desc) => {
-      const input = familyEl('input', { type: 'radio', name: 'family-place', value, checked: where === value });
-      input.addEventListener('change', () => { where = value; customRow.hidden = value !== 'Custom'; });
-      return familyEl('label', { class: 'set-row' },
-        familyEl('span', { class: 'set-info' }, familyEl('span', { class: 'set-info-t' }, title), familyEl('span', { class: 'set-info-d' }, desc)),
-        input);
-    };
-    const nextToMusic = place.mode === 'NextToMusic' ? place.path : 'A .octo-family folder in your music folder';
-    children.push(familyEl('p', null, 'Where members’ music goes. Each member gets their own folder there.'));
-    children.push(familyEl('div', { class: 'set-card', role: 'radiogroup', 'aria-label': 'Where members’ music goes' },
-      option('NextToMusic', 'Next to your music (recommended)', familyEl('code', null, nextToMusic)),
-      option('Custom', 'Somewhere else', 'A folder you mount yourself.'),
-      customRow));
-    if (data.navidromeSkipsDotFolders === false) {
-      children.push(familyEl('p', { class: 'notice notice-warn' },
-        'This Navidrome reads folders whose names start with a dot, so members’ music next to yours could show up twice. Choose Somewhere else, or update Navidrome.'));
-    }
-  } else {
-    children.push(familyEl('p', null,
-      'Turning Family on makes a folder for each member at ', familyEl('code', null, data.membersPath),
-      '. Octo checks it can write there first. Navidrome needs the same folder at the same path, which the first member you add checks.'));
-  }
-  // The outside address, which invite links and device codes use away from home.
-  if ('publicUrl' in data) {
-    children.push(data.publicUrl
-      ? familyEl('p', { class: 'set-info-d' }, 'Invite links and device codes work away from home at ', familyEl('code', null, data.publicUrl), '.')
-      : familyEl('div', { class: 'notice notice-warn' },
-        familyEl('strong', null, 'Set your outside address. '),
-        'Without it, invite links and device codes only work on your home network. ',
-        familyEl('a', { href: '#status/public-address' }, 'Set it on the Status page'),
-        data.suggestedPublicUrl ? [' (your reverse proxy uses ', familyEl('code', null, data.suggestedPublicUrl), ')'] : null,
-        '.'));
-  }
-  if (data.loadWarning) children.push(familyEl('p', { class: 'notice notice-warn' }, data.loadWarning));
-  children.push(result);
   // Open Family signs this dashboard's admin in there too, with a single-use token in the
   // address's fragment; without one it opens the page's own sign-in.
   const openFamily = async (event) => {
@@ -10983,38 +14395,109 @@ async function loadFamily() {
       location.href = url;
     }
   };
-  children.push(familyEl('div', { class: 'update-actions' },
-    data.enabled
-      ? familyEl('a', { class: 'btn btn-primary', href: data.familyPage || '/family/', target: '_blank', rel: 'noopener', onclick: openFamily }, 'Open Family')
-      : familyEl('button', { class: 'btn btn-primary', type: 'button', onclick: () => turn(true) }, 'Turn on Family'),
-    data.enabled ? familyEl('button', { class: 'btn btn-ghost', type: 'button', onclick: () => turn(false) }, 'Turn off') : null));
-  if (data.enabled) {
-    children.push(familyEl('p', { class: 'set-info-d' },
-      'Members, requests and devices are managed on the Family page, which also works away from home.'));
-  }
-  box.replaceChildren(...children);
 
-  if (notices) {
-    notices.hidden = !data.enabled;
-    const requests = document.getElementById('f-family-notify-requests');
-    const devices = document.getElementById('f-family-notify-devices');
-    requests.checked = !!data.notifyRequests;
-    devices.checked = !!data.notifyDevices;
-    const save = async (key, input) => {
-      const r = await api('/api/admin/family/notifications', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ [key]: input.checked }),
-      });
-      if (!r.ok) {
-        input.checked = !input.checked;
-        toast('Octo could not save that.', 'error');
-      }
+  const openTabButton = (address, label) =>
+    familyEl('button', { type: 'button', class: 'link-button', 'data-open-tab': address }, label);
+  const line = (...parts) => familyEl('div', { class: 'set-row stack' },
+    familyEl('div', { class: 'set-info' }, familyEl('div', { class: 'set-info-d' }, ...parts)));
+  const section = (title, ...cards) => familyEl('div', { class: 'set-section' },
+    familyEl('div', { class: 'set-head' }, familyEl('h3', { class: 'set-title' }, title)), ...cards);
+  const stat = (number, label) => familyEl('div', { class: 'family-stat' },
+    familyEl('span', { class: 'family-stat-n' }, number), familyEl('span', { class: 'family-stat-l' }, label));
+
+  // Section 1: Family on or off.
+  const rows = [familyEl('div', { class: 'set-row' },
+    familyEl('div', { class: 'set-info' }, familyEl('div', { class: 'set-info-t' }, data.enabled ? 'Family is on' : 'Family is off')),
+    familyEl('div', { class: 'family-head-actions' },
+      data.enabled
+        ? familyEl('a', { class: 'btn btn-primary', href: data.familyPage || '/family/', target: '_blank', rel: 'noopener', onclick: openFamily }, 'Open Family')
+        : familyEl('button', { class: 'btn btn-primary', type: 'button', onclick: () => turn(true) }, 'Turn on Family'),
+      data.enabled ? familyEl('button', { class: 'btn btn-ghost', type: 'button', onclick: () => turn(false) }, 'Turn off') : null))];
+  const cards = [];
+  if (data.enabled) {
+    rows.push(familyEl('div', { class: 'set-row stack' }, familyEl('div', { class: 'family-stats' },
+      stat(data.members.length, 'Members'), stat(data.devices, 'Devices'),
+      stat(data.pendingRequests, 'Requests waiting'), stat(data.liveStreams, 'Playing now'))));
+    rows.push(line(data.owner
+      ? `Owner: ${data.owner}.`
+      : 'Owner: none yet. An admin becomes the owner by turning Family on from this page.'));
+    if (place) {
+      // Where members' music is, and whether each song is one copy (linked) or copied.
+      const copies = (place.linkMode || data.links) === 'Copy';
+      const fix = familyEl('p', { class: 'notice notice-warn', hidden: true }, place.message || data.linksMessage || '');
+      rows.push(familyEl('div', { class: 'set-row stack' },
+        familyEl('div', { class: 'set-info' }, familyEl('div', { class: 'set-info-d' },
+          "Members' music: ", familyEl('code', null, place.path),
+          copies ? '. Each song is copied for each member, which uses extra space. ' : '. One copy per song.',
+          copies ? familyEl('button', { type: 'button', class: 'link-button', onclick: () => { fix.hidden = !fix.hidden; } }, 'How to fix') : null)),
+        copies ? fix : null));
+    } else if (data.linksMessage) {
+      rows.push(familyEl('div', { class: 'notice notice-warn' }, data.linksMessage));
+    }
+    rows.push(line('Members, requests and devices are managed on the Family page, which also works away from home.'));
+  } else if (place) {
+    const customRow = familyEl('div', { class: 'set-row stack', hidden: where !== 'Custom' },
+      familyEl('label', { class: 'set-info', for: 'family-members-path' },
+        familyEl('span', { class: 'set-info-t' }, 'Folder for members’ music'),
+        familyEl('span', { class: 'set-info-d' }, 'Mount this folder at the same path in both Octo and Navidrome.')),
+      customPath);
+    const option = (value, title, desc) => {
+      const input = familyEl('input', { type: 'radio', name: 'family-place', value, checked: where === value });
+      input.addEventListener('change', () => { where = value; customRow.hidden = value !== 'Custom'; });
+      return familyEl('label', { class: 'set-row' },
+        familyEl('span', { class: 'set-info' }, familyEl('span', { class: 'set-info-t' }, title), familyEl('span', { class: 'set-info-d' }, desc)),
+        input);
     };
-    requests.onchange = () => save('requests', requests);
-    devices.onchange = () => save('devices', devices);
+    const nextToMusic = place.mode === 'NextToMusic' ? place.path : 'A .octo-family folder in your music folder';
+    rows.push(line('Where members’ music goes. Each member gets their own folder there.'));
+    cards.push(familyEl('div', { class: 'set-card', role: 'radiogroup', 'aria-label': 'Where members’ music goes' },
+      option('NextToMusic', 'Next to your music (recommended)', familyEl('code', null, nextToMusic)),
+      option('Custom', 'Somewhere else', 'A folder you mount yourself.'),
+      customRow));
+    if (data.navidromeSkipsDotFolders === false) {
+      rows.push(familyEl('div', { class: 'notice notice-warn' },
+        'This Navidrome reads folders whose names start with a dot, so members’ music next to yours could show up twice. Choose Somewhere else, or update Navidrome.'));
+    }
+  } else {
+    rows.push(line('Turning Family on makes a folder for each member at ', familyEl('code', null, data.membersPath),
+      '. Octo checks it can write there first. Navidrome needs the same folder at the same path, which the first member you add checks.'));
   }
+  if (data.loadWarning) rows.push(familyEl('div', { class: 'notice notice-warn' }, data.loadWarning));
+  rows.push(result);
+  const sections = [section('Family', familyEl('div', { class: 'set-card' }, ...rows), ...cards)];
+
+  // Section 2: the members, one row each.
+  if (data.enabled && data.members.length) {
+    sections.push(section('Members', familyEl('div', { class: 'set-card' }, ...data.members.map(m =>
+      familyEl('div', { class: 'set-row' },
+        familyEl('div', { class: 'set-info' },
+          familyEl('div', { class: 'set-info-t' }, m.displayName, ' ', familyEl('span', { class: 'family-user' }, `(${m.username})`)),
+          familyEl('div', { class: 'family-chips' },
+            familyEl('span', { class: 'family-chip' }, familyRoles[m.role] || m.role),
+            m.suspended ? familyEl('span', { class: 'family-chip warn' }, 'Paused') : null,
+            m.joined ? null : familyEl('span', { class: 'family-chip warn' }, "Hasn't joined yet"))),
+        familyEl('span', { class: 'family-devices' }, `${m.devices} ${m.devices === 1 ? 'device' : 'devices'}`))))));
+  }
+
+  // Section 3: the outside address, which invite links and device codes use away from home, and where the alerts are.
+  if (data.enabled) {
+    const away = [];
+    if ('publicUrl' in data) {
+      away.push(data.publicUrl
+        ? line('Invite links and device codes work away from home at ', familyEl('code', null, data.publicUrl), '.')
+        : familyEl('div', { class: 'notice notice-warn' },
+          familyEl('strong', null, 'Set your outside address. '),
+          'Without it, invite links and device codes only work on your home network. ',
+          openTabButton('subsonic/public-address', 'Set it on Music server'),
+          data.suggestedPublicUrl ? [' (your reverse proxy uses ', familyEl('code', null, data.suggestedPublicUrl), ')'] : null,
+          '.'));
+    }
+    away.push(line('Family alerts are set in Notifications. ', openTabButton('notifications/family-alerts', 'Notifications')));
+    sections.push(section('Away from home and alerts', familyEl('div', { class: 'set-card' }, ...away)));
+  }
+  box.replaceChildren(...sections);
 }
+// ── end Family
 
 // ────────────────────────────────────────────────────────────────
 // Boot

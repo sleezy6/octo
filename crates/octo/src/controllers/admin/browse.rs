@@ -2,11 +2,12 @@
 //! (`browse/auth`), the recovery code (`auth/recovery`), the folder picker (`browse`), who is
 //! signed in (`browse/session`), signing out, and the tag preview.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, RawQuery, State};
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use octo_core::common::dotnet::is_blank;
@@ -22,15 +23,39 @@ use super::plumbing::{
     browse_cookie_for, camel_case_value, error_json, header_value, is_https, ok, query_value, request_cookie,
 };
 use crate::app::AppState;
+use crate::middleware::client_address::ClientAddress;
 use crate::middleware::forwarded::RequestScheme;
-use crate::services::admin::sign_in_throttle::key_of;
 use crate::services::admin::{BrowseSessionStore, SignInThrottle};
+use crate::services::family::member_bridge::throttle_address;
+use crate::services::subsonic::subsonic_proxy_service::with_client_address;
+use crate::services::updates::native_install::InstallKind;
 
-/// The address a request came from, for the sign-in throttle and the log.
-pub type Remote = Option<Extension<ConnectInfo<SocketAddr>>>;
+/// The address a request came from as Octo worked it out, for the sign-in throttles and the log.
+pub type Client = Option<Extension<ClientAddress>>;
 
-fn remote_key(remote: &Remote) -> String {
-    key_of(remote.as_ref().map(|Extension(ConnectInfo(addr))| *addr))
+/// What a sign-in answers while no Navidrome address is saved.
+pub const NO_NAVIDROME_ADDRESS: &str = "Octo doesn't know your Navidrome address yet. Sign in with the recovery code from Octo's log, then add the address on Music server.";
+/// What a sign-in answers when Navidrome does not answer.
+pub const NAVIDROME_UNREACHABLE: &str = "Octo can't reach Navidrome to check your sign-in. If Navidrome is down or has moved, use the recovery code.";
+/// What a sign-in answers when Navidrome refuses the user name and password.
+pub const WRONG_SIGN_IN: &str =
+    "That username or password is wrong. Use the one you sign in to Navidrome with.";
+/// What a sign-in answers for an account that is not a Navidrome admin.
+pub const NOT_AN_ADMIN: &str = "That account can't change Octo. Sign in with a Navidrome admin account. The first account made in Navidrome is one.";
+/// What a recovery sign-in answers for a code that is not the current one.
+pub const WRONG_RECOVERY_CODE: &str = "That isn't the recovery code. Each code works once. The newest is in the recovery code file, and Octo's log says where that file is.";
+
+/// The client's address, or the unspecified one for a request that came with no connection.
+fn client_ip(client: &Client) -> IpAddr {
+    client.as_ref().map_or(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        |Extension(ClientAddress(address))| *address,
+    )
+}
+
+/// The key a client's recovery-code tries count under: its address, an IPv6 one by its /64.
+fn recovery_key(client: &Client) -> String {
+    throttle_address(&client_ip(client))
 }
 
 /// A 429 with `Retry-After` in whole seconds, as the sign-in endpoints answer a wait.
@@ -71,7 +96,7 @@ impl FromBody for BrowseAuthRequest {
 pub async fn browse_auth(
     State(state): State<AppState>,
     scheme: Option<Extension<RequestScheme>>,
-    remote: Remote,
+    client: Client,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -89,10 +114,7 @@ pub async fn browse_auth(
         .trim_end_matches('/')
         .to_string();
     if url.is_empty() {
-        return error_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Navidrome URL is not configured yet. Use the recovery code instead.",
-        );
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, NO_NAVIDROME_ADDRESS);
     }
     let username = request.username.unwrap_or_default();
     let password = request.password.unwrap_or_default();
@@ -101,23 +123,36 @@ pub async fn browse_auth(
     }
 
     let throttle = &state.sign_in_throttle;
-    let try_key = remote_key(&remote);
-    if let Some(wait) = throttle.retry_after(&try_key) {
+    let address = client_ip(&client);
+    // Tries count per address and account and per peer, as Family's do, but never per account
+    // from everywhere: wrong tries from many addresses would then lock the owner out at every
+    // address Octo has not seen sign in, which after a restart is every address. The try counts
+    // before Navidrome is asked, so tries sent all at once cannot each pass; a right one is
+    // taken back.
+    let keys = state
+        .family_bridge
+        .try_keys(&address, &address, &username, SignInThrottle::MAX_FAILURES);
+    let keys = keys.address_and_peer();
+    if let Some(wait) = throttle.attempt_all(keys) {
         return too_many(wait, "Too many wrong sign-ins.");
     }
 
     let payload = octo_core::json::to_string(&json!({ "username": username, "password": password }));
-    let reply = state
-        .http
-        .post(format!("{url}/auth/login"))
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .body(payload)
-        .send()
-        .await;
+    // Navidrome limits sign-ins by address, so the call is made for the person signing in.
+    let reply = with_client_address(
+        state
+            .http
+            .post(format!("{url}/auth/login"))
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(payload),
+        client.as_ref().map(|Extension(ClientAddress(address))| *address),
+    )
+    .send()
+    .await;
     /// What Navidrome's answer means for the sign-in.
     enum Outcome {
-        /// Navidrome's own limit (5 sign-ins per 20 seconds per address) counts every sign-in
-        /// through Octo as Octo's, so it is said rather than calling the password wrong.
+        /// Navidrome's own limit (5 sign-ins per 20 seconds per address) counts a sign-in by the
+        /// address it is told, so it is said rather than calling the password wrong.
         Limited,
         /// Wrong credentials: counts toward the wait.
         Rejected,
@@ -145,28 +180,32 @@ pub async fn browse_auth(
     };
     match outcome {
         Err(message) => {
+            throttle.forgive_all(keys);
             warn!("Browse auth against Navidrome failed: {message}");
+            error_json(StatusCode::BAD_GATEWAY, NAVIDROME_UNREACHABLE)
+        }
+        Ok(Outcome::Limited) => {
+            throttle.forgive_all(keys);
             error_json(
-                StatusCode::BAD_GATEWAY,
-                "Could not reach Navidrome to verify credentials. If it is down, use the recovery code.",
+                StatusCode::TOO_MANY_REQUESTS,
+                "Navidrome is limiting sign-ins right now. Wait half a minute and try again.",
             )
         }
-        Ok(Outcome::Limited) => error_json(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Navidrome is limiting sign-ins right now. Wait half a minute and try again.",
-        ),
-        Ok(Outcome::Rejected) => {
-            throttle.failed(&try_key);
-            error_json(StatusCode::UNAUTHORIZED, "Navidrome rejected those credentials.")
-        }
+        // The try stays counted: a wrong password.
+        Ok(Outcome::Rejected) => error_json(StatusCode::UNAUTHORIZED, WRONG_SIGN_IN),
         Ok(Outcome::NotAdmin) => {
-            error_json(StatusCode::UNAUTHORIZED, "That account is not a Navidrome admin.")
+            throttle.forgive_all(keys);
+            error_json(StatusCode::UNAUTHORIZED, NOT_AN_ADMIN)
         }
         Ok(Outcome::Admin(login_body)) => {
             // Octo's own admin identity, as a relayed admin login already sets it: rescans and
             // the hourly role check need one, and a fresh install may have no other.
             state.navidrome_identity.capture_login(&login_body);
-            throttle.succeeded(&try_key);
+            // This try was right: it is taken back, the address's wrong tries at this account
+            // are cleared, and the address is known for the account.
+            throttle.forgive_all(keys);
+            throttle.succeeded(&keys[0].0);
+            state.family_bridge.known.signed_in(&address, &username);
             info!("Browse session opened for Navidrome admin {username}");
             let token = state.browse_sessions.create(&username);
             // Hand the session back as an HttpOnly cookie rather than something the page has
@@ -232,7 +271,7 @@ impl FromBody for RecoveryRequest {
 pub async fn recovery_sign_in(
     State(state): State<AppState>,
     scheme: Option<Extension<RequestScheme>>,
-    remote: Remote,
+    client: Client,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -242,27 +281,36 @@ pub async fn recovery_sign_in(
     };
     let throttle = &state.sign_in_throttle;
     let recovery = &state.admin_recovery_code;
-    let try_key = remote_key(&remote);
+    let try_key = recovery_key(&client);
     if let Some(wait) = throttle.retry_after(&try_key) {
         return too_many(wait, "Too many wrong tries.");
     }
     if !recovery.try_use(request.and_then(|r| r.code).as_deref()) {
         throttle.failed(&try_key);
-        return error_json(
-            StatusCode::UNAUTHORIZED,
-            "That is not the recovery code. Each code works once, so read the file again.",
-        );
+        return error_json(StatusCode::UNAUTHORIZED, WRONG_RECOVERY_CODE);
     }
     throttle.succeeded(&try_key);
     warn!(
         "The dashboard was opened with the recovery code from {try_key}. A new code is in {}.",
         recovery.file_path().display()
     );
+    // With no Navidrome address there is no other way in, so the next code is logged too, as
+    // at startup; with one set, only the file's path is.
+    if !navidrome_set(&state)
+        && let Some(next) = recovery.current()
+    {
+        info!(
+            target: "Program",
+            "No Navidrome is set yet, so the next recovery code is {next} (also in {}).",
+            recovery.file_path().display()
+        );
+    }
     let token = state.browse_sessions.create_recovery();
     let mut res = ok(&json!({
         "ok": true,
         "user": BrowseSessionStore::RECOVERY_USER,
         "recovery": true,
+        "navidromeSet": navidrome_set(&state),
     }));
     res.headers_mut().append(
         header::SET_COOKIE,
@@ -273,6 +321,44 @@ pub async fn recovery_sign_in(
         ),
     );
     res
+}
+
+/// Whether a Navidrome address is saved (`Subsonic:Url` not blank).
+fn navidrome_set(state: &AppState) -> bool {
+    state
+        .settings
+        .current()
+        .subsonic
+        .url
+        .as_deref()
+        .is_some_and(|url| !is_blank(url))
+}
+
+/// Where a person finds the recovery code on this install: the command that shows Octo's log,
+/// the command that prints the code file, and the file. The image keeps it in `/app/config`; a
+/// native install names the file's absolute path, any other install the path as the server
+/// sees it.
+fn recovery_hint(install: InstallKind, file: &Path) -> serde_json::Value {
+    match install {
+        InstallKind::Docker => json!({
+            "logCommand": "docker logs octo",
+            "catCommand": "docker exec octo cat /app/config/admin-recovery-code",
+            "file": "/app/config/admin-recovery-code",
+        }),
+        InstallKind::Native => {
+            let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+            json!({
+                "logCommand": "journalctl -u octo",
+                "catCommand": null,
+                "file": file.display().to_string(),
+            })
+        }
+        InstallKind::Other => json!({
+            "logCommand": null,
+            "catCommand": null,
+            "file": file.display().to_string(),
+        }),
+    }
 }
 
 /// `GET /api/admin/browse/session`: who this browser is signed in as, and whether the sign-in is
@@ -289,8 +375,11 @@ pub async fn browse_session(
     let mut res = ok(&json!({
         "signedIn": user.is_some(),
         "user": user,
+        "navidromeSet": navidrome_set(&state),
+        "recoveryHint": recovery_hint(state.deploy_facts().install, state.admin_recovery_code.file_path()),
         "recovery": recovery,
         "signInOff": off,
+        "install": state.deploy_facts().install.as_str(),
     }));
     if user.is_some()
         && let Some(cookie) = cookie

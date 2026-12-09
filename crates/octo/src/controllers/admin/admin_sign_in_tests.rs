@@ -502,9 +502,16 @@ async fn the_music_catalog_says_apple_answers_where_deezer_does_not_serve() {
 /// service that is down.
 #[tokio::test]
 async fn octo_sonic_turned_off_in_env_is_off_not_down() {
-    for (off, ok, configured, detail) in [
-        (true, true, false, "Sounds alike is off in .env"),
-        (false, true, true, "reachable"),
+    for (off, ok, configured, detail, state, fix) in [
+        (
+            true,
+            true,
+            false,
+            "Off in .env.",
+            "off",
+            json!({"tab": "radio/sound-analysis", "label": "Turn on"}),
+        ),
+        (false, true, true, "Connected.", "ok", json!(null)),
     ] {
         let factory = SignInFactory::new().await;
         factory.navidrome.sonic_off.store(off, Ordering::SeqCst);
@@ -514,6 +521,8 @@ async fn octo_sonic_turned_off_in_env_is_off_not_down() {
         assert_eq!(sonic["ok"], ok, "{off}");
         assert_eq!(sonic["configured"], configured, "{off}");
         assert_eq!(sonic["detail"], detail, "{off}");
+        assert_eq!(sonic["state"], state, "{off}");
+        assert_eq!(sonic["fix"], fix, "{off}");
     }
 }
 
@@ -521,7 +530,7 @@ async fn octo_sonic_turned_off_in_env_is_off_not_down() {
 /// profiles, and the status page says so instead of calling it off.
 #[tokio::test]
 async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
-    let running = "running for transitions; Sounds alike is off";
+    let running = "Running for transitions. Sounds alike is off.";
     let factory = SignInFactory::new().await;
     factory
         .navidrome
@@ -534,6 +543,7 @@ async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
         (json!(true), json!(true))
     );
     assert_eq!(sonic["detail"], running);
+    assert_eq!(sonic["state"], "warn");
 
     let factory = SignInFactory::new().await;
     let mut settings = (*factory.state.settings.current()).clone();
@@ -542,7 +552,12 @@ async fn octo_sonic_with_sounds_alike_off_shows_it_runs_for_transitions() {
     let token = factory.state.browse_sessions.create("admin");
     let sonic = factory.get_with_token("/api/admin/status", &token).await.json()["services"]["sonic"].clone();
     // An octo-sonic that does not say it makes profiles is plainly off.
-    assert_eq!(sonic["detail"], "Sounds alike is off");
+    assert_eq!(sonic["detail"], "Off.");
+    assert_eq!(sonic["state"], "off");
+    assert_eq!(
+        sonic["fix"],
+        json!({"tab": "radio/sound-analysis", "label": "Turn on"})
+    );
     assert_eq!(sonic["configured"], false);
     factory
         .navidrome
@@ -588,10 +603,10 @@ async fn a_navidrome_admin_signs_in_and_the_cookie_opens_the_dashboard() {
     assert_eq!(session["signInOff"], false);
 }
 
-/// Library health answers a signed-in Navidrome admin, and its fixes still go through the library
-/// actions gates: off here, so nothing is changed.
+/// Library health answers a signed-in Navidrome admin, and its fixes run with Library actions off:
+/// the dashboard's policy holds nothing back, so a fix starts.
 #[tokio::test]
-async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library_actions_gates() {
+async fn library_health_answers_a_signed_in_admin_and_its_fixes_run_with_library_actions_off() {
     let factory = SignInFactory::new().await;
     let cookie = cookie_of(&factory.sign_in("admin", "pw").await);
 
@@ -623,8 +638,8 @@ async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library
         &[("Cookie", &cookie)],
     )
     .await;
-    assert_eq!(apply.status, StatusCode::FORBIDDEN);
-    assert_eq!(apply.json()["error"], "Library actions are off.");
+    assert_eq!(apply.status, StatusCode::ACCEPTED, "{}", apply.text());
+    assert!(!apply.text().contains("Library actions"), "{}", apply.text());
 
     let no_header = send(
         &factory.app,
@@ -637,6 +652,26 @@ async fn library_health_answers_a_signed_in_admin_and_its_fixes_keep_the_library
     assert_eq!(no_header.status, StatusCode::FORBIDDEN);
 }
 
+/// No route that runs with the dashboard's Library actions policy takes an app's own Subsonic
+/// sign-in, so an app can never reach a dashboard run.
+#[test]
+fn no_dashboard_run_route_is_an_app_call() {
+    let dashboard_runs = [
+        "/api/admin/health",
+        "/api/admin/trash",
+        "/api/admin/find",
+        "/api/admin/upgrades",
+    ];
+    for (_, path, _) in APP_CALL_ENDPOINTS {
+        for run in dashboard_runs {
+            assert!(
+                !path.starts_with(run),
+                "{path} takes an app's sign-in and runs as the dashboard"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_listener_cannot_sign_in_to_the_dashboard() {
     let factory = SignInFactory::new().await;
@@ -646,7 +681,7 @@ async fn a_listener_cannot_sign_in_to_the_dashboard() {
         reply.json()["error"]
             .as_str()
             .unwrap_or("")
-            .contains("not a Navidrome admin")
+            .contains("can't change Octo")
     );
 }
 
@@ -876,6 +911,252 @@ async fn wrong_app_passwords_count_toward_the_wait() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+// ---- the sign-in throttles count per client, with Family's shape -----------------------------------
+
+/// One request through the app from `peer`, as a client at that address.
+async fn send_from(
+    app: &App,
+    peer: &str,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    json: Option<&str>,
+) -> Reply {
+    let mut request = axum::http::Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let body = match json {
+        Some(text) => {
+            request = request.header("content-type", "application/json");
+            axum::body::Body::from(text.to_string())
+        }
+        None => axum::body::Body::empty(),
+    };
+    let mut request = request.body(body).expect("a request");
+    let text = if peer.contains(':') {
+        format!("[{peer}]:50000")
+    } else {
+        format!("{peer}:50000")
+    };
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            text.parse().expect("an address"),
+        ));
+    let response = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("infallible");
+    let (parts, body) = response.into_parts();
+    let body = http_body_util::BodyExt::collect(body)
+        .await
+        .expect("a body")
+        .to_bytes()
+        .to_vec();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    }
+}
+
+/// A dashboard sign-in from `peer` (behind a proxy at `peer` when `forwarded` names the client).
+async fn sign_in_from(
+    factory: &SignInFactory,
+    peer: &str,
+    forwarded: Option<&str>,
+    username: &str,
+    password: &str,
+) -> Reply {
+    let mut headers = vec![("X-Octo-Admin", "1")];
+    if let Some(forwarded) = forwarded {
+        headers.push(("X-Forwarded-For", forwarded));
+    }
+    send_from(
+        &factory.app,
+        peer,
+        Method::POST,
+        "/api/admin/browse/auth",
+        &headers,
+        Some(&json!({ "username": username, "password": password }).to_string()),
+    )
+    .await
+}
+
+/// The dashboard's sign-in counts tries per address and per peer, never per account from
+/// everywhere: wrong tries from many addresses never hold back the owner at a new one. Revert:
+/// `controllers/admin/browse.rs`.
+#[tokio::test]
+async fn eleven_addresses_of_wrong_tries_never_lock_the_owner_out_of_the_dashboard() {
+    let factory = SignInFactory::new().await;
+    // Ten wrong tries from each of eleven addresses: more than any count across addresses
+    // allows, and every one of them is still checked.
+    for a in 0..11 {
+        let from = format!("198.51.100.{}", a + 1);
+        for _ in 0..SignInThrottle::MAX_FAILURES {
+            let wrong = sign_in_from(&factory, &from, None, "admin", "wrong").await;
+            assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "from {from}");
+        }
+    }
+    // Each of those addresses waits.
+    let held = sign_in_from(&factory, "198.51.100.1", None, "admin", "pw").await;
+    assert_eq!(held.status, StatusCode::TOO_MANY_REQUESTS);
+    // The owner at an address Octo has never seen (as after a restart) signs in.
+    let owner = sign_in_from(&factory, "192.0.2.9", None, "admin", "pw").await;
+    assert_eq!(owner.status, StatusCode::OK);
+}
+
+/// The same for an app's signed call: wrong ones from eleven addresses never hold back the
+/// owner's right one from a new address. Revert: `admin_sign_in_gate.rs`.
+#[tokio::test]
+async fn eleven_addresses_of_wrong_app_calls_never_lock_the_owner_out() {
+    let factory = SignInFactory::new().await;
+    for a in 0..11 {
+        let from = format!("198.51.100.{}", a + 1);
+        for n in 0..SignInThrottle::MAX_FAILURES {
+            send_from(
+                &factory.app,
+                &from,
+                Method::GET,
+                &format!("/api/admin/downloads?u=admin&p=bad{a}x{n}&v=1.16.1&c=test"),
+                &[],
+                None,
+            )
+            .await;
+        }
+    }
+    let owner = send_from(
+        &factory.app,
+        "192.0.2.9",
+        Method::GET,
+        "/api/admin/downloads?u=admin&p=pw&v=1.16.1&c=test",
+        &[],
+        None,
+    )
+    .await;
+    assert_ne!(owner.status, StatusCode::UNAUTHORIZED);
+}
+
+/// Revert: `controllers/admin/browse.rs`, `client_address.rs`.
+#[tokio::test]
+async fn ten_wrong_tries_behind_a_trusted_proxy_leave_another_client_free() {
+    let factory = SignInFactory::new().await;
+    for _ in 0..SignInThrottle::MAX_FAILURES {
+        let wrong = sign_in_from(&factory, "127.0.0.1", Some("198.51.100.7"), "admin", "wrong").await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    let held = sign_in_from(&factory, "127.0.0.1", Some("198.51.100.7"), "admin", "pw").await;
+    assert_eq!(held.status, StatusCode::TOO_MANY_REQUESTS);
+    let other = sign_in_from(&factory, "127.0.0.1", Some("198.51.100.8"), "admin", "pw").await;
+    assert_eq!(other.status, StatusCode::OK);
+}
+
+/// Revert: `member_bridge.rs` (the /64 rule).
+#[tokio::test]
+async fn tries_from_one_ipv6_prefix_add_up() {
+    let factory = SignInFactory::new().await;
+    for n in 1..=SignInThrottle::MAX_FAILURES {
+        let from = format!("2001:db8:1:2::{n:x}");
+        let wrong = sign_in_from(&factory, &from, None, "admin", "wrong").await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    let same_prefix = sign_in_from(&factory, "2001:db8:1:2:ffff::1", None, "admin", "pw").await;
+    assert_eq!(same_prefix.status, StatusCode::TOO_MANY_REQUESTS);
+    let other_prefix = sign_in_from(&factory, "2001:db8:1:3::1", None, "admin", "pw").await;
+    assert_eq!(other_prefix.status, StatusCode::OK);
+}
+
+/// Revert: `controllers/admin/browse.rs` (the recovery key).
+#[tokio::test]
+async fn wrong_recovery_codes_count_per_client_behind_a_trusted_proxy() {
+    let factory = SignInFactory::new().await;
+    let try_code = |forwarded: &'static str| {
+        let app = factory.app.clone();
+        async move {
+            send_from(
+                &app,
+                "127.0.0.1",
+                Method::POST,
+                "/api/admin/auth/recovery",
+                &[("X-Octo-Admin", "1"), ("X-Forwarded-For", forwarded)],
+                Some(r#"{"code":"nope"}"#),
+            )
+            .await
+            .status
+        }
+    };
+    for _ in 0..SignInThrottle::MAX_FAILURES {
+        assert_eq!(try_code("198.51.100.7").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(try_code("198.51.100.7").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(try_code("198.51.100.8").await, StatusCode::UNAUTHORIZED);
+}
+
+/// Thirty signed calls made together by a good sign-in all pass: only wrong ones count.
+/// Guard (passes on revert by design): it keeps a future count-before-check from locking out a
+/// good sign-in.
+#[tokio::test]
+async fn thirty_signed_app_calls_made_together_all_pass() {
+    let factory = SignInFactory::new().await;
+    let calls = (0..30).map(|n| {
+        let app = factory.app.clone();
+        async move {
+            send_from(
+                &app,
+                "203.0.113.9",
+                Method::GET,
+                &format!("/api/admin/downloads?u=admin&p=pw&v=1.16.1&c=test{n}"),
+                &[],
+                None,
+            )
+            .await
+            .status
+        }
+    });
+    let statuses = futures::future::join_all(calls).await;
+    assert!(
+        statuses.iter().all(|status| *status != StatusCode::UNAUTHORIZED),
+        "{statuses:?}"
+    );
+}
+
+/// A sign-in Navidrome took lately is not a guess: it passes from an address whose tries are
+/// used up. Revert: `admin_sign_in_gate.rs`, `credential_check.rs`.
+#[tokio::test]
+async fn a_sign_in_navidrome_took_lately_passes_from_an_address_whose_tries_are_used_up() {
+    let factory = SignInFactory::new().await;
+    let good = "/api/admin/downloads?u=admin&p=pw&v=1.16.1&c=test";
+    let first = send_from(&factory.app, "203.0.113.1", Method::GET, good, &[], None).await;
+    assert_ne!(first.status, StatusCode::UNAUTHORIZED);
+    for n in 0..SignInThrottle::MAX_FAILURES {
+        send_from(
+            &factory.app,
+            "192.0.2.77",
+            Method::GET,
+            &format!("/api/admin/downloads?u=admin&p=bad{n}&v=1.16.1&c=test"),
+            &[],
+            None,
+        )
+        .await;
+    }
+    let address: std::net::IpAddr = "192.0.2.77".parse().expect("an address");
+    let keys =
+        factory
+            .state
+            .family_bridge
+            .try_keys(&address, &address, "admin", SignInThrottle::MAX_FAILURES);
+    assert!(
+        factory
+            .state
+            .sign_in_throttle
+            .retry_after(keys.address_key())
+            .is_some(),
+        "the address's tries are used up"
+    );
+    let passes = send_from(&factory.app, "192.0.2.77", Method::GET, good, &[], None).await;
+    assert_ne!(passes.status, StatusCode::UNAUTHORIZED);
 }
 
 // ---- sessions end when Navidrome says so ----------------------------------------------------------

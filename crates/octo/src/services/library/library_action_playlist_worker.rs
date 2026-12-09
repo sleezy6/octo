@@ -17,10 +17,8 @@ use tracing::{debug, error, info, warn};
 use super::duplicate_fixer::fix_playlist_comment;
 use super::library_action_executor::{LibraryActionExecutor, LibraryActionRequest};
 use super::library_action_journal::action_name;
-use super::{
-    LibraryActionJournal, LibraryActionQuarantine, MissingRows, NavidromePlaylistApi,
-    NavidromeSongPathResolver,
-};
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
+use super::{LibraryActionJournal, LibraryActionQuarantine, NavidromePlaylistApi};
 use crate::services::subsonic::NavidromeIdentityService;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,14 +42,11 @@ pub struct LibraryActionPlaylistWorker {
     executor: Arc<LibraryActionExecutor>,
     journal: Arc<LibraryActionJournal>,
     quarantine: Arc<LibraryActionQuarantine>,
-    resolver: Arc<NavidromeSongPathResolver>,
     identity: NavidromeIdentityService,
     api: Arc<NavidromePlaylistApi>,
     /// The library action settings. `Enabled`, `PlaylistsEnabled` and the poll interval are
     /// decided once, when the worker starts; the sweep reads the rest live.
     settings: Arc<SettingsStore>,
-    /// Removes the Navidrome rows of trashed songs once the trash deletes them for good.
-    missing_rows: Option<Arc<MissingRows>>,
     /// The description each action playlist was last given, by playlist id.
     comments: Mutex<HashMap<String, String>>,
 }
@@ -61,7 +56,6 @@ impl LibraryActionPlaylistWorker {
         executor: Arc<LibraryActionExecutor>,
         journal: Arc<LibraryActionJournal>,
         quarantine: Arc<LibraryActionQuarantine>,
-        resolver: Arc<NavidromeSongPathResolver>,
         identity: NavidromeIdentityService,
         api: Arc<NavidromePlaylistApi>,
         settings: Arc<SettingsStore>,
@@ -70,11 +64,9 @@ impl LibraryActionPlaylistWorker {
             executor,
             journal,
             quarantine,
-            resolver,
             identity,
             api,
             settings,
-            missing_rows: None,
             comments: Mutex::new(HashMap::new()),
         }
     }
@@ -97,12 +89,6 @@ impl LibraryActionPlaylistWorker {
         }
     }
 
-    /// Has each sweep remove from Navidrome the rows of songs the trash deleted for good.
-    pub fn with_missing_rows(mut self, missing_rows: Arc<MissingRows>) -> Self {
-        self.missing_rows = Some(missing_rows);
-        self
-    }
-
     /// The worker loop, until the host stops.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         // Deliberately captured: the switches and the interval are decided when the worker starts.
@@ -110,7 +96,8 @@ impl LibraryActionPlaylistWorker {
 
         // Feature-gated by early return, which leaves the service registered but idle. Turning
         // file removal on is a deliberate act, so it is not worth a restart-free toggle.
-        if !settings.enabled || !settings.playlists_enabled {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+        if !policy.on() || !settings.playlists_enabled {
             info!("Library actions are off; the playlist worker is idle");
             return Ok(());
         }
@@ -146,11 +133,12 @@ impl LibraryActionPlaylistWorker {
     /// One pass over the action playlists. Public so a test or the dashboard can run one.
     pub async fn sweep(&self, stopping: &CancellationToken) {
         let settings = self.settings.current().library_actions.clone();
-        if !settings.enabled || !settings.playlists_enabled {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+        if !policy.on() || !settings.playlists_enabled {
             return;
         }
 
-        let wanted = Self::wanted_playlists(&settings);
+        let wanted = Self::wanted_playlists(&settings, &policy);
         if wanted.is_empty() {
             return;
         }
@@ -167,7 +155,13 @@ impl LibraryActionPlaylistWorker {
 
             // The owner comes from Navidrome's own record, not from a request parameter. That
             // is the strongest form of the allowlist check available.
-            if !settings.is_allowed(Some(&playlist.owner)) {
+            let owner = LibraryActionPolicy::for_run(
+                &RunCaller::App {
+                    user: Some(playlist.owner.clone()),
+                },
+                &settings,
+            );
+            if !owner.may_run() {
                 debug!(
                     "Skipping '{}': {} is not on the allowlist",
                     playlist.name, playlist.owner
@@ -181,7 +175,7 @@ impl LibraryActionPlaylistWorker {
                     .await;
             }
             let applied = self
-                .apply_playlist(&playlist, action.action, budget, stopping)
+                .apply_playlist(&playlist, action.action, budget, stopping, &owner)
                 .await;
             budget -= applied;
             // Check version says on the playlist what adding a song does and what was found.
@@ -191,15 +185,6 @@ impl LibraryActionPlaylistWorker {
                 self.describe(&playlist.id, &comment).await;
             }
         }
-
-        let music_root = self.resolver.music_root();
-        let quarantine = self.quarantine.clone();
-        let swept = tokio::task::spawn_blocking(move || quarantine.sweep_gone(&music_root))
-            .await
-            .unwrap_or_default();
-        if let Some(missing_rows) = &self.missing_rows {
-            missing_rows.forget(swept.navidrome_ids).await;
-        }
     }
 
     async fn apply_playlist(
@@ -208,6 +193,7 @@ impl LibraryActionPlaylistWorker {
         action: LibraryAction,
         budget: i32,
         stopping: &CancellationToken,
+        owner: &LibraryActionPolicy,
     ) -> i32 {
         let tracks = self.api.list_tracks(&playlist.id).await;
         if tracks.is_empty() {
@@ -229,6 +215,7 @@ impl LibraryActionPlaylistWorker {
                     action,
                     track.media_file_id.clone(),
                     playlist.owner.clone(),
+                    owner.clone(),
                 ))
                 .await
             {
@@ -293,11 +280,13 @@ impl LibraryActionPlaylistWorker {
     }
 
     /// The playlists whose tracks are commands, by title (compared ignoring case).
-    pub fn wanted_playlists(settings: &LibraryActionSettings) -> Vec<(String, LibraryActionDefinition)> {
-        let mut wanted: Vec<(String, LibraryActionDefinition)> = settings
-            .effective_actions()
+    pub fn wanted_playlists(
+        settings: &LibraryActionSettings,
+        policy: &LibraryActionPolicy,
+    ) -> Vec<(String, LibraryActionDefinition)> {
+        let mut wanted: Vec<(String, LibraryActionDefinition)> = policy
+            .actions_on()
             .into_iter()
-            .filter(|action| action.enabled)
             .map(|action| (settings.playlist_title(&action), action))
             .collect();
         // A notice playlist named like an action playlist would have every track Octo asked about

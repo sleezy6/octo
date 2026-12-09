@@ -61,7 +61,7 @@ async fn keep_on_a_track_octo_never_asked_about_is_skipped_and_leaves_no_record(
     let executor = keep_executor(keep_settings(), &journal, Some(asked_about("alice", "nd-asked")));
 
     let outcome = executor
-        .apply(LibraryActionRequest::new(
+        .apply_app(LibraryActionRequest::app(
             LibraryAction::Keep,
             "nd-other",
             "alice",
@@ -81,7 +81,7 @@ async fn keep_on_a_track_octo_asked_about_answers_it_even_in_rehearsal() {
     let executor = keep_executor(keep_settings(), &journal, Some(notices.clone()));
 
     let outcome = executor
-        .apply(LibraryActionRequest::new(
+        .apply_app(LibraryActionRequest::app(
             LibraryAction::Keep,
             "nd-asked",
             "alice",
@@ -96,6 +96,7 @@ async fn keep_on_a_track_octo_asked_about_answers_it_even_in_rehearsal() {
     assert_eq!(entry.action, LibraryAction::Keep);
     assert_eq!(entry.title, "Teardrop");
     assert!(!entry.dry_run);
+    assert_eq!(entry.via, None);
     let asked = notices.for_user("alice", NoticeKind::Review);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].state, NoticeState::Kept);
@@ -118,7 +119,7 @@ async fn keep_switched_off_is_not_applied() {
         &Arc::new(LibraryActionJournal::new()),
         Some(notices.clone()),
     )
-    .apply(LibraryActionRequest::new(
+    .apply_app(LibraryActionRequest::app(
         LibraryAction::Keep,
         "nd-asked",
         "alice",
@@ -139,6 +140,121 @@ async fn keep_switched_off_is_not_applied() {
 /// waiting makes it work rather than requiring the user to ask again. A rehearsal is not a
 /// failure, and it is not consumed either: the same set has to replay so the operator reads a
 /// stable list.
+/// Better quality is held to the original's own recording when its sound reads clear (with its
+/// MusicBrainz duplicates), by the import rule; otherwise to the catalog's R, which the import
+/// rule never holds it to. Wrong song and Wrong version keep the catalog's R, the import rule
+/// holding only a Wrong version. A kept gate builds none.
+#[test]
+fn better_quality_keeps_the_originals_recording() {
+    let original = HeardRecording {
+        ids: vec!["rec-2015".into()],
+        duplicates: vec!["rec-2015".into(), "rec-2015-dup".into()],
+        ..Default::default()
+    };
+    let catalog = HeardRecording {
+        ids: vec!["rec-2009".into()],
+        ..Default::default()
+    };
+    let named = HeardRecording::default();
+    assert_eq!(
+        replacement_r(
+            LibraryAction::BetterQuality,
+            false,
+            Some(&original),
+            CatalogR::Known(catalog.clone()),
+            named.clone()
+        ),
+        Some((original.clone(), true))
+    );
+    assert_eq!(
+        replacement_r(
+            LibraryAction::BetterQuality,
+            false,
+            None,
+            CatalogR::Known(catalog.clone()),
+            named.clone()
+        ),
+        Some((catalog.clone(), false))
+    );
+    for (action, rule) in [
+        (LibraryAction::WrongSong, false),
+        (LibraryAction::WrongVersion, true),
+    ] {
+        assert_eq!(
+            replacement_r(
+                action,
+                false,
+                Some(&original),
+                CatalogR::Known(catalog.clone()),
+                named.clone()
+            ),
+            Some((catalog.clone(), rule)),
+            "{action:?}"
+        );
+    }
+    assert_eq!(
+        replacement_r(
+            LibraryAction::BetterQuality,
+            true,
+            None,
+            CatalogR::Known(catalog.clone()),
+            named.clone()
+        ),
+        None
+    );
+    assert_eq!(
+        replacement_r(LibraryAction::WrongSong, false, None, CatalogR::Unknown, named),
+        None
+    );
+}
+
+/// The Wrong song's refusal of the original's source is for the replacement's own song, the id
+/// minted for it, and carries the scope Put back lifts it by; a file refused for that song already
+/// was not refused by this action.
+#[test]
+fn a_replacements_put_back_carries_a_scope() {
+    let rejected = RejectedPeerRegistry::in_memory();
+    let scope = SongScope::of(
+        "soulseek",
+        "ext-1",
+        "Massive Attack",
+        "Teardrop",
+        Some("Mezzanine"),
+        Some(330),
+    );
+    assert!(scope.heart().ends_with(
+        &crate::services::common::heart_acquisition_coordinator::track_base_key("soulseek", "ext-1")
+    ));
+    let denied = denied_source(
+        &rejected,
+        &scope,
+        "peer".into(),
+        "Music\\teardrop.mp3".into(),
+        "reported as the wrong song by alice",
+        "Massive Attack - Teardrop",
+    )
+    .expect("refused by this action");
+    assert_eq!(denied.scope.as_deref(), Some(scope.heart().as_str()));
+    assert!(rejected.is_denied_for_song(Some(&scope), Some("peer"), Some("Music\\teardrop.mp3")));
+    assert_eq!(
+        denied_source(
+            &rejected,
+            &scope,
+            "peer".into(),
+            "Music\\teardrop.mp3".into(),
+            "reported as the wrong song by alice",
+            "Massive Attack - Teardrop",
+        ),
+        None
+    );
+    assert!(rejected.allow_scoped(
+        "peer",
+        "Music\\teardrop.mp3",
+        denied.scope.as_deref().expect("a scope")
+    ));
+    assert!(!rejected.is_denied_for_song(Some(&scope), Some("peer"), Some("Music\\teardrop.mp3")));
+}
+
 #[test]
 fn consumed_only_terminal_success_clears_the_request() {
     for (state, consumed) in [
@@ -265,7 +381,7 @@ async fn replacement_of_a_favorite_is_marked_to_carry() {
 
     let carry = executor
         .was_starred_by_requester(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[])),
         )
         .await;
@@ -285,7 +401,7 @@ async fn delete_never_reads() {
 
     let carry = executor
         .was_starred_by_requester(
-            &LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                 .with_credential(credential(&[])),
         )
         .await;
@@ -300,7 +416,7 @@ async fn playlist_action_without_sign_in_does_not_carry() {
     let executor = star_executor(&calls, true);
 
     let carry = executor
-        .was_starred_by_requester(&LibraryActionRequest::new(
+        .was_starred_by_requester(&LibraryActionRequest::app(
             LibraryAction::BetterQuality,
             "nd-1",
             "alice",
@@ -336,6 +452,8 @@ fn original(dir: &Path) -> ResolvedSongFile {
         duration_seconds: Some(330),
         source: PathSource::NativeApi,
         album_artist: None,
+        raw_path: None,
+        library_id: None,
     }
 }
 
@@ -355,6 +473,7 @@ fn identity_journal() -> Arc<LibraryActionJournal> {
         state: LibraryActionState::Applied,
         detail: Some("Replaced with a.flac.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,
@@ -457,7 +576,7 @@ async fn the_original_id_showing_the_new_file_is_history_kept() {
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice"),
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice"),
             &original(dir.path()),
             &dir.path()
                 .join("Massive Attack - Teardrop.flac")
@@ -498,7 +617,7 @@ async fn navidrome_taking_it_for_a_new_song_falls_back_to_the_raters_favorite() 
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[("c", "Symfonium")])),
             &original(dir.path()),
             &dir.path()
@@ -542,7 +661,7 @@ async fn not_kept_without_a_favorite_stars_nothing() {
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[("c", "Symfonium")])),
             &original(dir.path()),
             &dir.path()
@@ -674,8 +793,9 @@ async fn the_worker_hands_the_replacement_handoff_to_the_download() {
             handoff: handoff.clone(),
         }),
         Arc::new(ExternalIdRegistry::new(None::<&Path>)),
-        Arc::new(NotificationService::new(Vec::new(), settings, None)),
+        Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
         None,
+        settings,
     ));
     let stopping = CancellationToken::new();
     let running = tokio::spawn(worker.run(stopping.clone()));
@@ -699,4 +819,68 @@ async fn the_worker_hands_the_replacement_handoff_to_the_download() {
     let _ = running.await;
 
     assert_eq!(path.expect("the download's path"), "/music/a.flac");
+}
+
+/// Navidrome's answers in turn from `script`, then no answer.
+fn scripted(script: &[Option<bool>]) -> AnswersAt {
+    let left = Arc::new(Mutex::new(std::collections::VecDeque::from(script.to_vec())));
+    Arc::new(move |_, _| {
+        let answer = left.lock().pop_front().flatten();
+        async move { answer }.boxed()
+    })
+}
+
+#[tokio::test]
+async fn wait_for_answer_tells_a_song_not_there_from_no_answer() {
+    let executor = identity_executor(&identity_journal(), None);
+    for (script, expected) in [
+        (vec![None, Some(false), None], Some(false)),
+        (vec![None, None, None], None),
+        (vec![None, Some(true)], Some(true)),
+    ] {
+        let answers = scripted(&script);
+        executor.configure(move |seams| seams.answers_at = Some(answers));
+        assert_eq!(
+            executor.wait_for_answer("nd-1", "/music/a.flac").await,
+            expected,
+            "{script:?}"
+        );
+    }
+    // With only the old seam set, its "not shown" is an answer.
+    executor.configure(|seams| {
+        seams.answers_at = None;
+        seams.shows_at = Some(Arc::new(|_, _| async { false }.boxed()));
+    });
+    assert_eq!(
+        executor.wait_for_answer("nd-1", "/music/a.flac").await,
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn no_answer_from_navidrome_leaves_the_replacements_entry_as_it_was() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let journal = identity_journal();
+    let executor = identity_executor(&journal, None);
+    let request = LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice");
+    let new_path = dir
+        .path()
+        .join("Massive Attack - Teardrop.flac")
+        .to_string_lossy()
+        .into_owned();
+    executor.configure(|seams| seams.answers_at = Some(scripted(&[])));
+    let before = identity_entry(&journal);
+
+    let unanswered = executor
+        .confirm_history_answer(&request, &original(dir.path()), &new_path, KEY, false)
+        .await;
+
+    assert_eq!(unanswered, None);
+    assert_eq!(identity_entry(&journal), before);
+    executor.configure(|seams| seams.answers_at = Some(scripted(&[Some(true)])));
+    let answered = executor
+        .confirm_history_answer(&request, &original(dir.path()), &new_path, KEY, false)
+        .await;
+    assert_eq!(answered, Some(true));
+    assert_eq!(identity_entry(&journal).history_kept, Some(true));
 }

@@ -2,8 +2,9 @@
 //! orchestration stay in core Octo; ffmpeg is only a codec adapter. The flow picker and the
 //! kinship tags are `octo_core::last_fm::last_fm_radio_stream_service`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use futures::FutureExt;
@@ -63,6 +64,9 @@ const CONTINUE_AT_MOST: usize = 1000;
 
 /// How many of the songs it played a stream leaves out when it asks for more.
 const PLAYED_KEPT: usize = 200;
+
+/// How many prepared tracks the stream remembers the video of, for their listens.
+const STREAMED_KEPT: usize = 512;
 
 /// A count of playing radio streams with a limit read each time a stream asks to start.
 #[derive(Default)]
@@ -159,6 +163,8 @@ struct Shared_ {
     family: OnceLock<Arc<AudioGate>>,
     /// The listening log each finished song is written to, once the app hands it over.
     listening: OnceLock<Arc<ListeningLog>>,
+    /// The video each prepared track was streamed from, by its cache key: what its listener heard.
+    streamed: Mutex<HashMap<String, String>>,
 }
 
 /// The songs a stream plays after its station's snapshot, asked of the station's picker a few
@@ -232,9 +238,45 @@ pub struct LastFmRadioStreamService {
     resolver: LastFmRadioTrackResolver,
     /// The pool warms running from this service.
     pool_warmers: Arc<Mutex<HashSet<String>>>,
+    /// What a test sees of this service's pool warms.
+    #[cfg(test)]
+    warm_hook: Arc<WarmHook>,
 }
 
 type Replenishment = Shared<BoxFuture<'static, Result<Option<PreparedRadioTrack>, String>>>;
+
+/// Takes a station's key out of a service's running pool warms when its warm ends, however it ends:
+/// done, failed, panicked, or its task dropped before it ran.
+struct WarmerKey {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for WarmerKey {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.key);
+    }
+}
+
+/// A test's view of a service's pool warms: how many started, and whether the next one panics.
+#[cfg(test)]
+#[derive(Default)]
+struct WarmHook {
+    panic: std::sync::atomic::AtomicBool,
+    runs: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl WarmHook {
+    /// Counts a warm's start, and panics it once a test asked for that, as a bug in a warm would.
+    fn run(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.runs.fetch_add(1, SeqCst);
+        if self.panic.swap(false, SeqCst) {
+            panic!("a test's bug in a pool warm");
+        }
+    }
+}
 
 /// Where a stream writes: the response itself, or the response with ICY metadata framing.
 enum RadioOutput<'a, W: AsyncWrite + Unpin> {
@@ -291,10 +333,13 @@ impl LastFmRadioStreamService {
                 recommendations: parts.recommendations,
                 family: OnceLock::new(),
                 listening: OnceLock::new(),
+                streamed: Mutex::new(HashMap::new()),
             }),
             proxy: parts.proxy,
             resolver,
             pool_warmers: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            warm_hook: Arc::default(),
         }
     }
 
@@ -310,6 +355,8 @@ impl LastFmRadioStreamService {
             ),
             proxy,
             pool_warmers: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            warm_hook: Arc::clone(&self.warm_hook),
         }
     }
 
@@ -321,6 +368,8 @@ impl LastFmRadioStreamService {
             proxy: self.proxy.clone(),
             resolver: self.resolver.clone(),
             pool_warmers: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            warm_hook: Arc::clone(&self.warm_hook),
         }
     }
 
@@ -483,6 +532,13 @@ impl LastFmRadioStreamService {
         let mut failures = 0usize;
         let mut kept_out = 0usize;
         let mut continuation = Continuation::default();
+        let mut pacer = StreamPacer::new(
+            self.shared
+                .settings
+                .current()
+                .last_fm
+                .effective_radio_stream_bitrate_kbps(),
+        );
 
         while !cancellation_token.is_cancelled() {
             next_index = self
@@ -534,7 +590,7 @@ impl LastFmRadioStreamService {
             let played = async {
                 stream_output.set_track(&prepared.track);
                 let mut cached = self.shared.cache.open_read(&prepared.path).await?;
-                let mut buffer = vec![0u8; 81920];
+                let mut buffer = vec![0u8; RADIO_PACE_CHUNK_BYTES];
                 loop {
                     let read = tokio::select! {
                         biased;
@@ -544,6 +600,7 @@ impl LastFmRadioStreamService {
                     if read == 0 {
                         break;
                     }
+                    pacer.wait_for(read, cancellation_token).await?;
                     tokio::select! {
                         biased;
                         () = cancellation_token.cancelled() => return Err(OperationCanceled.into()),
@@ -572,13 +629,19 @@ impl LastFmRadioStreamService {
                                 &prepared.track.artist,
                                 &prepared.track.title,
                                 prepared.track.duration,
+                                prepared.track.catalog_seconds.zip(prepared.track.catalog_from),
                                 &session.authentication,
-                                None,
-                                None,
+                                prepared
+                                    .track
+                                    .you_tube_id
+                                    .as_deref()
+                                    .map(|video| (video, prepared.track.you_tube_seconds)),
+                                prepared.track.deezer_track_id.as_deref(),
                             )
                             .await;
                         if let Some(song) = song {
-                            self.record_completion(session, &prepared.track, &song).await;
+                            self.record_completion(session, &prepared.track, &song, &prepared.cache_key)
+                                .await;
                         }
 
                         let replacement = tokio::select! {
@@ -837,9 +900,16 @@ impl LastFmRadioStreamService {
         if !self.pool_warmers.lock().insert(key.clone()) {
             return;
         }
+        let warmer = WarmerKey {
+            set: Arc::clone(&self.pool_warmers),
+            key,
+        };
         let service = self.clone();
         let session = session.clone();
         tokio::spawn(async move {
+            let _warmer = warmer;
+            #[cfg(test)]
+            service.warm_hook.run();
             match service
                 .prepare_ready_pool(&session, READY_POOL_SIZE, &CancellationToken::new(), true, false)
                 .await
@@ -852,7 +922,6 @@ impl LastFmRadioStreamService {
                 ),
                 Err(error) => warn!("Could not warm Radio ready pool for {}: {error:#}", station.name),
             }
-            service.pool_warmers.lock().remove(&key);
         });
     }
 
@@ -1046,6 +1115,7 @@ impl LastFmRadioStreamService {
             let track = candidate.track.clone();
             let authentication = session.authentication.clone();
             let profile = Arc::clone(&profile);
+            let key = candidate.key.clone();
             Box::new(move |mut output, token| {
                 async move {
                     let opened = if external_only {
@@ -1056,6 +1126,14 @@ impl LastFmRadioStreamService {
                     let Some(source) = opened else {
                         anyhow::bail!("No playable source");
                     };
+                    if let Some(video) = &source.video_id {
+                        let mut streamed = service.shared.streamed.lock();
+                        // Bounded: a cache key's video is asked only while its track plays.
+                        if streamed.len() >= STREAMED_KEPT {
+                            streamed.clear();
+                        }
+                        streamed.insert(key.clone(), video.clone());
+                    }
                     let measured = service
                         .shared
                         .transcoder
@@ -1195,9 +1273,13 @@ impl LastFmRadioStreamService {
                 &track.artist,
                 &track.title,
                 track.duration,
+                track.catalog_seconds.zip(track.catalog_from),
                 authentication,
-                None,
-                None,
+                track
+                    .you_tube_id
+                    .as_deref()
+                    .map(|video| (video, track.you_tube_seconds)),
+                track.deezer_track_id.as_deref(),
             )
             .await
         else {
@@ -1245,6 +1327,7 @@ impl LastFmRadioStreamService {
         session: &LastFmRadioStreamSession,
         track: &LastFmRadioTrack,
         song: &Song,
+        cache_key: &str,
     ) {
         let id = song.id.clone();
         if let Some(log) = self.shared.listening.get().filter(|log| log.recording()) {
@@ -1307,15 +1390,22 @@ impl LastFmRadioStreamService {
                 let username = session.username.clone();
                 let track = track.clone();
                 let duration = track.duration.or(song.duration);
+                // The proof's ids only while the video this stream played is the proven one.
+                let streamed = self.shared.streamed.lock().get(cache_key).cloned();
+                let proven = streamed.and_then(|video| {
+                    let id = song.external_id.as_deref().unwrap_or(&song.id);
+                    self.shared.registry.proven_for_stream(id, &video)
+                });
                 tokio::spawn(async move {
                     listen_brainz
-                        .submit_listen(
+                        .submit_proven_listen(
                             &username,
                             &track.artist,
                             &track.title,
                             track.album.as_deref(),
                             duration,
                             Utc::now(),
+                            proven.as_ref(),
                         )
                         .await
                 });
@@ -1388,6 +1478,56 @@ fn set_ignore_case(parameters: &mut IndexMap<String, String>, key: &str, value: 
         None => {
             parameters.insert(key.to_string(), value.to_string());
         }
+    }
+}
+
+/// Startup pre-buffer allowed at full speed before realtime pacing kicks in, so players begin
+/// playback immediately without stalling.
+const RADIO_PACE_BURST_SECONDS: f64 = 10.0;
+
+/// Chunk size read from cached MP3 files while pacing continuous radio streams.
+const RADIO_PACE_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Token-bucket byte-rate pacer for continuous MP3 radio streams. Prevents aggressive clients from
+/// buffering hours of tracks ahead and triggering completion scrobbles faster than realtime.
+struct StreamPacer {
+    bytes_per_sec: f64,
+    burst_bytes: f64,
+    tokens: f64,
+    last: tokio::time::Instant,
+}
+
+impl StreamPacer {
+    fn new(bitrate_kbps: i32) -> Self {
+        let bytes_per_sec = f64::from(bitrate_kbps.max(32)) * 1000.0 / 8.0;
+        let burst_bytes = bytes_per_sec * RADIO_PACE_BURST_SECONDS;
+        Self {
+            bytes_per_sec,
+            burst_bytes,
+            tokens: burst_bytes,
+            last: tokio::time::Instant::now(),
+        }
+    }
+
+    async fn wait_for(&mut self, bytes: usize, cancel: &CancellationToken) -> anyhow::Result<()> {
+        let now = tokio::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.bytes_per_sec).min(self.burst_bytes);
+        let need = bytes as f64;
+        if self.tokens < need {
+            let wait = Duration::from_secs_f64((need - self.tokens) / self.bytes_per_sec);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(OperationCanceled.into()),
+                () = tokio::time::sleep(wait) => {}
+            }
+            self.last = tokio::time::Instant::now();
+            self.tokens = 0.0;
+        } else {
+            self.tokens -= need;
+        }
+        Ok(())
     }
 }
 

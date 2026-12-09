@@ -39,6 +39,16 @@ struct Library(Arc<FakeLocalLibrary>);
 
 #[async_trait]
 impl ILocalLibraryService for Library {
+    fn kept_version(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Option<crate::services::local::KeptFile> {
+        None
+    }
+
     async fn get_local_path_for_external_song(&self, provider: &str, id: &str) -> Option<String> {
         self.0.get_local_path_for_external_song(provider, id).await
     }
@@ -338,7 +348,7 @@ fn kept_teardrop() -> Song {
         "Teardrop",
         "Mezzanine",
         "teardrop",
-        RecordingProof::AsHeard { video_id: None },
+        RecordingProof::as_heard(None),
     )
 }
 
@@ -486,7 +496,7 @@ async fn a_file_waits_for_an_ended_follow_that_may_still_import() {
                 "Angel",
                 "Mezzanine",
                 "angel",
-                RecordingProof::AsHeard { video_id: None },
+                RecordingProof::as_heard(None),
             ),
             &RequestedIdentity::new("Massive Attack", "Angel", "Mezzanine", Some(1)),
             DownloadSource::YouTube,
@@ -513,7 +523,7 @@ async fn a_kept_copy_filed_under_a_various_artists_pick_is_held_by_its_album() {
         "Against All Odds",
         "Live Aid",
         "against",
-        RecordingProof::AsHeard { video_id: None },
+        RecordingProof::as_heard(None),
     );
 
     let placement = rig
@@ -862,6 +872,31 @@ fn a_copy_never_lands_over_a_file_or_leaves_half_a_file() {
     copy_new(&from, &elsewhere).expect("copied");
     assert_eq!(std::fs::read(&elsewhere).expect("copied"), b"the kept copy");
     assert!(from.is_file(), "a copy leaves its source");
+}
+
+/// T34. A copy held for a follow is filed under a name with a fresh id in front, so no other folder
+/// can hold the same path by chance.
+#[tokio::test]
+async fn a_held_copy_is_named_with_a_fresh_id() {
+    let rig = Rig::new();
+    rig.follow("rg-mezzanine", "Massive Attack", "Mezzanine", false);
+
+    let placement = rig
+        .place(&kept_teardrop(), &teardrop_request(), DownloadSource::YouTube)
+        .await;
+
+    let name = Path::new(&placement.path)
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    let prefixed = name.len() > 33
+        && name.as_bytes()[32] == b'-'
+        && name.as_bytes()[..32]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+    assert!(prefixed, "{name}");
+    assert_eq!(&name[33..], "03 - Teardrop.flac");
 }
 
 /// The held file is filed against the folders there when it is placed: an album folder of

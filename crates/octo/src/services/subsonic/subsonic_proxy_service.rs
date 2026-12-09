@@ -6,6 +6,7 @@
 //! and [`SubsonicProxyService::with_request`] makes the request-scoped copy a handler uses. Both
 //! are cheap handles onto one shared client.
 
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
@@ -108,6 +109,8 @@ pub struct IncomingRequest {
     /// The family gate's reading of this request, while Family is on: its parameters are the
     /// ones every handler reads.
     gate: Option<GateReading>,
+    /// The person the request came from, as Octo worked it out, for the calls made for them.
+    client: Option<IpAddr>,
 }
 
 impl IncomingRequest {
@@ -119,10 +122,12 @@ impl IncomingRequest {
             body,
             query_values: OnceLock::new(),
             gate: None,
+            client: None,
         }
     }
 
-    /// The request a handler was given, with the family gate's reading of it when there is one.
+    /// The request a handler was given, with the family gate's reading of it when there is one,
+    /// and the client the first layer of the pipeline worked out.
     pub fn from_parts(parts: &axum::http::request::Parts, body: Bytes) -> Self {
         let mut incoming = Self::new(
             parts.method.clone(),
@@ -131,7 +136,20 @@ impl IncomingRequest {
             body,
         );
         incoming.gate = GateReading::of(&parts.extensions).cloned();
+        incoming.client = crate::middleware::client_address::ClientAddress::of(&parts.extensions);
         incoming
+    }
+
+    /// The same request made for the person at `client`: for a request built by hand for a
+    /// person (a sign-in check, a native call), which carries no extensions to read it from.
+    pub fn with_client(mut self, client: Option<IpAddr>) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// The person the request came from, as Octo worked it out.
+    pub fn client(&self) -> Option<IpAddr> {
+        self.client
     }
 
     /// The request's content type.
@@ -231,6 +249,16 @@ pub struct RawRelayResult {
     pub response_headers: Vec<(String, String)>,
 }
 
+/// A relay answered as it arrives: the upstream status, the allowlisted headers (with
+/// `Content-Length` unless Navidrome guessed it), the upstream content type when it gave one, and
+/// the body as a stream that is never read whole.
+pub struct StreamedRelay {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub response_headers: Vec<(String, String)>,
+    pub body: Body,
+}
+
 /// Headers forwarded to Navidrome so its native /api/* endpoints (used by Navidrome-mode
 /// clients like Feishin) authenticate and behave correctly.
 const FORWARD_REQUEST_HEADERS: [&str; 8] = [
@@ -275,6 +303,24 @@ const STREAMING_REQUIRED_HEADERS: [&str; 5] = [
     "Last-Modified",
 ];
 
+/// Tells Navidrome who a call is made for: `X-Forwarded-For` and `X-Real-IP` with the one
+/// address, canonical and with no port. Octo writes both itself and never copies the client's
+/// own forwarding or identity headers (the request headers sent on are an allowlist, and neither
+/// `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP` nor `Remote-User` is on it). With no client
+/// (Octo's own calls) nothing is added.
+pub fn with_client_address(
+    request: reqwest::RequestBuilder,
+    client: Option<IpAddr>,
+) -> reqwest::RequestBuilder {
+    let Some(client) = client else {
+        return request;
+    };
+    let client = client.to_canonical().to_string();
+    request
+        .header("X-Forwarded-For", client.as_str())
+        .header("X-Real-IP", client.as_str())
+}
+
 struct ProxyShared {
     client: reqwest::Client,
     stream_client: reqwest::Client,
@@ -289,6 +335,9 @@ struct ProxyShared {
 pub struct SubsonicProxyService {
     shared: Arc<ProxyShared>,
     incoming: Option<Arc<IncomingRequest>>,
+    /// The person the calls are made for when there is no request to read it from (a radio
+    /// stream that outlives its request).
+    client: Option<IpAddr>,
 }
 
 impl SubsonicProxyService {
@@ -308,6 +357,7 @@ impl SubsonicProxyService {
                 settings,
             }),
             incoming: None,
+            client: None,
         }
     }
 
@@ -316,11 +366,28 @@ impl SubsonicProxyService {
         SubsonicProxyService {
             shared: Arc::clone(&self.shared),
             incoming: Some(incoming),
+            client: None,
+        }
+    }
+
+    /// This proxy with its calls made for the person at `client` (none: for nobody).
+    pub fn for_client(&self, client: Option<IpAddr>) -> Self {
+        SubsonicProxyService {
+            shared: Arc::clone(&self.shared),
+            incoming: self.incoming.clone(),
+            client,
         }
     }
 
     pub fn incoming(&self) -> Option<&IncomingRequest> {
         self.incoming.as_deref()
+    }
+
+    /// The person these calls are made for: the one named with [`Self::for_client`], else the
+    /// client of the request they are scoped to. None for Octo's own calls.
+    pub fn client(&self) -> Option<IpAddr> {
+        self.client
+            .or_else(|| self.incoming.as_deref().and_then(IncomingRequest::client))
     }
 
     fn url_setting(&self) -> Option<String> {
@@ -337,7 +404,8 @@ impl SubsonicProxyService {
 
     /// Relays a request to the Subsonic server and returns the response: `GET
     /// {Url}/{endpoint}?{query}`, one `/` between them however the endpoint is spelled, with no
-    /// forwarded headers and no body. A non-success status is a
+    /// forwarded headers and no body, only the client's address when there is one. A non-success
+    /// status is a
     /// [`RelayError::Http`]. Takes the parameter dictionary or, for batch endpoints whose repeated
     /// keys the dictionary cannot hold, a list of pairs.
     pub async fn relay<I, K, V>(&self, endpoint: &str, parameters: I) -> Result<RelayResponse, RelayError>
@@ -351,10 +419,7 @@ impl SubsonicProxyService {
         let url = upstream_url(&base, endpoint, &query);
         let target = request_url(&url)?;
 
-        let response = self
-            .shared
-            .client
-            .get(target)
+        let response = with_client_address(self.shared.client.get(target), self.client())
             .send()
             .await
             .map_err(RelayError::from_reqwest)?;
@@ -396,10 +461,7 @@ impl SubsonicProxyService {
         let url = upstream_url(&base, endpoint, &query);
         let target = request_url(&url)?;
 
-        let response = self
-            .shared
-            .client
-            .get(target)
+        let response = with_client_address(self.shared.client.get(target), self.client())
             .send()
             .await
             .map_err(RelayError::from_reqwest)?;
@@ -457,6 +519,7 @@ impl SubsonicProxyService {
                 }
             }
         }
+        request = with_client_address(request, self.client());
 
         let response = request.send().await.map_err(RelayError::from_reqwest)?;
         let status = response.status().as_u16();
@@ -484,6 +547,83 @@ impl SubsonicProxyService {
             body,
             content_type,
             response_headers,
+        })
+    }
+
+    /// [`Self::relay_raw`]'s request (the caller's method, body, content type, allowlisted
+    /// headers and address, plus `If-Range`), answered as it arrives: sent on the streaming
+    /// client, whose body is never under a whole-request timeout, with only the wait for the
+    /// headers bounded. A library download, stream or transcode reaches the client at the
+    /// client's own pace, and Octo never holds it whole.
+    pub async fn relay_streamed<I, K, V>(
+        &self,
+        endpoint: &str,
+        parameters: I,
+    ) -> Result<StreamedRelay, RelayError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let base = self.configured_url()?;
+        let incoming = self.incoming.as_deref();
+        let method = incoming.map_or(Method::GET, |r| r.method.clone());
+        let raw_body = incoming.and_then(IncomingRequest::raw_body);
+
+        let parameters = owned_pairs(parameters);
+        let query = self.build_query(parameters.iter().map(|(k, v)| (k, v)), raw_body.is_some());
+        let url = format!("{}/{endpoint}?{query}", base.trim_end_matches('/'));
+        let target = request_url(&url)?;
+        let mut request = self.shared.stream_client.request(method, target);
+
+        if let Some(body) = raw_body {
+            request = request.body(body.clone());
+            if let Some(content_type) = incoming
+                .and_then(IncomingRequest::content_type)
+                .filter(|c| !c.is_empty())
+            {
+                request = request.header(header::CONTENT_TYPE, content_type);
+            }
+        }
+        if let Some(incoming) = incoming {
+            for name in FORWARD_REQUEST_HEADERS.iter().copied().chain(["If-Range"]) {
+                if let Some(value) = joined_request_header(&incoming.headers, name) {
+                    request = request.header(name, value);
+                }
+            }
+        }
+        request = with_client_address(request, self.client());
+
+        // The timeout bounds the wait for the headers; the body then streams freely.
+        let response = match tokio::time::timeout(DEFAULT_TIMEOUT, request.send()).await {
+            Ok(result) => result.map_err(RelayError::from_reqwest)?,
+            Err(_) => return Err(RelayError::Canceled(timeout_message(DEFAULT_TIMEOUT))),
+        };
+        let status = response.status();
+        let content_type = content_type_of(response.headers());
+        // A transcode's length is Navidrome's guess: left out, and an early end tolerated.
+        let estimate = length_may_be_estimate(status, response.headers(), &parameters);
+        let mut response_headers = Vec::new();
+        for name in FORWARD_RESPONSE_HEADERS.iter().copied().chain(["Content-Length"]) {
+            if estimate && name == "Content-Length" {
+                continue;
+            }
+            for value in response_header_values(response.headers(), name) {
+                response_headers.push((name.to_string(), value));
+            }
+        }
+        let body = if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+            Body::empty()
+        } else if estimate {
+            Body::from_stream(tolerate_early_end(response, endpoint))
+        } else {
+            Body::from_stream(response.bytes_stream())
+        };
+        Ok(StreamedRelay {
+            status: status.as_u16(),
+            content_type,
+            response_headers,
+            body,
         })
     }
 
@@ -561,7 +701,7 @@ impl SubsonicProxyService {
         // gives one slash before rest/stream.
         let url = format!("{}/rest/stream?{query}", self.url_setting().unwrap_or_default());
         let target = request_url(&url)?;
-        let mut request = self.shared.stream_client.get(target);
+        let mut request = with_client_address(self.shared.stream_client.get(target), self.client());
 
         // Forward Range headers for progressive streaming support (iOS clients)
         for name in ["Range", "If-Range"] {
@@ -664,7 +804,8 @@ impl SubsonicProxyService {
         let parameters = owned_pairs(parameters);
         let query = self.build_query(parameters.iter().map(|(k, v)| (k, v)), false);
         let url = format!("{}/{endpoint}?{query}", base.trim_end_matches('/'));
-        let mut request = self.shared.stream_client.get(request_url(&url)?);
+        let mut request =
+            with_client_address(self.shared.stream_client.get(request_url(&url)?), self.client());
         if let Some(incoming) = self.incoming.as_deref() {
             for name in FORWARD_REQUEST_HEADERS {
                 if let Some(value) = joined_request_header(&incoming.headers, name) {
@@ -716,11 +857,11 @@ impl SubsonicProxyService {
             .join("&");
         let url = format!("{}/rest/stream?{query}", base.trim_end_matches('/'));
         let target = request_url(&url)?;
-        let response =
-            match tokio::time::timeout(DEFAULT_TIMEOUT, self.shared.stream_client.get(target).send()).await {
-                Ok(result) => result.map_err(RelayError::from_reqwest)?,
-                Err(_) => return Err(RelayError::Canceled(timeout_message(DEFAULT_TIMEOUT))),
-            };
+        let request = with_client_address(self.shared.stream_client.get(target), self.client());
+        let response = match tokio::time::timeout(DEFAULT_TIMEOUT, request.send()).await {
+            Ok(result) => result.map_err(RelayError::from_reqwest)?,
+            Err(_) => return Err(RelayError::Canceled(timeout_message(DEFAULT_TIMEOUT))),
+        };
         if !response.status().is_success() {
             return Ok(None);
         }
@@ -737,6 +878,7 @@ impl SubsonicProxyService {
             content_range: None,
             video_id: None,
             itag: None,
+            seconds: None,
         }))
     }
 }

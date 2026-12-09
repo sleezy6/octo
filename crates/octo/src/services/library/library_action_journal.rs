@@ -1,6 +1,6 @@
 //! The write-ahead ledger for library actions, `<config>/library-actions.json`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::PathSource;
+use super::library_action_policy::LibraryActionPolicy;
 use crate::services::state_file;
 
 /// What happened to one library action. Written as its number.
@@ -75,6 +76,50 @@ pub fn action_name(action: LibraryAction) -> &'static str {
     }
 }
 
+/// The path a library action came through. Absent means an app or Octo's own work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Via {
+    /// A person signed in on the dashboard.
+    Dashboard,
+}
+
+impl Via {
+    pub fn is_dashboard(&self) -> bool {
+        matches!(self, Via::Dashboard)
+    }
+}
+
+/// What a journal entry records about its run: whether it only rehearsed, and the path it came
+/// through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JournalStamp {
+    pub rehearsed: bool,
+    pub via: Option<Via>,
+}
+
+impl JournalStamp {
+    /// For an entry that records what the run decided to do.
+    pub fn of(policy: &LibraryActionPolicy) -> Self {
+        JournalStamp {
+            rehearsed: policy.rehearse(),
+            via: mark(policy),
+        }
+    }
+
+    /// For an entry that records something that really happened, whatever the rehearsal setting.
+    pub fn happened(policy: &LibraryActionPolicy) -> Self {
+        JournalStamp {
+            rehearsed: false,
+            via: mark(policy),
+        }
+    }
+}
+
+fn mark(policy: &LibraryActionPolicy) -> Option<Via> {
+    policy.from_dashboard().then_some(Via::Dashboard)
+}
+
 /// One library action, as the journal records it, its fields in the state file's order.
 /// Serialized by hand ([`Serialize`] below) because the file also carries the computed
 /// `BlocksDownloads`.
@@ -107,6 +152,10 @@ pub struct LibraryActionEntry {
     pub detail: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
+    /// The path the action came through. None for an app or Octo's own work, and for every entry
+    /// an older build wrote.
+    #[serde(default)]
+    pub via: Option<Via>,
     #[serde(default = "datetime::min_value", with = "datetime::utc")]
     pub at_utc: DateTime<Utc>,
     /// Whether Navidrome kept a replaced song as the same song; None until checked.
@@ -134,12 +183,21 @@ pub struct LibraryActionEntry {
 /// as Wrong version does is an action of its own.
 pub const PICK_SUFFIX: &str = ":pick";
 
+/// What the file fingerprint in the keys of a duplicate fix's own entries starts with
+/// (`BetterQuality|<id>|keep-marks:<ticks>`, `Delete|<id>|keep-marks:<ticks>`). Library health's
+/// start pass settles these entries; [`LibraryActionJournal::reconcile`] leaves them alone.
+pub const KEEP_MARKS_MARK: &str = "keep-marks:";
+
 /// One Soulseek user's file, as the rejected peer registry keys it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DeniedSource {
     pub username: String,
     pub filename: String,
+    /// The song scope of the one refusal Put back lifts, when the refusal was one song's. None for
+    /// a refusal of the file for every song.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 impl LibraryActionEntry {
@@ -173,6 +231,8 @@ impl Serialize for LibraryActionEntry {
             state: LibraryActionState,
             detail: &'a Option<String>,
             dry_run: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            via: Option<Via>,
             #[serde(with = "datetime::utc")]
             at_utc: DateTime<Utc>,
             history_kept: Option<bool>,
@@ -197,6 +257,7 @@ impl Serialize for LibraryActionEntry {
             state: self.state,
             detail: &self.detail,
             dry_run: self.dry_run,
+            via: self.via,
             at_utc: self.at_utc,
             history_kept: self.history_kept,
             revealed_path: &self.revealed_path,
@@ -580,17 +641,14 @@ impl LibraryActionJournal {
     pub fn reconcile(&self, restore_original: Option<&dyn Fn(&str) -> bool>) -> usize {
         let _reconciling = self.reconcile_lock.lock();
         let mut reconciled = 0;
-        for entry in self.pending() {
-            let quarantine = entry
-                .quarantine_path
-                .as_deref()
-                .filter(|recorded| !recorded.is_empty() && file_exists(recorded));
-            let source_present = entry
-                .source_path
-                .as_deref()
-                .is_some_and(|source| !source.is_empty() && file_exists(source));
-            let (state, detail) = Self::resolve(&entry, quarantine, source_present, restore_original);
-            self.complete(&entry.key, state, Some(&detail), None, None, None);
+        // A duplicate fix's own entries wait for Library health's start pass, which holds the
+        // claims on their files; settling them here would act on those files under it.
+        for entry in self
+            .pending()
+            .into_iter()
+            .filter(|entry| !entry.key.contains(KEEP_MARKS_MARK))
+        {
+            self.settle(&entry, restore_original);
             reconciled += 1;
         }
 
@@ -599,6 +657,43 @@ impl LibraryActionJournal {
             info!("Library actions reconciled {reconciled} interrupted entr(ies)");
         }
         reconciled
+    }
+
+    /// [`Self::reconcile`]'s rules over just the Pending entries `keys` names, with nothing put
+    /// back: the entries of a stopped duplicate fix that no trash note names, which Library
+    /// health's start pass hands here. Answers how many were settled.
+    pub fn reconcile_named(&self, keys: &[String]) -> usize {
+        let _reconciling = self.reconcile_lock.lock();
+        let named: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut settled = 0;
+        for entry in self
+            .pending()
+            .into_iter()
+            .filter(|entry| named.contains(entry.key.as_str()))
+        {
+            self.settle(&entry, None);
+            settled += 1;
+        }
+
+        if settled > 0 {
+            self.flush();
+            info!("Library actions settled {settled} entr(ies) a stopped duplicate fix left");
+        }
+        settled
+    }
+
+    /// One Pending entry, moved to the state its files say it reached.
+    fn settle(&self, entry: &LibraryActionEntry, restore_original: Option<&dyn Fn(&str) -> bool>) {
+        let quarantine = entry
+            .quarantine_path
+            .as_deref()
+            .filter(|recorded| !recorded.is_empty() && file_exists(recorded));
+        let source_present = entry
+            .source_path
+            .as_deref()
+            .is_some_and(|source| !source.is_empty() && file_exists(source));
+        let (state, detail) = Self::resolve(entry, quarantine, source_present, restore_original);
+        self.complete(&entry.key, state, Some(&detail), None, None, None);
     }
 
     fn resolve(

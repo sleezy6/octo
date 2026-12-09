@@ -24,12 +24,13 @@
 //! its claims are let go of only once its last file operation is over, and a panic lets go of
 //! them too.
 //!
-//! Octo writes a marker file ([`POOL_MARKER`]) in the pool folder when Family is turned on. A
-//! pool folder without it is taken for an empty mount point where the members disk should be:
+//! Octo writes a marker file ([`POOL_MARKER`]) with a random token in the pool folder when
+//! Family is turned on, and keeps the token in `family-pool.json`. A pool folder whose marker
+//! does not carry that token is taken for an empty mount point where the members disk should be:
 //! no record is forgotten and no member download is placed there until it is back.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
@@ -61,6 +62,10 @@ use crate::services::common::album_identity::{self, AlbumIdentity, LayoutTags, S
 use crate::services::common::base_download_service::{
     Filed, PLACEMENT, choose_loose, file_values, mapping_at, values_from_tags,
 };
+use crate::services::common::folder_token::{
+    MarkerRead, ProofTimes, look_within, marker_text, new_token, place_marker_now, read_marker_file_now,
+    remove_unplaced_markers_now,
+};
 use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate as MusicFolderGate};
 use crate::services::library::tidy::layout_pass::{LayoutMapping, kept_values};
 use crate::services::library::{LibraryActionQuarantine, PathSource, ResolvedSongFile};
@@ -75,14 +80,12 @@ pub const POOL_FOLDER: &str = ".pool";
 /// out of every library.
 pub const KEPT_FOLDER: &str = ".kept";
 
-/// The file Octo writes in the pool folder when Family is turned on. A pool folder without it
-/// is not swept and takes no new member downloads.
+/// The file Octo writes in the pool folder when Family is turned on. A pool folder whose marker
+/// does not carry the token Octo keeps for it is not swept and takes no new member downloads.
 pub const POOL_MARKER: &str = ".octo-pool";
 
-/// What the marker file says, for anyone who finds it.
-const POOL_MARKER_TEXT: &str =
-    "Octo keeps the family's downloads in this folder. Leave this file here; without it Octo takes the folder for a disk that is not mounted.
-";
+/// The marker file's first line, for anyone who finds it; its token line follows.
+const POOL_MARKER_HEAD: &str = "Octo keeps the family's downloads in this folder. Leave this file here; without it Octo takes the folder for a disk that is not mounted.";
 
 /// What a member reads when their download cannot be placed because the pool folder lacks its
 /// marker file.
@@ -248,6 +251,14 @@ pub enum NotMarked {
         "none of the {recorded} family downloads Octo recorded is in the pool folder, so the members disk may not be mounted"
     )]
     DiskMissing { recorded: usize },
+    /// The pool was marked before, its marker is not there, and nothing recorded shows the folder
+    /// is the pool: only turning Family on again marks it.
+    #[error("the pool folder has no Octo marker yet")]
+    NoMarker,
+    /// The pool folder, its marker or the members folder could not be read, or did not answer in
+    /// time.
+    #[error("the pool folder could not be read; its disk may not be mounted or may not be answering")]
+    Unreadable,
     /// Writing it failed.
     #[error("{0}")]
     Io(io::Error),
@@ -351,8 +362,9 @@ impl MemberStars for NavidromeMemberStars {
 pub trait FamilyPlacement: Send + Sync {
     /// Where member downloads are placed (the pool folder); None while Family is off.
     fn pool_root(&self) -> Option<String>;
-    /// Whether a member's download may be placed in the pool now: the pool folder holds Octo's
-    /// marker file ([`POOL_MARKER`]). Always true while Family is off.
+    /// Whether a member's download may be placed in the pool now: the pool folder's marker file
+    /// ([`POOL_MARKER`]) carries the token Octo keeps for it, after the marker rules took a disk
+    /// that came late. Always true while Family is off.
     async fn placement_ready(&self) -> bool;
     /// Whether a path is a file in the pool.
     fn is_pool_path(&self, path: &str) -> bool;
@@ -404,9 +416,21 @@ pub trait MemberCopies: Send + Sync {
     /// in another member's library, or in a shared library they cannot see. None for everyone
     /// else, whose favorite goes on `library_id` itself.
     async fn own_copy_of(&self, who: &str, key: &str, library_id: &str) -> Option<String>;
+    /// Whether the pool already holds a copy of that song for `who`: a record of one with their
+    /// ref, never the place a copy would go. False when no copy was made or is recorded.
+    async fn has_own_copy(&self, who: &str, key: &str, library_id: &str) -> bool {
+        self.own_copy_of(who, key, library_id).await.is_some()
+    }
     /// The library song id of `who`'s copy at `link`, once the library index finds it in their
     /// own library. None when it never shows.
     async fn own_song_at(&self, who: &str, link: &str) -> Option<String>;
+    /// Whether `who` sees the library song `library_id`: the owner sees every library but a
+    /// member's own, and a member sees their own and the shared libraries they are given. A song
+    /// whose library is not known is seen.
+    async fn sees(&self, who: &str, library_id: &str) -> bool {
+        let _ = (who, library_id);
+        true
+    }
 }
 
 /// A member's star or playlist entry to carry over to the song's new id once the index finds
@@ -418,6 +442,19 @@ struct Remap {
     starred: bool,
     new_path: String,
     scope: String,
+}
+
+/// How many moves into the shared library the pool keeps for settles still to come; the oldest
+/// goes first.
+const MOVES_KEPT: usize = 256;
+
+/// A pool file a move into the shared library took for the owner: where it was, the song's
+/// outside ids, and where it is now.
+#[derive(Debug, Clone)]
+struct Moved {
+    from: String,
+    outside_ids: Vec<String>,
+    to: String,
 }
 
 /// A member's star on a song, read before its file moves.
@@ -601,6 +638,15 @@ pub struct FamilyPool {
     /// Pool files sweeps found missing, with when they were first found missing; a file goes
     /// only when a sweep at least [`SWEEP_SPACING`] later finds it missing still.
     misses: Mutex<HashMap<String, Miss>>,
+    /// Held while the pool folder's marker is settled, so two settles never write different
+    /// tokens.
+    marking: Mutex<()>,
+    /// Pool files [`Self::for_owner`] moved into the shared library, newest last, so a settle of
+    /// the old path that comes after finds the file. Kept in memory only: the download a settle
+    /// answers for runs in this process, so after a restart no settle of an old path comes. Each
+    /// goes when a settle uses it or a new file is recorded at its old path, and only the newest
+    /// [`MOVES_KEPT`] are kept.
+    moves: Mutex<VecDeque<Moved>>,
     /// The wall clock, for what the log says.
     clock: RwLock<Clock>,
     /// The steady clock sweeps are spaced by.
@@ -633,6 +679,7 @@ impl FamilyPool {
 
     /// The same pool, waiting for the index on another schedule (tests).
     pub fn with_timing(parts: PoolParts, timing: PoolTiming) -> Arc<Self> {
+        super::members_place::start_legacy_look();
         let quarantine = Arc::new(LibraryActionQuarantine::new(Arc::clone(&parts.settings)));
         let mode = if parts.store.link_state().copies {
             LinkMode::Copy
@@ -656,6 +703,8 @@ impl FamilyPool {
             write_gate: OnceLock::new(),
             last_sweep: Mutex::new(None),
             misses: Mutex::new(HashMap::new()),
+            marking: Mutex::new(()),
+            moves: Mutex::new(VecDeque::new()),
             clock: RwLock::new(Clock::system()),
             steady: RwLock::new(SteadyClock::system()),
             timing,
@@ -847,60 +896,145 @@ impl FamilyPool {
         self.link_status()
     }
 
-    /// Whether the pool folder holds Octo's marker file ([`POOL_MARKER`]): it is the disk Octo
+    /// The token Octo keeps for the pool folder's marker, when it wrote or took one.
+    fn marker_token(&self) -> Option<String> {
+        self.store.link_state().marker_token
+    }
+
+    /// Whether the pool folder's marker carries the token Octo keeps for it: it is the disk Octo
     /// placed members' downloads on, and not an empty mount point where that disk should be.
+    /// Reads the disk on the calling thread.
     pub fn pool_ready(&self) -> bool {
-        Path::new(&self.pool_root_path()).join(POOL_MARKER).is_file()
+        marked_with(Path::new(&self.pool_root_path()), self.marker_token().as_deref())
     }
 
-    /// Writes the marker file in the pool folder, making the folder first. Done when Family is
-    /// turned on.
-    pub fn mark_pool_root(&self) -> io::Result<()> {
-        let root = PathBuf::from(self.pool_root_path());
-        make_dirs(&root)?;
+    /// Writes a marker with a fresh token in the pool folder `root`, making the folder first, and
+    /// keeps the token. On the calling thread; the caller holds `marking`.
+    fn mint_marker_now(&self, root: &Path) -> io::Result<()> {
+        make_dirs(root)?;
         let marker = root.join(POOL_MARKER);
-        if marker.is_file() {
-            return Ok(());
-        }
-        std::fs::write(&marker, POOL_MARKER_TEXT)
+        remove_unplaced_markers_now(&marker);
+        let token = new_token();
+        place_marker_now(&marker, &marker_text(POOL_MARKER_HEAD, &token))?;
+        self.store
+            .set_link_state(|links| links.marker_token = Some(token));
+        info!("FAMILY marked {} as the family pool", root.display());
+        Ok(())
     }
 
-    /// Writes the marker file when the pool folder plainly is the pool: nothing is recorded yet
-    /// (so nothing could be forgotten by mistake), or a recorded file is there. A folder with
-    /// records but none of their files is left without one: it is most likely an empty mount
-    /// point, and members' downloads wait until the disk is back. Done when Family is turned
-    /// on, and when Octo starts with Family on. Answers why the marker is not there now.
-    pub fn mark_when_plainly_ours(&self) -> Result<(), NotMarked> {
+    /// Marks the pool folder as the pool unless its marker already carries the token Octo keeps:
+    /// a marker with a fresh token, the folder made first. For a pool known to be the pool (tests
+    /// set their pool up with it).
+    pub fn mark_pool_root(&self) -> io::Result<()> {
+        let _turn = self.marking.lock();
         if self.pool_ready() {
             return Ok(());
         }
+        self.mint_marker_now(Path::new(&self.pool_root_path()))
+    }
+
+    /// Settles the pool folder's marker by what plainly shows the folder is the pool, on the
+    /// calling thread (the caller holds `marking`). "Proven" means a recorded file is there; the
+    /// look stops at the first one.
+    ///
+    /// - The marker carries the kept token: ready.
+    /// - A marker with another token, or one an older Octo wrote, with nothing recorded or one
+    ///   record proven: taken (an older marker is written again with a fresh token), its token
+    ///   kept. With records and none proven: [`NotMarked::DiskMissing`].
+    /// - No marker (or no pool folder under a members folder that reads): one record proven, or
+    ///   no token kept and nothing recorded (a fresh pool), or `explicit` (Family is being turned
+    ///   on) with nothing recorded: a fresh marker. Records with none proven:
+    ///   [`NotMarked::DiskMissing`]. A token kept, nothing recorded, not explicit:
+    ///   [`NotMarked::NoMarker`].
+    /// - Anything unreadable: [`NotMarked::Unreadable`].
+    fn settle_marker_now(&self, explicit: bool) -> Result<(), NotMarked> {
+        let root = PathBuf::from(self.pool_root_path());
+        let stored = self.marker_token();
+        let found = read_pool_marker_now(&root);
+        match (&found, &stored) {
+            (PoolMarker::Token(token), Some(stored)) if token == stored => return Ok(()),
+            (PoolMarker::Unreadable, _) => return Err(NotMarked::Unreadable),
+            _ => {}
+        }
         let recorded = self.store.list();
-        let ours = recorded.is_empty() || recorded.iter().any(|file| Path::new(&file.path).is_file());
-        if !ours {
+        let proven = recorded
+            .iter()
+            .any(|file| std::fs::metadata(&file.path).is_ok_and(|meta| meta.is_file()));
+        if !recorded.is_empty() && !proven {
             return Err(NotMarked::DiskMissing {
                 recorded: recorded.len(),
             });
         }
-        self.mark_pool_root().map_err(NotMarked::Io)
+        match found {
+            PoolMarker::Token(token) => {
+                self.store
+                    .set_link_state(|links| links.marker_token = Some(token));
+                info!("FAMILY took {} as the family pool", root.display());
+                Ok(())
+            }
+            PoolMarker::OldText => self.mint_marker_now(&root).map_err(NotMarked::Io),
+            PoolMarker::Absent | PoolMarker::FolderMissing => {
+                if proven || stored.is_none() || explicit {
+                    self.mint_marker_now(&root).map_err(NotMarked::Io)
+                } else {
+                    Err(NotMarked::NoMarker)
+                }
+            }
+            PoolMarker::Unreadable => Err(NotMarked::Unreadable),
+        }
     }
 
-    /// [`Self::mark_when_plainly_ours`], saying in the log why the marker is not there. Answers
-    /// whether it is there now.
+    /// [`Self::settle_marker_now`] on a helper thread, waited on for at most the folder look
+    /// limit ([`ProofTimes::check_within`]), taking `marking` with the same limit: a members disk
+    /// that does not answer is [`NotMarked::Unreadable`] and never holds its caller longer. Blocks
+    /// the calling thread; async callers run it on a blocking thread.
+    fn settle_marker_within(&self, explicit: bool) -> Result<(), NotMarked> {
+        let Some(pool) = self.arc() else {
+            return Err(NotMarked::Unreadable);
+        };
+        let limit = ProofTimes::default().check_within;
+        look_within(limit, move || {
+            let Some(_turn) = pool.marking.try_lock_for(limit) else {
+                return Err(NotMarked::Unreadable);
+            };
+            pool.settle_marker_now(explicit)
+        })
+        .unwrap_or(Err(NotMarked::Unreadable))
+    }
+
+    /// Settles the pool folder's marker ([`Self::settle_marker_now`]) within the folder look
+    /// limit. `explicit` is true when Family is being turned on, false at start. Answers why the
+    /// folder is not taken for the pool now.
+    pub fn mark_when_plainly_ours(&self, explicit: bool) -> Result<(), NotMarked> {
+        self.settle_marker_within(explicit)
+    }
+
+    /// [`Self::mark_when_plainly_ours`] as Octo starts, saying in the log why the pool folder is
+    /// not taken for the pool. Answers whether it is now.
     pub fn keep_marker(&self) -> bool {
-        match self.mark_when_plainly_ours() {
+        let root = self.pool_root_path();
+        match self.mark_when_plainly_ours(false) {
             Ok(()) => true,
             Err(NotMarked::DiskMissing { recorded }) => {
                 warn!(
-                    "FAMILY {} has no {POOL_MARKER} file and none of the {recorded} pool files Octo recorded; its disk may not be mounted, so no member download is placed there until it is",
-                    self.pool_root_path()
+                    "FAMILY {root} has no {POOL_MARKER} file of its own and none of the {recorded} pool files Octo recorded; its disk may not be mounted, so no member download is placed there until it is"
+                );
+                false
+            }
+            Err(NotMarked::NoMarker) => {
+                warn!(
+                    "FAMILY {root} has no {POOL_MARKER} file yet; turn Family on again once its disk is mounted. No member download is placed there until then"
+                );
+                false
+            }
+            Err(NotMarked::Unreadable) => {
+                warn!(
+                    "FAMILY could not read {root}; its disk may not be mounted or may not be answering, so no member download is placed there until it does"
                 );
                 false
             }
             Err(NotMarked::Io(e)) => {
-                warn!(
-                    "FAMILY could not write {POOL_MARKER} in {}: {e}",
-                    self.pool_root_path()
-                );
+                warn!("FAMILY could not write {POOL_MARKER} in {root}: {e}");
                 false
             }
         }
@@ -1119,6 +1253,8 @@ impl FamilyPool {
     /// Records a file in the pool (or updates its record).
     pub fn record(&self, file: PoolFile) {
         let _records = self.records.lock();
+        // A move of an older file from this path no longer says where this one is.
+        self.moves.lock().retain(|moved| moved.from != file.path);
         self.store.upsert(file);
     }
 
@@ -1286,9 +1422,10 @@ impl FamilyPool {
     /// Forgets pool files that are no longer on disk (someone deleted one by hand): each
     /// member's link to it goes, and their library is scanned. Sweeps run at most every
     /// [`SWEEP_SPACING`], and a file goes only when a sweep at least that long after the one
-    /// that first missed it misses it still. Nothing goes while the pool folder lacks Octo's
-    /// marker file (a members disk that is not mounted looks like every file gone, and a
-    /// download onto its empty mount point makes the folder look alive). Time is read from the
+    /// that first missed it misses it still. Nothing goes while the pool folder's marker does
+    /// not carry the token Octo keeps for it (a members disk that is not mounted looks like every
+    /// file gone, and a download onto its empty mount point makes the folder look alive), and a
+    /// file counts as missing only when looking at it answers "not found". Time is read from the
     /// steady clock, so a wall clock set back or forward changes nothing. Answers how many
     /// files went.
     pub async fn sweep_dangling(&self) -> usize {
@@ -1316,12 +1453,12 @@ impl FamilyPool {
         let root = self.pool_root_path();
         let paths: Vec<String> = recorded.into_iter().map(|file| file.path).collect();
         let checked = {
-            let root = root.clone();
+            let (root, stored) = (root.clone(), self.marker_token());
             on_disk(move || {
-                Path::new(&root).join(POOL_MARKER).is_file().then(|| {
+                marked_with(Path::new(&root), stored.as_deref()).then(|| {
                     paths
                         .into_iter()
-                        .filter(|path| !Path::new(path).exists())
+                        .filter(|path| not_found(path))
                         .collect::<HashSet<String>>()
                 })
             })
@@ -1329,7 +1466,7 @@ impl FamilyPool {
         };
         let Ok(Some(missing)) = checked else {
             warn!(
-                "FAMILY the pool folder {root} has no {POOL_MARKER} file (its disk may not be mounted); its records are kept as they are"
+                "FAMILY the pool folder {root} does not carry Octo's {POOL_MARKER} token (its disk may not be mounted); its records are kept as they are"
             );
             self.misses.lock().clear();
             return 0;
@@ -1359,8 +1496,10 @@ impl FamilyPool {
                 continue;
             };
             let still_missing = {
-                let path = path.clone();
-                on_disk(move || !Path::new(&path).exists()).await.unwrap_or(false)
+                let (path, root, stored) = (path.clone(), self.pool_root_path(), self.marker_token());
+                on_disk(move || marked_with(Path::new(&root), stored.as_deref()) && not_found(&path))
+                    .await
+                    .unwrap_or(false)
             };
             if !still_missing {
                 continue;
@@ -1598,8 +1737,20 @@ impl FamilyPool {
         let path = path.to_string();
         self.whole(None, move |pool| async move {
             let _claim = pool.claims.claim(&[&path]).await;
+            let outside_ids = pool
+                .store
+                .get(&path)
+                .map(|file| file.outside_ids)
+                .unwrap_or_default();
             match pool.promote_claimed(&path, None).await {
-                Ok(moved) => Some(moved),
+                Ok(moved) => {
+                    // The file left the pool (no record stays for a member who keeps it there):
+                    // a settle of the old path that comes after is answered where it is now.
+                    if pool.store.get(&path).is_none() {
+                        pool.remember_move(&path, outside_ids, &moved);
+                    }
+                    Some(moved)
+                }
                 Err(e) => {
                     warn!("FAMILY could not move {path} into the shared library for the owner: {e}");
                     None
@@ -1607,6 +1758,51 @@ impl FamilyPool {
             }
         })
         .await
+    }
+
+    /// Keeps that the pool file at `from`, of the song with `outside_ids`, moved to `to`, for a
+    /// change that holds the claim on `from`. Only the newest [`MOVES_KEPT`] are kept.
+    fn remember_move(&self, from: &str, outside_ids: Vec<String>, to: &str) {
+        let mut moves = self.moves.lock();
+        moves.retain(|moved| moved.from != from);
+        while moves.len() >= MOVES_KEPT {
+            moves.pop_front();
+        }
+        moves.push_back(Moved {
+            from: from.to_string(),
+            outside_ids,
+            to: to.to_string(),
+        });
+    }
+
+    /// Where the file of a move from `path` into the shared library is now, for a change that
+    /// holds the claim on `path`: only while no file is at `path`, the move was of the song with
+    /// `outside_key` (when one is given) and the file is still where it moved to. A move that
+    /// answers is forgotten.
+    async fn moved_away(&self, path: &str, outside_key: Option<&str>) -> Option<String> {
+        let gone = {
+            let path = path.to_string();
+            !on_disk(move || Path::new(&path).is_file()).await.unwrap_or(true)
+        };
+        if !gone {
+            return None;
+        }
+        let moved = {
+            let mut moves = self.moves.lock();
+            let at = moves.iter().position(|moved| {
+                moved.from == path
+                    && outside_key.is_none_or(|key| {
+                        moved.outside_ids.is_empty()
+                            || moved.outside_ids.iter().any(|id| eq_ignore_case(id, key))
+                    })
+            })?;
+            moves.remove(at)?
+        };
+        let there = {
+            let to = moved.to.clone();
+            on_disk(move || Path::new(&to).is_file()).await.unwrap_or(false)
+        };
+        there.then_some(moved.to)
     }
 
     /// [`Self::promote`] for a change that holds the file's claim already. `leaving` (a member
@@ -2220,17 +2416,43 @@ impl FamilyPool {
                 released.shared += 1;
                 continue;
             }
-            let there = {
-                let path = file.path.clone();
-                on_disk(move || Path::new(&path).is_file()).await.unwrap_or(false)
+            // Some(true): the file is there. Some(false): surely gone (the pool folder carries its
+            // token and the file is not found). None: nothing can be told now.
+            let found = {
+                let (path, root, stored) = (file.path.clone(), self.pool_root_path(), self.marker_token());
+                on_disk(move || {
+                    if std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                        Some(true)
+                    } else if marked_with(Path::new(&root), stored.as_deref()) && not_found(&path) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
             };
-            if !there {
-                self.remove_link_claimed(&file.path, &name).await;
-                {
-                    let _records = self.records.lock();
-                    self.store.remove(&file.path);
+            match found {
+                Some(true) => {}
+                Some(false) => {
+                    self.remove_link_claimed(&file.path, &name).await;
+                    {
+                        let _records = self.records.lock();
+                        self.store.remove(&file.path);
+                    }
+                    continue;
                 }
-                continue;
+                None => {
+                    warn!(
+                        "FAMILY {}'s file {} could not be looked at (the pool's disk may not be mounted); it stays as it was",
+                        name, file.path
+                    );
+                    failure.get_or_insert(PoolError::Io(io::Error::other(
+                        "the family library's disk is not ready",
+                    )));
+                    continue;
+                }
             }
             let outcome = match choice {
                 FilesChoice::Keep => self
@@ -2333,8 +2555,8 @@ impl FamilyPool {
     }
 
     /// Waits until the library index finds a file at `path` (in `library_id` when given),
-    /// reading the index again when it is older than the poll interval. None after
-    /// [`PoolTiming::max_wait`].
+    /// reading the index again when it is older than the poll interval and not holding off
+    /// after a read that failed part way. None after [`PoolTiming::max_wait`].
     pub async fn wait_for_path(&self, path: &str, library_id: Option<i64>) -> Option<IndexedSong> {
         let started = tokio::time::Instant::now();
         loop {
@@ -2345,8 +2567,11 @@ impl FamilyPool {
                 return None;
             }
             let poll = TimeDelta::from_std(self.timing.poll).unwrap_or(TimeDelta::seconds(15));
-            let stale = self.index.refreshed_at().is_none_or(|at| at < Utc::now() - poll);
-            if stale && self.index.refresh().await.is_ok() {
+            // The later of the last read and the last try: a read that failed is not tried again
+            // before the poll interval is up, whatever it answered.
+            let seen = self.index.refreshed_at().max(self.index.last_tried_at());
+            let stale = seen.is_none_or(|at| at < Utc::now() - poll);
+            if stale && !self.index.holding_off() && self.index.refresh().await.is_ok() {
                 continue;
             }
             tokio::time::sleep(self.timing.poll).await;
@@ -2412,15 +2637,22 @@ impl FamilyPlacement for FamilyPool {
         if !self.active() {
             return true;
         }
-        let marker = Path::new(&self.pool_root_path()).join(POOL_MARKER);
-        let ready = on_disk(move || marker.is_file()).await.unwrap_or(false);
-        if !ready {
-            warn!(
-                "FAMILY the pool folder {} has no {POOL_MARKER} file (its disk may not be mounted); a member's download waits until it does",
-                self.pool_root_path()
-            );
+        // A late `/members` mount is found before the pool folder is resolved.
+        super::members_place::refresh_legacy().await;
+        let Some(pool) = self.arc() else {
+            return false;
+        };
+        let root = self.pool_root_path();
+        match on_disk(move || pool.settle_marker_within(false)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(why)) => {
+                warn!(
+                    "FAMILY the pool folder {root} is not ready ({why}); a member's download waits until it is"
+                );
+                false
+            }
+            Err(_) => false,
         }
-        ready
     }
 
     fn is_pool_path(&self, path: &str) -> bool {
@@ -2569,19 +2801,19 @@ impl FamilyPool {
         outside_key: Option<&str>,
     ) -> String {
         if !self.is_pool_path(path) {
-            if self.active() && !members.is_empty() && self.is_shared_file(path) {
-                for member in members {
-                    if self.sees_shared_file(member, path) {
-                        continue;
-                    }
-                    if let Err(e) = self.copy_shared_for(path, member, outside_key, None).await {
-                        warn!("FAMILY could not give {member} a copy of {path}: {e}");
-                    }
-                }
-            }
+            self.settle_shared(path, members, outside_key).await;
             return path.to_string();
         }
-        let _claim = self.claims.claim(&[path]).await;
+        let claim = self.claims.claim(&[path]).await;
+        // An owner's move (an album walk that found this pool copy) took the file into the shared
+        // library before this settle: the answer is where it is now, and its members are served
+        // as for a download that landed there.
+        if let Some(moved) = self.moved_away(path, outside_key).await {
+            drop(claim);
+            info!("FAMILY {path} was moved into the shared library as {moved} before it was settled");
+            self.settle_shared(&moved, members, outside_key).await;
+            return moved;
+        }
         // Members who joined after the file was placed are linked first, so a move keeps it in
         // the pool for any of them who cannot see the shared library.
         for member in members {
@@ -2597,6 +2829,23 @@ impl FamilyPool {
             Err(e) => {
                 warn!("FAMILY could not move {path} into the shared library: {e}");
                 path.to_string()
+            }
+        }
+    }
+
+    /// A settled download that is in a shared library: each of `members` who cannot see that
+    /// library gets a pool copy of it, recorded as a copy of `outside_key`; everyone else sees
+    /// it there.
+    async fn settle_shared(&self, path: &str, members: &[String], outside_key: Option<&str>) {
+        if !self.active() || members.is_empty() || !self.is_shared_file(path) {
+            return;
+        }
+        for member in members {
+            if self.sees_shared_file(member, path) {
+                continue;
+            }
+            if let Err(e) = self.copy_shared_for(path, member, outside_key, None).await {
+                warn!("FAMILY could not give {member} a copy of {path}: {e}");
             }
         }
     }
@@ -2653,9 +2902,57 @@ impl MemberCopies for FamilyPool {
         self.link_path(&place, &member.username)
     }
 
+    async fn has_own_copy(&self, who: &str, key: &str, library_id: &str) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let Ok(member) = self.member_named(who) else {
+            return false;
+        };
+        let theirs = |file: &PoolFile| file.refs.iter().any(|r| eq_ignore_case(r, &member.username));
+        if self
+            .store
+            .find_by_outside_id(key)
+            .is_some_and(|file| theirs(&file))
+        {
+            return true;
+        }
+        self.index
+            .song(library_id)
+            .and_then(|song| self.store.find_by_source(&song.path))
+            .is_some_and(|copy| theirs(&copy))
+    }
+
     async fn own_song_at(&self, who: &str, link: &str) -> Option<String> {
         let library = self.family.member(who)?.personal_library_id?;
         self.wait_for_path(link, Some(library)).await.map(|song| song.id)
+    }
+
+    async fn sees(&self, who: &str, library_id: &str) -> bool {
+        if !self.active() {
+            return true;
+        }
+        let mut library = self.index.library_of(library_id);
+        if library.is_none() {
+            // A song that only just landed may be newer than the index.
+            if let Err(e) = self.index.refresh().await {
+                warn!("FAMILY could not read the library index: {e}");
+            }
+            library = self.index.library_of(library_id);
+        }
+        let Some(library) = library else {
+            return true;
+        };
+        match self.family.member(who) {
+            Some(member) => {
+                member.personal_library_id == Some(library) || sees_shared_library(&member, Some(library))
+            }
+            None => !self
+                .family
+                .members()
+                .iter()
+                .any(|member| member.personal_library_id == Some(library)),
+        }
     }
 }
 
@@ -2699,6 +2996,51 @@ where
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// What the pool folder's marker file says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PoolMarker {
+    /// The marker carries this token.
+    Token(String),
+    /// The marker reads but carries no token (a marker an older Octo wrote).
+    OldText,
+    /// The pool folder is there and holds no marker.
+    Absent,
+    /// The pool folder is not there while the members folder above it reads.
+    FolderMissing,
+    /// The pool folder, its marker or the members folder could not be read.
+    Unreadable,
+}
+
+/// Reads the pool folder `root`'s marker now, on the calling thread.
+fn read_pool_marker_now(root: &Path) -> PoolMarker {
+    match read_marker_file_now(root, &root.join(POOL_MARKER)) {
+        MarkerRead::Token(token) => PoolMarker::Token(token),
+        MarkerRead::OldText => PoolMarker::OldText,
+        MarkerRead::Absent => PoolMarker::Absent,
+        MarkerRead::Unknown => {
+            let parent_reads = root
+                .parent()
+                .is_some_and(|parent| std::fs::metadata(parent).is_ok_and(|meta| meta.is_dir()));
+            match std::fs::metadata(root) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && parent_reads => PoolMarker::FolderMissing,
+                _ => PoolMarker::Unreadable,
+            }
+        }
+    }
+}
+
+/// Whether the pool folder `root`'s marker carries `stored`, the token Octo keeps for it. On the
+/// calling thread.
+fn marked_with(root: &Path, stored: Option<&str>) -> bool {
+    stored.is_some_and(|stored| read_pool_marker_now(root) == PoolMarker::Token(stored.to_string()))
+}
+
+/// Whether `path` is surely not there: looking at it answers "not found". Any other failure (a
+/// disk that does not answer, no permission) tells nothing.
+fn not_found(path: &str) -> bool {
+    matches!(std::fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 /// Waits `pause` before a copy starts (none outside tests).
@@ -2762,6 +3104,8 @@ fn trash_unless_linked(
             duration_seconds: None,
             source: PathSource::LocalMappings,
             album_artist: None,
+            raw_path: None,
+            library_id: None,
         };
         let moved =
             quarantine.move_file_with_sidecars(&file, &places.members, LibraryAction::Delete, "family", true);
@@ -2778,7 +3122,6 @@ fn trash_unless_linked(
         remove_lonely_covers(folder);
         prune_empty(folder, Path::new(&places.pool));
     }
-    quarantine.sweep(&places.members);
     Trashing::Gone
 }
 

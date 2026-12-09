@@ -158,12 +158,30 @@ struct FakeLibrary {
     dir: PathBuf,
     songs: Mutex<Vec<SweepSong>>,
     moved: Mutex<HashMap<String, PathBuf>>,
+    /// When set, the library cannot be read, and this says why.
+    down: Mutex<Option<String>>,
+    /// Whether the library says it is holding off after a failed read.
+    holding: Mutex<bool>,
+    /// How many times `songs` was asked.
+    reads: Mutex<usize>,
 }
 
 #[async_trait]
 impl IdentitySweepLibrary for FakeLibrary {
     async fn songs(&self) -> Option<Vec<SweepSong>> {
+        *self.reads.lock() += 1;
+        if self.down.lock().is_some() {
+            return None;
+        }
         Some(self.songs.lock().clone())
+    }
+
+    fn failure_words(&self) -> Option<String> {
+        self.down.lock().clone()
+    }
+
+    fn holding_off(&self) -> bool {
+        *self.holding.lock()
     }
 
     fn locate(&self, song: &SweepSong) -> Option<String> {
@@ -195,7 +213,7 @@ struct FakeEdits {
 
 #[async_trait]
 impl IdentitySweepEdits for FakeEdits {
-    fn refusal(&self, _: &str) -> Option<String> {
+    fn refusal(&self, _: &LibraryActionPolicy) -> Option<String> {
         None
     }
 
@@ -205,6 +223,7 @@ impl IdentitySweepEdits for FakeEdits {
         user: &str,
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<String>,
+        _: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         self.asked
             .lock()
@@ -234,6 +253,9 @@ impl Setup {
                 dir: dir.path().to_path_buf(),
                 songs: Mutex::new(Vec::new()),
                 moved: Mutex::new(HashMap::new()),
+                down: Mutex::new(None),
+                holding: Mutex::new(false),
+                reads: Mutex::new(0),
             }),
             edits: Arc::new(FakeEdits {
                 dir: dir.path().to_path_buf(),
@@ -425,6 +447,54 @@ async fn a_release_the_audio_is_not_on_loses_every_id_it_gave() {
     assert_eq!(parade.changes.get("recordingId"), None);
 }
 
+/// A library that cannot be read says why on the hold line and when one song is checked.
+/// Fails without: `library_identity_sweep.rs`.
+#[tokio::test]
+async fn a_library_that_cannot_be_read_says_why_in_the_hold_line_and_to_check_one_song() {
+    let setup = Setup::new();
+    let words = "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again.";
+    *setup.library.down.lock() = Some(words.to_string());
+    let sweep = setup.sweep(FakeVerifier::answering(Vec::new()), actions(60));
+
+    sweep.tick().await;
+
+    let status = sweep.status();
+    assert_eq!(
+        (status.state.as_str(), status.reason.as_deref()),
+        ("Paused", Some(words))
+    );
+    assert_eq!(sweep.check_now("a.mp3").await.err().as_deref(), Some(words));
+    assert_eq!(sweep.failure_words().as_deref(), Some(words));
+}
+
+/// A library holding off after a failed read is not asked for its songs on every tick: the hold
+/// line stays, and the songs are asked for again once it lets go. Check one song now is not held.
+/// Fails without: `library_identity_sweep.rs`.
+#[tokio::test]
+async fn a_library_holding_off_is_not_asked_every_tick() {
+    let setup = Setup::new();
+    let words = "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again.";
+    *setup.library.down.lock() = Some(words.to_string());
+    *setup.library.holding.lock() = true;
+    let sweep = setup.sweep(FakeVerifier::answering(Vec::new()), actions(60));
+
+    sweep.tick().await;
+    sweep.tick().await;
+
+    assert_eq!(*setup.library.reads.lock(), 0, "no read while it holds off");
+    let status = sweep.status();
+    assert_eq!(
+        (status.state.as_str(), status.reason.as_deref()),
+        ("Paused", Some(words))
+    );
+    assert!(sweep.check_now("a.mp3").await.is_err());
+    assert_eq!(*setup.library.reads.lock(), 1, "Check one song now reads at once");
+
+    *setup.library.holding.lock() = false;
+    sweep.tick().await;
+    assert_eq!(*setup.library.reads.lock(), 2);
+}
+
 #[tokio::test]
 async fn a_restart_carries_on_from_the_song_it_reached() {
     let setup = Setup::new();
@@ -455,6 +525,10 @@ async fn it_waits_while_a_download_runs_and_does_nothing_when_off_or_paused() {
     let off = setup.sweep(verifier.clone(), actions(0));
     off.tick().await;
     assert_eq!(off.status().state, "Off");
+    assert_eq!(
+        off.status().reason.as_deref(),
+        Some("Set how many songs an hour to check under Tag check on Library health.")
+    );
 
     let sweep = setup.sweep(verifier.clone(), actions(60));
     setup.activity.busy.store(true, Ordering::SeqCst);
@@ -1244,4 +1318,32 @@ async fn a_song_checked_before_loses_its_copies_and_lists_a_track_number_that_sa
     ticks(&sweep, 2).await;
     assert!(verifier.asked().is_empty());
     assert_eq!(setup.edits.asked.lock().len(), 1);
+}
+
+/// Without an AcoustID account the identity sweep, which names recordings, stays paused and says the
+/// review sweep still checks each song's sound; with verification off it says to turn that on.
+#[tokio::test]
+async fn without_an_account_the_identity_sweep_says_the_review_sweep_still_checks_sound() {
+    let setup = Setup::new();
+    setup.song("a.mp3", "Teenagers", "The Black Parade", &[]);
+    let verifier = FakeVerifier::answering(Vec::new());
+    verifier.not_ready.store(true, Ordering::SeqCst);
+    let sweep = setup.sweep(verifier.clone(), actions(60));
+    let line =
+        "Naming recordings needs an AcoustID account; the review sweep checks each song's sound without one.";
+
+    sweep.tick().await;
+    assert_eq!(sweep.status().state, "Paused");
+    assert_eq!(sweep.status().reason.as_deref(), Some(line));
+    assert_eq!(sweep.check_now("a.mp3").await.err().as_deref(), Some(line));
+    assert!(verifier.asked().is_empty());
+
+    let mut off = (*sweep.settings.current()).clone();
+    off.soulseek.verify_downloads = false;
+    sweep.settings.set(off);
+    sweep.tick().await;
+    assert_eq!(
+        sweep.status().reason.as_deref(),
+        Some("Turn on Verify downloads on the Download checks page.")
+    );
 }

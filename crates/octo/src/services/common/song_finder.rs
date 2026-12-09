@@ -14,8 +14,7 @@ use octo_core::fingerprint::recording_identity::RecordingKind;
 use octo_core::lidarr::{LidarrRelease, LidarrTrackRequest};
 use octo_core::models::download::AcquisitionCandidate;
 use octo_core::settings::{
-    DownloadSource, HeartDownloadSource, LibraryAction, LibraryActionSettings, SettingsStore,
-    SoulseekSettings,
+    DownloadSource, HeartDownloadSource, LibraryAction, SettingsStore, SoulseekSettings,
 };
 use octo_core::soulseek::soulseek_link::{OFFLINE_TEXT, SoulseekLinkState};
 use octo_core::soulseek::{RoutingKind, SoulseekFileHit};
@@ -29,15 +28,17 @@ use super::heart_acquisition_coordinator::{GateStart, HeartGates};
 use super::replace_anyway::{self, OtherTake, PickCompare, ReplaceCheck};
 use super::soulseek_hold_store::Holder;
 use super::track_acquisition_queue::{AcquisitionHeld, TrackAcquisitionQueue};
+use crate::controllers::admin::run_caller::DashboardAdmin;
 use crate::services::common::AcquisitionTarget;
-use crate::services::family::LibraryWriteGate;
+use crate::services::family::{LibraryWriteGate, WriteDecision};
 use crate::services::library::library_action_executor::LibraryActionExecutor;
 use crate::services::library::library_action_journal::LibraryActionJournal;
+use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::upgrade_queue::{AudioSummary, UpgradeAsk, UpgradeQueue};
 use crate::services::library::{NavidromeSongPathResolver, UpgradeSources};
 use crate::services::lidarr::{LidarrArtistMusic, LidarrClient, LidarrTrackFetcher};
 use crate::services::local::ILocalLibraryService;
-use crate::services::soulseek::rejected_peer_registry::RejectedPeerRegistry;
+use crate::services::soulseek::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use crate::services::soulseek::soulseek_candidates::{self, Judged};
 use crate::services::soulseek::soulseek_download_service::SoulseekDownloadService;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
@@ -66,6 +67,22 @@ impl FindTarget {
     /// Whether the library song's own file was found to be another take than the studio one.
     pub fn is_another_take(&self) -> bool {
         self.audio_take.is_some_and(|kind| kind != RecordingKind::Studio)
+    }
+
+    /// The song a refused file is remembered for: the outside song's own, or for a plain library
+    /// song its names and length.
+    pub fn song_scope(&self) -> SongScope {
+        match self.external_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            Some(id) => SongScope::of(
+                SoulseekMetadataService::PROVIDER_NAME,
+                id,
+                &self.artist,
+                &self.title,
+                self.album.as_deref(),
+                self.duration,
+            ),
+            None => SongScope::named(&self.artist, &self.title, self.album.as_deref(), self.duration),
+        }
     }
 }
 
@@ -185,7 +202,7 @@ pub struct UpgradeGate;
 
 impl UpgradeGate {
     pub fn refusal(
-        settings: Option<&LibraryActionSettings>,
+        policy: Option<&LibraryActionPolicy>,
         username: Option<&str>,
         available: bool,
         ready: bool,
@@ -197,24 +214,18 @@ impl UpgradeGate {
                     .to_string(),
             );
         };
-        let settings = match settings {
-            Some(settings) if available && settings.enabled => settings,
+        let policy = match policy {
+            Some(policy) if available && policy.on() => policy,
             _ => return Some("Library actions are off.".to_string()),
         };
-        if !settings.is_allowed(Some(username)) {
+        if !policy.listed() {
             return Some(format!("{username} is not on the library actions allowed list."));
         }
-        if !settings
-            .effective_actions()
-            .iter()
-            .any(|a| a.action == LibraryAction::BetterQuality && a.enabled)
-        {
+        if !policy.action_on(LibraryAction::BetterQuality) {
             return Some("Better quality is not switched on.".to_string());
         }
-        if settings.dry_run {
-            return Some(
-                "Library actions only rehearse while dry run is on, so nothing would change.".to_string(),
-            );
+        if policy.rehearse() {
+            return Some("Rehearsal is on under Library actions, so nothing would change.".to_string());
         }
         if !ready {
             return Some(format!(
@@ -248,7 +259,7 @@ pub type FetchFn = Arc<
 >;
 
 /// What comes with a pick besides the copy: whether the person was asked, and the look's list.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PickAsk {
     /// None from an app that cannot ask (it hears the old refusal); Some(false) for a first
     /// pick, which may answer [`library_action_states::CONFIRM`]; Some(true) once the person
@@ -256,6 +267,10 @@ pub struct PickAsk {
     pub anyway: Option<bool>,
     /// Every copy the look listed.
     pub listed: Vec<FoundCopy>,
+    /// What the run that picked may do.
+    pub policy: LibraryActionPolicy,
+    /// The dashboard admin who picked, handed on to the upgrade queue; None from an app.
+    pub via: Option<DashboardAdmin>,
 }
 
 /// What take a library song's own file is, by its audio. None when it cannot be told.
@@ -288,6 +303,8 @@ pub const MUSIC_BRAINZ_BUSY: &str = "MusicBrainz is busy, try again";
 pub const LOSSY_OVER_LOSSLESS: &str = "Your copy is lossless and this one is not. Replace it anyway?";
 /// Lidarr, for an artist with music in it already: no copy of it is listed or fetched.
 pub const LIDARR_LEFT_ALONE: &str = "Lidarr was left alone: this artist already has music in your Lidarr";
+/// A pick of someone whose songs are asked for first, when nothing asked for it.
+pub const ASK_FIRST: &str = "Songs for this account are asked for first. Ask for this one instead.";
 
 /// The services a look uses when it needs them. Each may be missing.
 #[derive(Default, Clone)]
@@ -342,13 +359,9 @@ impl SongFinderServices {
     }
 
     /// Why this person may not have a library song replaced right now, or None.
-    fn upgrade_refusal(&self, user: &str) -> Option<String> {
-        let settings = self
-            .settings
-            .as_ref()
-            .map(|s| s.current().library_actions.clone());
+    fn upgrade_refusal(&self, user: &str, policy: &LibraryActionPolicy) -> Option<String> {
         UpgradeGate::refusal(
-            settings.as_ref(),
+            Some(policy),
             Some(user),
             self.upgrade_queue.is_some() && self.executor,
             self.upgrade_sources.as_ref().is_some_and(|s| s.ready()),
@@ -573,6 +586,7 @@ impl SongFinder {
         id: &str,
         user: &str,
         ct: &CancellationToken,
+        policy: &LibraryActionPolicy,
     ) -> Option<FindSnapshot> {
         self.prune();
         let resolve = self.seams.lock().resolve.clone();
@@ -591,7 +605,7 @@ impl SongFinder {
         // A library song's look leads only to replacing its file, which only the people on the
         // library actions allowed list may do: they hear why before a search is spent on it.
         let refused = if target.library_id.is_some() {
-            self.services.upgrade_refusal(user)
+            self.services.upgrade_refusal(user, policy)
         } else {
             None
         };
@@ -832,30 +846,68 @@ impl SongFinder {
     // ---------------------------------------------------------------------------------------
 
     /// Fetches exactly the copy with this id on the look's list, for an app that cannot ask.
-    pub async fn pick_by_id(&self, id: &str, copy_id: &str, user: &str) -> PickOutcome {
-        self.pick_copy(id, copy_id, user, None).await
+    pub async fn pick_by_id(
+        &self,
+        id: &str,
+        copy_id: &str,
+        user: &str,
+        policy: &LibraryActionPolicy,
+    ) -> PickOutcome {
+        self.pick_copy(id, copy_id, user, None, policy, None).await
     }
 
     /// Fetches exactly the copy with this id on the look's list. `anyway` as [`PickAsk`] has it.
-    pub async fn pick_copy(&self, id: &str, copy_id: &str, user: &str, anyway: Option<bool>) -> PickOutcome {
+    /// `via` is the dashboard admin who picked, handed on to the upgrade queue.
+    pub async fn pick_copy(
+        &self,
+        id: &str,
+        copy_id: &str,
+        user: &str,
+        anyway: Option<bool>,
+        policy: &LibraryActionPolicy,
+        via: Option<&DashboardAdmin>,
+    ) -> PickOutcome {
         let copy_id = copy_id.trim().to_string();
-        self.pick_with(id, user, anyway, |copies| {
-            copies.iter().find(|copy| copy.id == copy_id).cloned()
-        })
+        self.pick_with(
+            id,
+            user,
+            anyway,
+            |copies| copies.iter().find(|copy| copy.id == copy_id).cloned(),
+            policy,
+            via,
+        )
         .await
     }
 
     /// Fetches the copy at this place on the look's list, for an app that cannot ask.
-    pub async fn pick_at(&self, id: &str, index: i32, user: &str) -> PickOutcome {
-        self.pick_place(id, index, user, None).await
+    pub async fn pick_at(
+        &self,
+        id: &str,
+        index: i32,
+        user: &str,
+        policy: &LibraryActionPolicy,
+    ) -> PickOutcome {
+        self.pick_place(id, index, user, None, policy).await
     }
 
     /// Fetches the copy at this place on the look's list. Kept for apps that pick by place; it is
     /// only safe once the search has ended, so a pick while it runs is refused.
-    pub async fn pick_place(&self, id: &str, index: i32, user: &str, anyway: Option<bool>) -> PickOutcome {
-        self.pick_with(id, user, anyway, |copies| {
-            usize::try_from(index).ok().and_then(|at| copies.get(at)).cloned()
-        })
+    pub async fn pick_place(
+        &self,
+        id: &str,
+        index: i32,
+        user: &str,
+        anyway: Option<bool>,
+        policy: &LibraryActionPolicy,
+    ) -> PickOutcome {
+        self.pick_with(
+            id,
+            user,
+            anyway,
+            |copies| usize::try_from(index).ok().and_then(|at| copies.get(at)).cloned(),
+            policy,
+            None,
+        )
         .await
     }
 
@@ -865,7 +917,21 @@ impl SongFinder {
         user: &str,
         anyway: Option<bool>,
         find: impl FnOnce(&[FoundCopy]) -> Option<FoundCopy>,
+        policy: &LibraryActionPolicy,
+        via: Option<&DashboardAdmin>,
     ) -> PickOutcome {
+        // Only someone whose music may be added now gets a copy: the routes ask for the song
+        // instead for a member who must ask first, and nothing goes to the shared library for
+        // one who reaches this anyway.
+        if let Some(gate) = self.services.family.get() {
+            match gate.decide(Some(user)) {
+                WriteDecision::Shared | WriteDecision::Member(_) => {}
+                WriteDecision::Request { full, .. } => {
+                    return PickOutcome::skipped(full.unwrap_or_else(|| ASK_FIRST.to_string()));
+                }
+                WriteDecision::Refuse { message, .. } => return PickOutcome::skipped(message),
+            }
+        }
         let Some(job) = self
             .jobs
             .lock()
@@ -895,7 +961,12 @@ impl SongFinder {
             }
         }
         let fetch = self.seams.lock().fetch.clone();
-        let ask = PickAsk { anyway, listed };
+        let ask = PickAsk {
+            anyway,
+            listed,
+            policy: policy.clone(),
+            via: via.cloned(),
+        };
         match fetch(job.target_now(), copy, user.to_string(), ask).await {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -951,9 +1022,10 @@ impl SongFinder {
     ) -> Option<String> {
         let defaults = SoulseekSettings::default();
         let hit = copy.pick.to_hit()?;
+        let scope = target.song_scope();
         let why = soulseek_candidates::pick_refusal(
             &hit,
-            judged(target, settings.unwrap_or(&defaults), rejected, remembers),
+            judged(target, settings.unwrap_or(&defaults), rejected, remembers, &scope),
             true,
         )?;
         Some(format!(
@@ -970,8 +1042,12 @@ impl SongFinder {
     ) -> Option<String> {
         let defaults = SoulseekSettings::default();
         let hit = copy.pick.to_hit()?;
-        let why =
-            soulseek_candidates::pick_refusal(&hit, judged(target, &defaults, rejected, remembers), false)?;
+        let scope = target.song_scope();
+        let why = soulseek_candidates::pick_refusal(
+            &hit,
+            judged(target, &defaults, rejected, remembers, &scope),
+            false,
+        )?;
         Some(format!("{why}, so it is not fetched again."))
     }
 
@@ -1034,7 +1110,8 @@ impl SongFinder {
                 .entry((hit.username.as_str(), hit.filename.as_str()))
                 .or_insert(i as i32 + 1);
         }
-        let song = judged(target, settings, rejected, remembers);
+        let scope = target.song_scope();
+        let song = judged(target, settings, rejected, remembers, &scope);
         struct Row<'a> {
             hit: &'a SoulseekFileHit,
             rank: Option<i32>,
@@ -1263,6 +1340,7 @@ fn judged<'a>(
     settings: &'a SoulseekSettings,
     rejected: Option<&'a RejectedPeerRegistry>,
     remembers: bool,
+    scope: &'a SongScope,
 ) -> Judged<'a> {
     // A library file that is another take than the studio one is replaced by the plain song,
     // whose album and length are not that take's.
@@ -1279,6 +1357,7 @@ fn judged<'a>(
         rejected,
         remembers_rejections: remembers,
         artist: Some(&target.artist),
+        scope: Some(scope),
     }
 }
 
@@ -1342,7 +1421,7 @@ async fn fetch(
                     match ask.anyway {
                         None => return PickOutcome::skipped(LOSSY_OVER_LOSSLESS),
                         Some(false) => {
-                            if let Some(gate) = services.upgrade_refusal(user) {
+                            if let Some(gate) = services.upgrade_refusal(user, &ask.policy) {
                                 return PickOutcome::skipped(gate);
                             }
                             return PickOutcome {
@@ -1377,7 +1456,7 @@ async fn fetch(
                     ReplaceCheck::Fits => {
                         // Asked first: nothing is fetched until the person says yes.
                         if !anyway {
-                            if let Some(gate) = services.upgrade_refusal(user) {
+                            if let Some(gate) = services.upgrade_refusal(user, &ask.policy) {
                                 return PickOutcome::skipped(gate);
                             }
                             return PickOutcome {
@@ -1392,7 +1471,7 @@ async fn fetch(
                     ReplaceCheck::Refused(refused) => return PickOutcome::skipped(refused),
                     ReplaceCheck::Confirm { words, song, take } => {
                         // Someone who may not replace it hears that, never a question first.
-                        if let Some(gate) = services.upgrade_refusal(user) {
+                        if let Some(gate) = services.upgrade_refusal(user, &ask.policy) {
                             return PickOutcome::skipped(gate);
                         }
                         if !anyway {
@@ -1407,7 +1486,7 @@ async fn fetch(
                 }
             }
         }
-        if let Some(gate) = services.upgrade_refusal(user) {
+        if let Some(gate) = services.upgrade_refusal(user, &ask.policy) {
             return PickOutcome::skipped(gate);
         }
         let Some(queue) = &services.upgrade_queue else {
@@ -1443,6 +1522,7 @@ async fn fetch(
             }],
             user,
             "find",
+            ask.via.as_ref(),
         );
         let Some(job) = jobs.first() else {
             return PickOutcome::skipped(full.unwrap_or_else(|| "The upgrade queue is full.".to_string()));
@@ -1452,7 +1532,7 @@ async fn fetch(
             // person changed their mind, so the newer pick takes the old one's place. Once it
             // runs, or when it is someone else's, the copy it fetches is settled.
             if queue
-                .replace_pick(library_id, user, (*copy.pick).clone())
+                .replace_pick(library_id, user, (*copy.pick).clone(), ask.via.as_ref())
                 .is_none()
             {
                 return PickOutcome::skipped(if job.pick.is_none() {
@@ -1516,7 +1596,7 @@ async fn fetch(
                     ..
                 } => return PickOutcome::skipped(MUSIC_BRAINZ_BUSY),
                 // Nothing else of the catalog is needed to fetch it: the shipped checks decide.
-                GateStart::Hold { .. } | GateStart::End { .. } => Vec::new(),
+                GateStart::Hold { .. } => Vec::new(),
             }
         }
         None => Vec::new(),
@@ -1547,7 +1627,8 @@ async fn fetch(
         target.artist,
         target.title
     );
-    // A family member's pick lands where their music goes.
+    // A family member's pick lands where their music goes; the pick stopped anyone whose music
+    // may not be added now before it got here.
     let destination = services
         .family
         .get()
@@ -1570,6 +1651,7 @@ async fn fetch(
         None,
     );
     let (picks, pick, waited_id) = (picks.clone(), copy.pick.clone(), external_id.clone());
+    let picker = user.to_string();
     tokio::spawn(async move {
         if let Err(e) = download.wait().await {
             // A pick is never held: a file its check could not judge now is thrown away, and its
@@ -1584,7 +1666,8 @@ async fn fetch(
                 None => e.root_cause().to_string(),
             };
             if let Some(tracker) = &tracker {
-                tracker.fail(provider, &waited_id, Some(&reason));
+                // The pick is the picker's own act: nobody else's want of the song ends with it.
+                tracker.fail_wants(provider, &waited_id, &[picker], Some(&reason));
             }
         }
         // However it ended, the pick was for this download and no later one.
@@ -1639,7 +1722,14 @@ async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken
         }
         return Some(FindTarget {
             external_id: Some(raw.clone()),
-            ..FindTarget::new(artist, title, routing.album.as_deref(), routing.duration, raw)
+            ..FindTarget::new(
+                artist,
+                title,
+                routing.album.as_deref(),
+                crate::services::common::expected_length::stored_expected(&routing)
+                    .and_then(|seconds| i32::try_from(seconds).ok()),
+                raw,
+            )
         });
     }
     library_song(resolver?, &raw, ct).await
@@ -1695,7 +1785,7 @@ fn default_sources(services: &SongFinderServices, target: &FindTarget) -> Vec<(S
     } else {
         let steps = current
             .as_ref()
-            .map(|c| c.subsonic.effective_heart_download_sources())
+            .map(|c| c.heart_steps_in_use())
             .unwrap_or_default();
         (
             steps
@@ -1831,6 +1921,7 @@ async fn search_soulseek(
             &target.title,
             target.album.as_deref(),
             target.duration,
+            Some(&target.song_scope()),
             ct,
         )
         .await?;
@@ -1967,6 +2058,65 @@ async fn search_lidarr(
         )
     };
     Ok((copies, vec![record], Some(text)))
+}
+
+#[cfg(test)]
+impl SongFinder {
+    /// The policy a music app's request for `user` has, over the finder's settings now.
+    pub(crate) fn app_policy(&self, user: &str) -> LibraryActionPolicy {
+        let settings = self
+            .services
+            .settings
+            .as_ref()
+            .map(|s| s.current().library_actions.clone())
+            .unwrap_or_default();
+        LibraryActionPolicy::for_run(
+            &crate::services::library::library_action_policy::RunCaller::App {
+                user: Some(user.to_string()),
+            },
+            &settings,
+        )
+    }
+
+    pub(crate) async fn app_start(
+        self: &Arc<Self>,
+        id: &str,
+        user: &str,
+        ct: &CancellationToken,
+    ) -> Option<FindSnapshot> {
+        let policy = self.app_policy(user);
+        self.start(id, user, ct, &policy).await
+    }
+
+    pub(crate) async fn app_pick_by_id(&self, id: &str, copy_id: &str, user: &str) -> PickOutcome {
+        self.pick_by_id(id, copy_id, user, &self.app_policy(user)).await
+    }
+
+    pub(crate) async fn app_pick_copy(
+        &self,
+        id: &str,
+        copy_id: &str,
+        user: &str,
+        anyway: Option<bool>,
+    ) -> PickOutcome {
+        self.pick_copy(id, copy_id, user, anyway, &self.app_policy(user), None)
+            .await
+    }
+
+    pub(crate) async fn app_pick_at(&self, id: &str, index: i32, user: &str) -> PickOutcome {
+        self.pick_at(id, index, user, &self.app_policy(user)).await
+    }
+
+    pub(crate) async fn app_pick_place(
+        &self,
+        id: &str,
+        index: i32,
+        user: &str,
+        anyway: Option<bool>,
+    ) -> PickOutcome {
+        self.pick_place(id, index, user, anyway, &self.app_policy(user))
+            .await
+    }
 }
 
 // Tested in `download_log_tests.rs` and `find_songs_pick_tests.rs`.

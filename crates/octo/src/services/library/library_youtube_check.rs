@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::IReviewSweepVerifier;
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::library_identity_sweep::{IdentitySweepStore, stamp_of};
 use super::library_review_sweep_worker::{LibraryReviewSweepWorker, Outcome};
 use super::navidrome_song_path_resolver::get_full_path;
@@ -46,6 +47,7 @@ use crate::services::fingerprint::preview_check::{
     self, FILE_SECONDS, Heard, PreviewFacts, PreviewFailure, PreviewRequest, PreviewSource,
 };
 use crate::services::library::library_walk;
+use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::state_file;
 use crate::services::you_tube::YouTubeResolver;
 use crate::services::you_tube::you_tube_resolver::Failure;
@@ -97,6 +99,18 @@ pub struct AppYoutubeChecker {
     pub fingerprinter: Arc<AudioFingerprinter>,
     pub youtube: Arc<YouTubeResolver>,
     pub settings: Arc<SettingsStore>,
+    /// The registry, whose take store names the videos never compared with a song's file.
+    pub takes: Option<Arc<ExternalIdRegistry>>,
+}
+
+impl AppYoutubeChecker {
+    /// The videos the takes of the track the file's ISRC names mark; none without an ISRC.
+    fn marked(&self, song: &Song) -> Vec<String> {
+        match (&self.takes, song.isrc.as_deref()) {
+            (Some(registry), Some(isrc)) => registry.other_takes().for_isrc(isrc).videos,
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[async_trait]
@@ -114,11 +128,13 @@ impl YoutubeChecker for AppYoutubeChecker {
         .await
         .ok()
         .flatten();
+        let marked = self.marked(song);
         let request = PreviewRequest {
             artist: &song.artist,
             title: &song.title,
             seconds,
             video_id: None,
+            marked: &marked,
             background: true,
         };
         let preview = match self.youtube.find(&request).await {
@@ -480,6 +496,12 @@ impl LibraryYoutubeCheck {
         &self.store
     }
 
+    /// The checker each song is compared through.
+    #[cfg(test)]
+    pub(crate) fn checker(&self) -> &Arc<dyn YoutubeChecker> {
+        &self.checker
+    }
+
     fn shared_view(&self) -> Option<ScopeView> {
         self.scope
             .as_ref()
@@ -573,7 +595,8 @@ impl LibraryYoutubeCheck {
         let current = self.settings.current();
         let actions = current.library_actions.clone();
         let per_hour = actions.effective_youtube_check_per_hour();
-        if !actions.enabled || !actions.review_enabled || per_hour == 0 {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &actions);
+        if !policy.on() || !actions.review_enabled || per_hour == 0 {
             return self.hold(
                 "Off",
                 Some("Set how many songs an hour to check, with library actions and Review on."),
@@ -584,7 +607,7 @@ impl LibraryYoutubeCheck {
             return self.hold("Paused", Some("Paused from the dashboard."), Self::IDLE_CHECK);
         }
         let admin = current.subsonic.admin_username.clone();
-        let Some(keeper) = LibraryReviewSweepWorker::keeper(&actions, admin.as_deref()) else {
+        let Some(keeper) = policy.roster().and_then(|roster| roster.keeper(admin.as_deref())) else {
             return self.hold(
                 "Paused",
                 Some("Nobody is on the library actions allowlist to ask."),
@@ -685,7 +708,12 @@ impl LibraryYoutubeCheck {
         else {
             return Self::IDLE_CHECK;
         };
-        let song = swept.song;
+        // The ISRC the file is tagged with goes on the song, so the check leaves out the videos a
+        // take marks for it.
+        let song = Song {
+            isrc: swept.isrc,
+            ..swept.song
+        };
         // A song with no artist and title tag has no names to look its preview up by.
         let answer = if !swept.tagged {
             Compared::NoCopy
@@ -917,7 +945,9 @@ impl LibraryYoutubeCheck {
             no_copy: s.no_copy,
             known: s.known,
             open: self.notices.open_count(NoticeOrigin::LibrarySweep),
-            keeper: LibraryReviewSweepWorker::keeper(actions, current.subsonic.admin_username.as_deref()),
+            keeper: LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, actions)
+                .roster()
+                .and_then(|roster| roster.keeper(current.subsonic.admin_username.as_deref())),
             per_hour: actions.effective_youtube_check_per_hour(),
             started_utc: s.started_utc,
             finished_utc: s.finished_utc,

@@ -491,7 +491,7 @@ async fn get_open_subsonic_extensions_adds_octo_acquisitions_to_navidromes_list(
     let extensions = extensions_of(&envelope);
     assert_eq!(
         extension(&extensions, "octoAcquisitions"),
-        Some(&vec![1, 2, 3, 4])
+        Some(&vec![1, 2, 3, 4, 5, 6])
     );
     assert!(extension(&extensions, "formPost").is_some());
     assert!(extension(&extensions, "songLyrics").is_some());
@@ -516,7 +516,7 @@ async fn get_open_subsonic_extensions_adds_it_in_xml_too() {
         .filter(|e| e.name == "versions")
         .map(XElement::value)
         .collect();
-    assert_eq!(versions, ["1", "2", "3", "4"]);
+    assert_eq!(versions, ["1", "2", "3", "4", "5", "6"]);
 }
 
 // ---- Version 2: the downloads drawer --------------------------------------------------------
@@ -823,6 +823,81 @@ async fn a_look_at_a_flac_library_song(t: &AcquisitionApp) -> (String, String) {
     (search, found.copies[0].id.clone())
 }
 
+/// On default settings (Library actions off) an app's look at a library song keeps every gate:
+/// the look fails with the reason and a pick queues nothing. The dashboard's twin is in
+/// `admin_downloads_tests.rs`.
+#[tokio::test]
+async fn on_default_settings_an_apps_look_at_a_library_song_is_still_refused() {
+    use futures::FutureExt;
+
+    use crate::services::common::PickedCopy;
+    use crate::services::common::song_finder::{FindTarget, FoundCopy};
+
+    let t = AcquisitionApp::new(|settings| {
+        settings.soulseek.username = Some("u".into());
+        settings.soulseek.password = Some("p".into());
+    })
+    .await;
+    let finder = t.state.song_finder.clone();
+    finder.seams(|seams| {
+        seams.resolve = std::sync::Arc::new(|_, _| {
+            async {
+                Some(FindTarget {
+                    library_id: Some("nd-1".into()),
+                    owned_format: Some("flac".into()),
+                    owned_quality: Some("FLAC 16-bit 44.1 kHz".into()),
+                    owned_path: Some("/music/Massive Attack/Mezzanine/03 Teardrop.flac".into()),
+                    ..FindTarget::new("Massive Attack", "Teardrop", Some("Mezzanine"), Some(331), "nd-1")
+                })
+            }
+            .boxed()
+        });
+        seams.sources_for = std::sync::Arc::new(|_| vec![("Soulseek".to_string(), None)]);
+        seams.search_soulseek = std::sync::Arc::new(|_, _| {
+            async {
+                Ok((
+                    vec![FoundCopy::new(
+                        octo_core::models::download::AcquisitionCandidate {
+                            source: "Soulseek".into(),
+                            peer: Some("peer1".into()),
+                            file: Some("03 Teardrop.flac".into()),
+                            format: Some("flac".into()),
+                            ..Default::default()
+                        },
+                        PickedCopy {
+                            source: "Soulseek".into(),
+                            peer: Some("peer1".into()),
+                            file: Some(r"Music\Mezzanine\03 Teardrop.flac".into()),
+                            format: Some("flac".into()),
+                            ..Default::default()
+                        },
+                    )],
+                    Vec::new(),
+                    None,
+                ))
+            }
+            .boxed()
+        });
+    });
+    let started = get(
+        &t.app,
+        &format!("/rest/findSongs.view?{}&id=nd-1", acq_auth("alice")),
+    )
+    .await
+    .envelope();
+    let search = started["foundSongs"]["id"].as_str().expect("an id").to_string();
+    let found = finder
+        .wait(&search, std::time::Duration::from_secs(10))
+        .await
+        .expect("the look");
+    assert_eq!(found.state, "failed");
+    assert_eq!(found.error.as_deref(), Some("Library actions are off."));
+
+    let picked = pick_as_alice(&t, &search, "c1", "&anyway=true").await;
+    assert_ne!(picked["state"], "queued", "{picked}");
+    assert!(t.state.upgrade_queue.snapshot().is_empty());
+}
+
 fn may_replace(settings: &mut AppSettings) {
     settings.library_actions = LibraryActionSettings {
         enabled: true,
@@ -1012,6 +1087,14 @@ fn actions_then_edits(first: &[&str]) -> Value {
 
 impl LibraryApp {
     async fn new(change: impl FnOnce(&mut AppSettings)) -> LibraryApp {
+        Self::new_with(change, |_| {}).await
+    }
+
+    /// [`Self::new`] with the app's own parts changed too.
+    async fn new_with(
+        change: impl FnOnce(&mut AppSettings),
+        parts: impl FnOnce(&mut crate::app::AppInner),
+    ) -> LibraryApp {
         let directory = tempfile::tempdir().expect("a temp dir");
         let song = directory.path().join(SONG_PATH);
         std::fs::create_dir_all(song.parent().expect("a folder")).expect("folders");
@@ -1054,7 +1137,7 @@ impl LibraryApp {
             ..Default::default()
         };
         change(&mut settings);
-        let state = state_with(settings, |_| {});
+        let state = state_with(settings, parts);
         state
             .settings
             .set_raw("Library:DownloadPath", Some(&directory.path().to_string_lossy()));
@@ -1222,12 +1305,17 @@ async fn get_library_actions_describes_what_the_caller_may_do_in_the_apps_shape(
         [
             "actions",
             "admin",
+            "adminKnown",
+            "albumRule",
             "allowed",
+            "caller",
             "dryRun",
             "enabled",
             "keepDays",
             "parallel",
-            "upgradeSource"
+            "upgrade",
+            "upgradeSource",
+            "upgradeSources"
         ]
     );
     assert_eq!(actions["enabled"], true);
@@ -1316,6 +1404,122 @@ async fn get_library_actions_wrong_password_is_error40() {
     assert_eq!(pings(&t.navidrome).await, 1);
 }
 
+#[tokio::test]
+async fn get_library_actions_says_what_it_knows_of_the_caller_and_the_server() {
+    use crate::services::library::album_rule::{LibraryRule, RuleSource, classify};
+
+    let t = LibraryApp::new(|_| {}).await;
+    let url = format!("/rest/getLibraryActions.view?{}", lib_auth("alice"));
+
+    let doc = t.get_json(&url).await;
+    let actions = &envelope(&doc)["libraryActions"];
+    assert_eq!(actions["adminKnown"], true);
+    assert_eq!(actions["caller"], "named");
+    // Better quality is not one of the actions this test server turned on, and where it would
+    // look is said anyway.
+    assert_eq!(actions["upgrade"], "off");
+    assert_eq!(actions["upgradeSources"], t.state.upgrade_sources.name());
+    assert!(!actions["upgradeSources"].as_str().expect("words").is_empty());
+    // The test server groups albums as Navidrome does by default, and no report says otherwise.
+    assert_eq!(actions["albumRule"], "tags");
+    assert!(actions.get("splitNotes").is_none());
+
+    // A non-admin is told apart from someone Navidrome was not asked about.
+    t.admin.store(false, std::sync::atomic::Ordering::SeqCst);
+    let doc = t.get_json(&url).await;
+    let actions = &envelope(&doc)["libraryActions"];
+    assert_eq!(
+        (&actions["admin"], &actions["adminKnown"]),
+        (&json!(false), &json!(true))
+    );
+
+    // A server that groups albums by folder says so; one whose rule is not known leaves it out.
+    t.state.album_rule.set_fixed(
+        LibraryRule::Spec(classify("musicbrainz_albumid|folder")),
+        RuleSource::Setting,
+    );
+    let doc = t.get_json(&url).await;
+    assert_eq!(envelope(&doc)["libraryActions"]["albumRule"], "folder");
+    t.state
+        .album_rule
+        .set_fixed(LibraryRule::Unknown, RuleSource::None);
+    let doc = t.get_json(&url).await;
+    assert!(envelope(&doc)["libraryActions"].get("albumRule").is_none());
+}
+
+/// A setting read that never ends while the test runs.
+struct HeldSettings(std::sync::Arc<tokio::sync::Notify>);
+
+impl crate::services::library::album_rule::RuleSettings for HeldSettings {
+    fn ready(&self) -> bool {
+        true
+    }
+
+    fn read(&self) -> futures::future::BoxFuture<'static, crate::services::library::album_rule::SettingRead> {
+        let gate = std::sync::Arc::clone(&self.0);
+        Box::pin(async move {
+            gate.notified().await;
+            crate::services::library::album_rule::SettingRead::NoIdentity
+        })
+    }
+}
+
+#[tokio::test]
+async fn get_library_actions_never_waits_for_the_setting_read_and_leaves_the_rule_out_meanwhile() {
+    use crate::services::library::album_rule::AlbumRuleReader;
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let reader = std::sync::Arc::new(AlbumRuleReader::new(
+        std::sync::Arc::new(HeldSettings(std::sync::Arc::clone(&gate))),
+        octo_core::common::Clock::system(),
+        None,
+    ));
+    reader.set_config_wait(std::time::Duration::from_secs(3_600));
+    let t = LibraryApp::new_with(|_| {}, |parts| parts.album_rule = std::sync::Arc::clone(&reader)).await;
+    let url = format!("/rest/getLibraryActions.view?{}", lib_auth("alice"));
+
+    let doc = tokio::time::timeout(std::time::Duration::from_secs(10), t.get_json(&url))
+        .await
+        .expect("answered while the setting is still being read");
+
+    let actions = &envelope(&doc)["libraryActions"];
+    assert_eq!(actions["enabled"], true);
+    assert!(actions.get("albumRule").is_none(), "{actions}");
+    gate.notify_waiters();
+}
+
+#[test]
+fn an_admin_is_known_only_when_navidrome_says_so() {
+    use super::extensions::CallerAdmin;
+
+    let role = |admin: Value| json!({"subsonic-response": {"status": "ok", "user": {"adminRole": admin}}});
+    assert_eq!(
+        CallerAdmin::of(Some(&role(json!(true)))),
+        CallerAdmin {
+            admin: true,
+            known: true
+        }
+    );
+    assert_eq!(
+        CallerAdmin::of(Some(&role(json!(false)))),
+        CallerAdmin {
+            admin: false,
+            known: true
+        }
+    );
+    // No answer, an answer with no user, and a role that is not a yes or no: not known.
+    let unknown = CallerAdmin {
+        admin: false,
+        known: false,
+    };
+    assert_eq!(CallerAdmin::of(None), unknown);
+    assert_eq!(
+        CallerAdmin::of(Some(&json!({"subsonic-response": {"status": "failed"}}))),
+        unknown
+    );
+    assert_eq!(CallerAdmin::of(Some(&role(json!("yes")))), unknown);
+    assert_eq!(CallerAdmin::of(Some(&role(Value::Null))), unknown);
+}
+
 // libraryAction
 
 #[tokio::test]
@@ -1373,7 +1577,7 @@ async fn remove_in_a_dry_run_is_rehearsed_and_moves_nothing() {
         action["detail"]
             .as_str()
             .expect("a detail")
-            .starts_with("Dry run: would remove "),
+            .starts_with("Rehearsal: would remove "),
         "{doc}"
     );
     assert!(t.song_file().exists());
@@ -1475,7 +1679,7 @@ async fn wrong_cover_from_the_app_in_a_dry_run_is_rehearsed_and_writes_nothing()
         action["detail"]
             .as_str()
             .expect("a detail")
-            .starts_with("Dry run: would look for another cover for "),
+            .starts_with("Rehearsal: would look for another cover for "),
         "{doc}"
     );
     assert_eq!(std::fs::read(t.song_file()).expect("readable"), before);
@@ -1599,7 +1803,7 @@ async fn an_api_key_of_a_listener_off_the_allowlist_is_refused_like_their_sign_i
 }
 
 #[tokio::test]
-async fn a_bad_api_key_is_refused_and_never_asks_token_info() {
+async fn a_bad_api_key_is_refused_and_asks_token_info_once() {
     let t = LibraryApp::new(|_| {}).await;
 
     let doc = t
@@ -1609,7 +1813,9 @@ async fn a_bad_api_key_is_refused_and_never_asks_token_info() {
         .await;
 
     assert_failed(&doc, 40);
-    assert_eq!(count(&t.navidrome, |p| p.ends_with("/rest/tokenInfo")).await, 0);
+    // The serve context names an API key's owner before the handler runs: one tokenInfo, whose
+    // refusal is kept, so the sign-in check asks nothing more.
+    assert_eq!(count(&t.navidrome, |p| p.ends_with("/rest/tokenInfo")).await, 1);
     t.assert_untouched().await;
 }
 
@@ -1725,7 +1931,7 @@ async fn upgrade_is_queued_at_once_and_listed_for_the_caller_first() {
 
 #[tokio::test]
 async fn upgrade_that_could_not_change_anything_is_skipped_with_the_reason() {
-    for (user, dry_run, reason) in [("bob", false, "allowed list"), ("alice", true, "dry run")] {
+    for (user, dry_run, reason) in [("bob", false, "allowed list"), ("alice", true, "Rehearsal is on")] {
         let t = LibraryApp::new(|s| better_quality_on(s, dry_run, true)).await;
         let doc = t.get_json(&upgrade_url(user)).await;
         let action = action(&doc);
@@ -1800,4 +2006,35 @@ async fn get_upgrades_wrong_password_is_error40() {
     let envelope = envelope(&doc);
     assert_eq!(envelope["status"], "failed");
     assert_eq!(envelope["error"]["code"], 40);
+}
+
+/// A job whose asker is hidden was skipped with the dashboard's words; the apps show each person
+/// only their own jobs, so getUpgrades says it to them.
+#[tokio::test]
+async fn get_upgrades_tells_the_person_a_hidden_askers_allowlist_skip_as_their_own() {
+    use crate::services::library::UpgradeAsk;
+
+    let t = LibraryApp::new(|s| better_quality_on(s, false, true)).await;
+    t.state.upgrade_queue.add(
+        vec![UpgradeAsk {
+            navidrome_id: "nd-1".into(),
+            ..Default::default()
+        }],
+        "alice",
+        "heart",
+        None,
+    );
+    // The texts are written out (they are `LibraryActionExecutor::ASKER_NOT_ALLOWED` and
+    // `YOU_NOT_ALLOWED`), so the test reads what the apps are served.
+    t.state.upgrade_queue.update("nd-1", |job| {
+        job.detail = Some("The person who asked is not on the allowlist.".to_string());
+    });
+
+    let listed = t
+        .get_json(&format!("/rest/getUpgrades.view?{}", lib_auth("alice")))
+        .await;
+    assert_eq!(
+        envelope(&listed)["upgrades"][0]["detail"],
+        "You are not on the allowlist."
+    );
 }

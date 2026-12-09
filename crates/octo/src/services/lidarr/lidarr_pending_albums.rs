@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tracing::warn;
 
+use crate::services::common::folder_token::{self, FileState, FolderProof, Judged, ProofTimes};
 use crate::services::library::navidrome_song_path_resolver::{get_full_path, is_inside};
 use crate::services::state_file;
 
@@ -145,6 +146,10 @@ pub struct PendingAlbum {
     /// song a fetch waits for, and a file nobody waits for is held out of the library and
     /// deleted with the pick.
     pub replacement: bool,
+    /// Everyone whose heart was on the pick took it back before its search was sent: the pick is
+    /// not sent. A heart that joins afterwards clears it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub everyone_left: bool,
     /// The MusicBrainz artist id the album is under: Lidarr's artist is checked against it before
     /// anything of it is changed.
     pub foreign_artist_id: String,
@@ -282,6 +287,7 @@ impl Default for PendingAlbum {
             album_hearts: Vec::new(),
             filed: Vec::new(),
             replacement: false,
+            everyone_left: false,
             foreign_artist_id: String::new(),
             lidarr_url: None,
             imported_releases: Vec::new(),
@@ -297,6 +303,20 @@ impl PendingAlbum {
     /// Whether Octo posted the album's search or its grab, or was about to when it stopped.
     pub fn searched(&self) -> bool {
         self.search_command > 0 || self.searched_at.is_some() || self.search_pending.is_some()
+    }
+
+    /// Whether the entry lists only the people and songs a pick was asked for: nothing of it was
+    /// read from or sent to Lidarr yet.
+    pub fn people_only(&self) -> bool {
+        !self.searched()
+            && self.add.is_none()
+            && !self.album_added
+            && self.artist_added <= 0
+            && self.lidarr_album_id <= 0
+            && self.lidarr_artist_id <= 0
+            && self.pin.is_none()
+            && self.release_choice.is_none()
+            && self.foreign_artist_id.is_empty()
     }
 
     /// Whether the follow of the search is open: searched, and not ended.
@@ -505,6 +525,7 @@ impl PendingAlbum {
             self.lidarr_url = other.lidarr_url;
         }
         union(&mut self.imported_releases, other.imported_releases);
+        self.everyone_left &= other.holders.is_empty();
         self.landed |= other.landed;
         for grab in other.grabs {
             match self.grab_mut(&grab.download_id) {
@@ -630,6 +651,146 @@ impl Default for PendingAdd {
     }
 }
 
+/// How often a saved gate is built again while newer state keeps replacing it.
+const MOST_REBUILDS: usize = 4;
+
+/// The gates a Lidarr file of the album `foreign_album_id` is judged with: each of `gates` as
+/// saved, except a heart's gate that heard nothing (an old stand-in gate among them), built again
+/// first ([`crate::services::common::HeartGates::build_imitating`]) from a snapshot of the saved
+/// gate, outside the store's lock. Under the lock a ready rebuild takes the saved gate's place and
+/// is written back with its tries, and a held one writes back its tries, only while the saved gate
+/// still is the snapshot; otherwise the rebuild is let go (its copy's hold with it), its tries kept
+/// with the gate, and the gate read and built again while it still is a heart's gate that heard
+/// nothing. A rebuild that holds judges the file as held for its wait, so the file waits on the
+/// song's hold, as it does when every rebuild was let go or the gate is saved no more: a gate
+/// nothing rebuilt never judges a file. The tries also join the person's in every hold of the
+/// song.
+pub(crate) async fn rebuilt_gates(
+    pending: &LidarrPendingAlbums,
+    builder: &dyn crate::services::common::HeartGates,
+    foreign_album_id: &str,
+    gates: &[SongGate],
+) -> Vec<HeartGate> {
+    let mut judged = Vec::with_capacity(gates.len());
+    for gate in gates {
+        judged.push(rebuilt_gate(pending, builder, foreign_album_id, gate).await);
+    }
+    judged
+}
+
+/// One saved gate as [`rebuilt_gates`] gives it.
+async fn rebuilt_gate(
+    pending: &LidarrPendingAlbums,
+    builder: &dyn crate::services::common::HeartGates,
+    foreign_album_id: &str,
+    gate: &SongGate,
+) -> HeartGate {
+    let needs =
+        |saved: &SongGate| saved.gate.origin == AcquisitionOrigin::Heart && saved.gate.heard.is_none();
+    let saved_now = |known: &SongGate| {
+        pending
+            .get(foreign_album_id)
+            .and_then(|entry| entry.gates.into_iter().find(|saved| saved.same_person(known)))
+    };
+    let mut snapshot = gate.clone();
+    for _ in 0..MOST_REBUILDS {
+        if !needs(&snapshot) {
+            return snapshot.gate;
+        }
+        let (provider, id) = snapshot
+            .song
+            .split_once(':')
+            .map_or(("", snapshot.song.as_str()), |(provider, id)| (provider, id));
+        let holder = crate::services::common::Holder {
+            user: snapshot.gate.user.trim().to_string(),
+            imitation_tries: snapshot.gate_tries(),
+            ..Default::default()
+        };
+        // A saved gate's rebuild keeps the channel guard Lidarr's holds were made with: the
+        // catalog's clip asks MusicBrainz nothing here.
+        let crate::services::common::HolderGate { start, mut imitated } = builder
+            .build_imitating(
+                provider,
+                id,
+                &holder,
+                AcquisitionOrigin::Heart,
+                std::sync::Arc::new(|| {}),
+                crate::services::fingerprint::catalog_clip::ClipAsk { music_brainz: false },
+            )
+            .await;
+        let (rebuilt, waiting) = match start {
+            crate::services::common::GateStart::Ready(rebuilt) => (rebuilt, None),
+            crate::services::common::GateStart::Hold {
+                gate, waiting_for, ..
+            } => (gate, Some(waiting_for)),
+        };
+        let mut written = false;
+        pending.update(foreign_album_id, |entry| {
+            if let Some(saved) = entry.gates.iter_mut().find(|saved| saved.same_person(&snapshot))
+                && *saved == snapshot
+            {
+                if waiting.is_none() {
+                    saved.gate = rebuilt.clone();
+                }
+                saved.imitation_tries = imitated.tries.clone();
+                written = true;
+            }
+        });
+        builder.keep_tries(provider, id, &holder.user, &imitated.tries);
+        if written {
+            // The copy Octo's imitation made stays held by the run that judges the file.
+            drop(imitated.copy.take());
+            return match waiting {
+                None => rebuilt,
+                Some(waiting) => held_gate(rebuilt, waiting),
+            };
+        }
+        // Newer state replaced the saved gate meanwhile: this rebuild goes, its tries with the
+        // gate, and the gate is read again.
+        drop(imitated.copy.take());
+        let tries = imitated.tries.clone();
+        pending.update(foreign_album_id, |entry| {
+            if let Some(saved) = entry.gates.iter_mut().find(|saved| saved.same_person(&snapshot)) {
+                for video in &tries {
+                    if !saved.imitation_tries.contains(video) {
+                        saved.imitation_tries.push(video.clone());
+                    }
+                }
+            }
+        });
+        match saved_now(&snapshot) {
+            Some(saved) => snapshot = saved,
+            // The gate is saved no more: the file waits on the song's hold rather than being
+            // judged by a gate nothing rebuilt.
+            None => {
+                return held_gate(
+                    snapshot.gate,
+                    octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven,
+                );
+            }
+        }
+    }
+    // Newer state kept replacing it: never judged by a gate nothing rebuilt.
+    if needs(&snapshot) {
+        return held_gate(
+            snapshot.gate,
+            octo_core::fingerprint::heart_gate::WaitingFor::NotYetProven,
+        );
+    }
+    snapshot.gate
+}
+
+/// A gate that holds every file for `waiting_for`, as a clip check that waited on it holds: the
+/// file waits on the song's hold until what the gate needs answers.
+fn held_gate(gate: HeartGate, waiting_for: octo_core::fingerprint::heart_gate::WaitingFor) -> HeartGate {
+    HeartGate {
+        reading: octo_core::fingerprint::heart_gate::HeardReading::Clip(
+            octo_core::fingerprint::heart_gate::ClipReading::Busy(waiting_for),
+        ),
+        ..gate
+    }
+}
+
 /// One person's gate for one song of the album: every file Lidarr imports as that song is judged
 /// against it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,9 +802,18 @@ pub struct SongGate {
     pub title: String,
     pub artist: String,
     pub gate: HeartGate,
+    /// The videos this gate's imitation of a play tried, counted with the song hold's own. Written
+    /// only when there are some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imitation_tries: Vec<String>,
 }
 
 impl SongGate {
+    /// The videos this gate's imitation of a play tried.
+    fn gate_tries(&self) -> Vec<String> {
+        self.imitation_tries.clone()
+    }
+
     /// Whether two gates are one person's for one song.
     pub fn same_person(&self, other: &SongGate) -> bool {
         self.song == other.song && dotnet::eq_ignore_case(self.gate.user.trim(), other.gate.user.trim())
@@ -690,6 +860,10 @@ pub struct HeldTrack {
     pub dropped: Option<String>,
     /// The hearted songs whose gate refused it.
     pub refused_for: Vec<String>,
+    /// The token of the hold folder it was seen in (see `folder_token`); None until it is first
+    /// seen there (a track an older Octo held).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 impl HeldTrack {
@@ -878,6 +1052,10 @@ pub struct HeldPlacement {
     /// The folder the layout files it under: the music folder, or the family pool's.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub root: String,
+    /// The token of the hold folder it was seen in (see `folder_token`); None until it is first
+    /// seen there (a file an older Octo held).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 /// How many download ids of forgotten entries are still known as Octo's.
@@ -976,6 +1154,10 @@ pub struct LidarrPendingAlbums {
     listed: Mutex<Listed>,
     running: Mutex<HashMap<String, Arc<Notify>>>,
     saves: Arc<Saves>,
+    /// The judge of the held tracks and held copies, with its wait loop.
+    folder: Arc<FolderProof>,
+    /// The id the held paths are registered under in `folder_token`'s registry.
+    owner: u64,
     /// How long the next save that must land before a request takes, for tests of a slow disk.
     #[cfg(test)]
     slow_save: Mutex<Option<std::time::Duration>>,
@@ -1018,14 +1200,18 @@ impl LidarrPendingAlbums {
                 ),
             }
         }
-        LidarrPendingAlbums {
+        let store = LidarrPendingAlbums {
             path,
             listed: Mutex::new(listed),
             running: Mutex::new(HashMap::new()),
             saves: Arc::default(),
+            folder: FolderProof::new(ProofTimes::default()),
+            owner: folder_token::new_owner(),
             #[cfg(test)]
             slow_save: Mutex::new(None),
-        }
+        };
+        store.register_paths(&store.listed.lock());
+        store
     }
 
     /// Lists an album, merged into what was listed for it (see [`PendingAlbum::merge`]).
@@ -1046,6 +1232,26 @@ impl LidarrPendingAlbums {
         self.listed.lock().albums.get(&key(foreign_album_id)).cloned()
     }
 
+    /// What `read` makes of the listed album as it stands, without copying it; None when it is not
+    /// listed. `read` must not wait on anything.
+    pub fn read<R>(&self, foreign_album_id: &str, read: impl FnOnce(&PendingAlbum) -> R) -> Option<R> {
+        self.listed.lock().albums.get(&key(foreign_album_id)).map(read)
+    }
+
+    /// Takes the album off the list when it lists nothing but its people: nothing was sent to
+    /// Lidarr for it, so there is nothing to put back.
+    pub fn forget_people_only(&self, foreign_album_id: &str) {
+        let mut listed = self.listed.lock();
+        if listed
+            .albums
+            .get(&key(foreign_album_id))
+            .is_some_and(PendingAlbum::people_only)
+        {
+            listed.albums.shift_remove(&key(foreign_album_id));
+            self.save(&listed);
+        }
+    }
+
     /// Changes the listed album in place and saves when anything changed; false when it is not
     /// listed.
     pub fn update(&self, foreign_album_id: &str, change: impl FnOnce(&mut PendingAlbum)) -> bool {
@@ -1059,6 +1265,21 @@ impl LidarrPendingAlbums {
             self.save(&listed);
         }
         true
+    }
+
+    /// Keeps, on the entry under `foreign_album_id`, the expectations `settled` worked out for its
+    /// gates: each saved gate of the same person, song and origin takes its settled value. True
+    /// when the entry is kept.
+    pub fn keep_expectations(&self, foreign_album_id: &str, settled: &[SongGate]) -> bool {
+        self.update(foreign_album_id, |entry| {
+            for kept in entry.gates.iter_mut() {
+                if let Some(found) = settled.iter().find(|song_gate| {
+                    song_gate.same_person(kept) && song_gate.gate.origin == kept.gate.origin
+                }) {
+                    kept.gate.expected_seconds = found.gate.expected_seconds;
+                }
+            }
+        })
     }
 
     /// Every listed album, however long ago it was asked for.
@@ -1199,7 +1420,9 @@ impl LidarrPendingAlbums {
             for album in listed.albums.values_mut() {
                 let song = album.songs.iter().any(|known| known == heart);
                 let whole = album.album_hearts.iter().any(|known| known == heart);
-                if !album.following() || !(song || whole) {
+                // An entry whose search is not sent yet loses the person too; one whose follow is
+                // over has nobody left to leave.
+                if (album.searched() && !album.following()) || !(song || whole) {
                     continue;
                 }
                 let before = album.holders.len();
@@ -1218,13 +1441,18 @@ impl LidarrPendingAlbums {
                     album.album_hearts.retain(|known| known != heart);
                 }
                 if !album.gates.iter().any(|gate| theirs(gate) && gate.holds_follow()) {
-                    album
-                        .holders
-                        .retain(|holder| !dotnet::eq_ignore_case(holder.trim(), user.trim()));
+                    let other = |name: &String| !dotnet::eq_ignore_case(name.trim(), user.trim());
+                    album.holders.retain(other);
+                    // A play of theirs still on the album keeps them among those who asked.
+                    if !album.gates.iter().any(theirs) {
+                        album.requested_by.retain(other);
+                    }
                 }
-                if before > 0 && album.holders.is_empty() {
+                if before > 0 && album.holders.is_empty() && album.following() {
                     album.ended = Some(FollowEnd::Unhearted);
                     ending.push(album.foreign_album_id.clone());
+                } else if before > 0 && album.holders.is_empty() && !album.searched() {
+                    album.everyone_left = true;
                 }
             }
             self.save(&listed);
@@ -1242,6 +1470,20 @@ impl LidarrPendingAlbums {
             album.following()
                 && (album.songs.iter().any(|known| known == heart)
                     || album.album_hearts.iter().any(|known| known == heart))
+        })
+    }
+
+    /// Whether an open follow is on a song or a hearted album (as `provider:id`) with `user`'s
+    /// heart on it.
+    pub fn follows_for(&self, heart: &str, user: &str) -> bool {
+        self.listed.lock().albums.values().any(|album| {
+            album.following()
+                && (album.songs.iter().any(|known| known == heart)
+                    || album.album_hearts.iter().any(|known| known == heart))
+                && (is_one_of(&album.holders, user)
+                    || album.gates.iter().any(|gate| {
+                        gate.holds_follow() && is_one_of(std::slice::from_ref(&gate.gate.user), user)
+                    }))
         })
     }
 
@@ -1518,6 +1760,113 @@ impl LidarrPendingAlbums {
             .any(|held| held.kept && held.song == song)
     }
 
+    // ---- Proof that held files are where they were filed ---------------------------------------
+
+    /// The judge of the held tracks and held copies, with its wait loop.
+    pub fn folder(&self) -> &Arc<FolderProof> {
+        &self.folder
+    }
+
+    /// The id the held paths are registered under.
+    pub fn folder_owner(&self) -> u64 {
+        self.owner
+    }
+
+    /// The token a file just filed at `path` carries from now on: None when it cannot be told now
+    /// (a later look stamps it).
+    pub async fn stamp(&self, path: &str) -> Option<String> {
+        self.folder
+            .judge_async(vec![(path.to_string(), None)])
+            .await
+            .pop()
+            .and_then(|judged| judged.stamped)
+    }
+
+    /// What can be told of one held track of the album now; a track stamped now keeps its token.
+    pub async fn tell_track(&self, foreign_album_id: &str, track: &HeldTrack) -> FileState {
+        let judged = self
+            .folder
+            .judge_async(vec![(track.path.clone(), track.token.clone())])
+            .await;
+        self.stamp_tracks(foreign_album_id, std::slice::from_ref(track), &judged);
+        judged
+            .first()
+            .map_or(FileState::CannotTell, |judged| judged.state)
+    }
+
+    /// What can be told of every held track of the album now, by track file id; tracks stamped now
+    /// keep their tokens.
+    pub async fn tell_tracks(&self, foreign_album_id: &str) -> HashMap<i32, FileState> {
+        let tracks = self
+            .read(foreign_album_id, |entry| entry.held_tracks.clone())
+            .unwrap_or_default();
+        if tracks.is_empty() {
+            return HashMap::new();
+        }
+        let files = tracks
+            .iter()
+            .map(|track| (track.path.clone(), track.token.clone()))
+            .collect();
+        let judged = self.folder.judge_async(files).await;
+        self.stamp_tracks(foreign_album_id, &tracks, &judged);
+        tracks
+            .iter()
+            .zip(&judged)
+            .map(|(track, judged)| (track.track_file_id, judged.state))
+            .collect()
+    }
+
+    /// What can be told of a held copy now, with the token it carries from now on when stamped now.
+    pub async fn tell_copy(&self, held: &HeldPlacement) -> Judged {
+        self.folder
+            .judge_async(vec![(held.held_path.clone(), held.token.clone())])
+            .await
+            .pop()
+            .unwrap_or(Judged::CANNOT_TELL)
+    }
+
+    /// Saves the tokens stamped now on the album's tracks still listed at the same path with none.
+    fn stamp_tracks(&self, foreign_album_id: &str, tracks: &[HeldTrack], judged: &[Judged]) {
+        let stamps: Vec<(i32, &str, &str)> = tracks
+            .iter()
+            .zip(judged)
+            .filter_map(|(track, judged)| {
+                judged
+                    .stamped
+                    .as_deref()
+                    .map(|token| (track.track_file_id, track.path.as_str(), token))
+            })
+            .collect();
+        if stamps.is_empty() {
+            return;
+        }
+        self.update(foreign_album_id, |entry| {
+            for held in entry.held_tracks.iter_mut().filter(|held| held.token.is_none()) {
+                if let Some((_, _, token)) = stamps
+                    .iter()
+                    .find(|(id, path, _)| *id == held.track_file_id && *path == held.path)
+                {
+                    held.token = Some((*token).to_string());
+                }
+            }
+        });
+    }
+
+    /// Registers every stamped held track and held copy, replacing what this store registered.
+    fn register_paths(&self, listed: &Listed) {
+        let tracks = listed
+            .albums
+            .values()
+            .flat_map(|album| album.held_tracks.iter())
+            .filter_map(|track| track.token.as_deref().map(|token| (track.path.as_str(), token)));
+        let copies = listed.held.iter().filter_map(|held| {
+            held.token
+                .as_deref()
+                .map(|token| (held.held_path.as_str(), token))
+        });
+        folder_token::register(self.owner, tracks.chain(copies));
+    }
+
     /// Lists an album as [`Self::remember`] does and waits until that save is on disk: for a save
     /// that must land before a request goes out to Lidarr. Err, and the request must not go out,
     /// when it could not be written.
@@ -1614,6 +1963,7 @@ impl LidarrPendingAlbums {
     /// and only the newest of several waiting is written. The save's number, when there is a
     /// file to write.
     fn save(&self, listed: &Listed) -> Option<u64> {
+        self.register_paths(listed);
         let Some(path) = &self.path else {
             return None;
         };
@@ -1650,6 +2000,12 @@ impl LidarrPendingAlbums {
     }
 }
 
+impl Drop for LidarrPendingAlbums {
+    fn drop(&mut self) {
+        folder_token::register(self.owner, std::iter::empty::<(&str, &str)>());
+    }
+}
+
 /// Writes the newest save not written yet, if any: one writer at a time, never an older text
 /// after a newer one.
 fn write_newest(saves: &Saves, path: &std::path::Path) {
@@ -1669,7 +2025,7 @@ fn write_newest(saves: &Saves, path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
-    use octo_core::fingerprint::heart_gate::HeardReading;
+    use octo_core::fingerprint::heart_gate::{ExpectedSeconds, HeardReading, WaitingFor};
 
     use super::*;
 
@@ -1693,8 +2049,10 @@ mod tests {
             r: None,
             heard: None,
             heard_seconds: None,
+            expected_seconds: ExpectedSeconds::NotComputed,
+            legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
-            stand_in: None,
         }
     }
 
@@ -1704,11 +2062,267 @@ mod tests {
             title: "Teardrop".into(),
             artist: "Massive Attack".into(),
             gate: heart_gate(user),
+            imitation_tries: Vec::new(),
         }
     }
 
     fn gate(user: &str) -> SongGate {
         song_gate("soulseek:teardrop", user)
+    }
+
+    #[test]
+    fn a_settled_expectation_is_kept_on_the_saved_entry_for_the_same_gate_only() {
+        use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+        let pending = LidarrPendingAlbums::new(None);
+        let mut entry = album("rg-1", Utc::now());
+        let mut request = gate("bob");
+        request.gate.origin = AcquisitionOrigin::Request;
+        entry.gates = vec![gate("alice"), request];
+        pending.remember(entry);
+        let mut alice = gate("alice");
+        alice.gate.expected_seconds = ExpectedSeconds::Some(526);
+        // Bob's heart gate is not his saved request's.
+        let mut bob = gate("bob");
+        bob.gate.expected_seconds = ExpectedSeconds::Some(300);
+        assert!(pending.keep_expectations("rg-1", &[alice, bob]));
+        let kept = pending.get("rg-1").expect("kept");
+        assert_eq!(kept.gates[0].gate.expected_seconds, ExpectedSeconds::Some(526));
+        assert_eq!(kept.gates[1].gate.expected_seconds, ExpectedSeconds::NotComputed);
+    }
+
+    fn made_record() -> octo_core::fingerprint::heart_gate::HeardRecord {
+        octo_core::fingerprint::heart_gate::HeardRecord {
+            heard_at: Utc::now(),
+            source: octo_core::fingerprint::heart_gate::HeardSource::Video {
+                id: "vid-1".into(),
+                size: Some(10),
+                content_type: "audio/mp4".into(),
+                itag: None,
+            },
+            sample_id: None,
+            seconds: None,
+            server_made: true,
+        }
+    }
+
+    type During = Box<dyn Fn() + Send + Sync>;
+
+    /// A builder whose imitation keeps Octo's record of `vid-1` (held for `hold` when set), with
+    /// `vid-1` tried; `during` runs inside the build. It keeps each holder's tries it was given and
+    /// each `keep_tries` call.
+    #[derive(Default)]
+    struct Rebuilds {
+        hold: parking_lot::Mutex<Option<WaitingFor>>,
+        during: parking_lot::Mutex<Option<During>>,
+        given: parking_lot::Mutex<Vec<Vec<String>>>,
+        kept: parking_lot::Mutex<Vec<(String, String, String, Vec<String>)>>,
+        /// What each build let the catalog's clip ask.
+        asks: parking_lot::Mutex<Vec<crate::services::fingerprint::catalog_clip::ClipAsk>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::common::HeartGates for Rebuilds {
+        async fn build(
+            &self,
+            _: &str,
+            _: &str,
+            _: &crate::services::common::Holder,
+            _: AcquisitionOrigin,
+        ) -> crate::services::common::GateStart {
+            unreachable!("a saved gate is built again with its imitation")
+        }
+
+        async fn build_imitating(
+            &self,
+            _: &str,
+            _: &str,
+            holder: &crate::services::common::Holder,
+            origin: AcquisitionOrigin,
+            _: crate::services::fingerprint::imitation_play::LaneWait,
+            ask: crate::services::fingerprint::catalog_clip::ClipAsk,
+        ) -> crate::services::common::HolderGate {
+            self.asks.lock().push(ask);
+            self.given.lock().push(holder.imitation_tries.clone());
+            if let Some(during) = self.during.lock().as_ref() {
+                during();
+            }
+            let gate = HeartGate {
+                heard: Some(made_record()),
+                reading: HeardReading::OnlyHeardOrMaster,
+                origin,
+                ..heart_gate(&holder.user)
+            };
+            let start = match *self.hold.lock() {
+                Some(waiting_for) => crate::services::common::GateStart::Hold {
+                    gate,
+                    waiting_for,
+                    line: "waiting".into(),
+                    question: None,
+                },
+                None => crate::services::common::GateStart::Ready(gate),
+            };
+            let mut tries = holder.imitation_tries.clone();
+            tries.push("vid-1".into());
+            crate::services::common::HolderGate {
+                start,
+                imitated: crate::services::fingerprint::imitation_play::Imitated {
+                    tries,
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn keep_tries(&self, provider: &str, external_id: &str, user: &str, tries: &[String]) {
+            self.kept.lock().push((
+                provider.to_string(),
+                external_id.to_string(),
+                user.to_string(),
+                tries.to_vec(),
+            ));
+        }
+    }
+
+    fn pending_with(gates: Vec<SongGate>) -> std::sync::Arc<LidarrPendingAlbums> {
+        let pending = std::sync::Arc::new(LidarrPendingAlbums::new(None));
+        pending.remember(PendingAlbum {
+            gates,
+            ..album("rg-ABC", Utc::now())
+        });
+        pending
+    }
+
+    fn saved(pending: &LidarrPendingAlbums) -> SongGate {
+        pending.get("rg-ABC").expect("pending").gates[0].clone()
+    }
+
+    /// A saved heart's gate that heard nothing (an old stand-in gate among them) is built again
+    /// before a file is judged, written back with its tries, which also join the person's holds;
+    /// a rebuild that holds judges the file as held for that wait.
+    #[tokio::test]
+    async fn a_saved_lidarr_heart_gate_is_rebuilt() {
+        let pending = pending_with(vec![gate("alice")]);
+        let builder = Rebuilds::default();
+
+        let judged = rebuilt_gates(&pending, &builder, "rg-ABC", &[gate("alice")]).await;
+
+        assert_eq!(judged.len(), 1);
+        assert!(judged[0].heard.as_ref().is_some_and(|record| record.server_made));
+        assert_eq!(
+            builder
+                .asks
+                .lock()
+                .iter()
+                .map(|ask| ask.music_brainz)
+                .collect::<Vec<_>>(),
+            [false],
+            "a saved gate's rebuild asks MusicBrainz nothing"
+        );
+        let stored = saved(&pending);
+        assert_eq!(stored.gate, judged[0]);
+        assert_eq!(stored.imitation_tries, ["vid-1"]);
+        assert_eq!(
+            builder.kept.lock().as_slice(),
+            [(
+                "soulseek".to_string(),
+                "teardrop".to_string(),
+                "alice".to_string(),
+                vec!["vid-1".to_string()]
+            )]
+        );
+
+        let pending = pending_with(vec![gate("alice")]);
+        let builder = Rebuilds::default();
+        *builder.hold.lock() = Some(WaitingFor::AcoustId);
+        let judged = rebuilt_gates(&pending, &builder, "rg-ABC", &[gate("alice")]).await;
+        assert_eq!(
+            judged[0].reading,
+            HeardReading::Clip(octo_core::fingerprint::heart_gate::ClipReading::Busy(
+                WaitingFor::AcoustId
+            ))
+        );
+        assert!(
+            saved(&pending).gate.heard.is_none(),
+            "a held rebuild is not saved"
+        );
+        assert_eq!(saved(&pending).imitation_tries, ["vid-1"]);
+
+        let heard = SongGate {
+            gate: HeartGate {
+                heard: Some(made_record()),
+                ..heart_gate("bob")
+            },
+            ..gate("bob")
+        };
+        let judged = rebuilt_gates(
+            &pending,
+            &Rebuilds::default(),
+            "rg-ABC",
+            std::slice::from_ref(&heard),
+        )
+        .await;
+        assert_eq!(
+            judged,
+            std::slice::from_ref(&heard.gate),
+            "a gate that heard something is judged as saved"
+        );
+    }
+
+    /// Newer state that replaced the saved gate during the rebuild is never overwritten: the
+    /// rebuild is let go, its tries kept with the gate, and the newer gate is what judges.
+    #[tokio::test]
+    async fn a_lidarr_rebuild_never_overwrites_newer_state() {
+        let pending = pending_with(vec![gate("alice")]);
+        let builder = Rebuilds::default();
+        let newer = pending.clone();
+        *builder.during.lock() = Some(Box::new(move || {
+            newer.update("rg-ABC", |entry| {
+                entry.gates[0].gate.heard = Some(octo_core::fingerprint::heart_gate::HeardRecord {
+                    server_made: false,
+                    ..made_record()
+                });
+                entry.gates[0].gate.reading = HeardReading::RStays { tag: None };
+            });
+        }));
+
+        let judged = rebuilt_gates(&pending, &builder, "rg-ABC", &[gate("alice")]).await;
+
+        assert_eq!(
+            judged[0].reading,
+            HeardReading::RStays { tag: None },
+            "the newer gate judges"
+        );
+        let stored = saved(&pending);
+        assert!(
+            stored
+                .gate
+                .heard
+                .as_ref()
+                .is_some_and(|record| !record.server_made)
+        );
+        assert_eq!(stored.imitation_tries, ["vid-1"], "its tries are kept");
+        assert_eq!(
+            builder.given.lock().len(),
+            1,
+            "never built again for a gate that heard"
+        );
+    }
+
+    /// The videos a saved gate's imitation tried count toward its next one, and every rebuild's
+    /// tries join the person's holds of the song.
+    #[tokio::test]
+    async fn lidarr_tries_count_with_the_holds() {
+        let tried = SongGate {
+            imitation_tries: vec!["vid-0".into()],
+            ..gate("alice")
+        };
+        let pending = pending_with(vec![tried.clone()]);
+        let builder = Rebuilds::default();
+
+        rebuilt_gates(&pending, &builder, "rg-ABC", std::slice::from_ref(&tried)).await;
+
+        assert_eq!(builder.given.lock().as_slice(), [vec!["vid-0".to_string()]]);
+        assert_eq!(saved(&pending).imitation_tries, ["vid-0", "vid-1"]);
+        assert_eq!(builder.kept.lock()[0].3, ["vid-0", "vid-1"]);
     }
 
     #[test]
@@ -2279,5 +2893,25 @@ mod tests {
         assert_eq!(entry.ended, Some(FollowEnd::PutBack));
         assert!(pending.unsettled().is_empty());
         assert!(!pending.let_go_unseen("rg-1"), "once");
+    }
+
+    /// The entry is saved but Octo has not sent the search yet. Alice takes her heart back: she is off
+    /// the entry, her gate with her.
+    #[test]
+    fn a_take_back_before_the_search_is_sent_takes_the_person_off_the_entry() {
+        let pending = LidarrPendingAlbums::new(None);
+        pending.remember(PendingAlbum {
+            songs: vec!["soulseek:teardrop".into()],
+            holders: vec!["alice".into()],
+            gates: vec![gate("alice")],
+            ..album("rg-abc", Utc::now())
+        });
+        assert!(!pending.get("rg-abc").expect("listed").following());
+
+        pending.unhearted("soulseek:teardrop", "alice");
+
+        let entry = pending.get("rg-abc").expect("listed");
+        assert!(entry.holders.is_empty(), "{:?}", entry.holders);
+        assert!(entry.gates_of("soulseek:teardrop").is_empty());
     }
 }

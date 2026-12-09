@@ -53,9 +53,10 @@ pub fn routes() -> RouteSet {
         .subsonic("setLyricsChoice", get(set_lyrics_choice).post(set_lyrics_choice))
 }
 
-/// Whether live lookups run: the lyrics service is there (always, here) and `FetchLyrics` is on.
+/// Whether live lookups run: the lyrics service is there (always, here) and Lyrics as songs play
+/// (`FetchLyrics`) is on. Lyrics for downloads never turns them on.
 fn fetching(state: &AppState) -> bool {
-    state.settings.current().metadata.fetch_lyrics
+    state.settings.current().metadata.looks_up_lyrics()
 }
 
 /// OpenSubsonic getLyricsBySongId. Feishin fetches this every time a song plays. An external
@@ -116,7 +117,7 @@ pub async fn get_lyrics_by_song_id(State(state): State<AppState>, req: Request) 
                 &artist,
                 &title,
                 routing.album.clone(),
-                routing.duration,
+                crate::services::fingerprint::heard_length::lyrics_seconds(routing),
                 LyricsTiming::None,
             )
             .await;
@@ -454,7 +455,7 @@ async fn song_for_lyrics(state: &AppState, call: &SubsonicCall, id: &str) -> Opt
         artist: routing.artist.clone().unwrap_or_default(),
         title: routing.title.clone().unwrap_or_default(),
         album: routing.album.clone().unwrap_or_default(),
-        duration: routing.duration,
+        duration: crate::services::fingerprint::heard_length::lyrics_seconds(&routing),
         ..Default::default()
     })
 }
@@ -470,12 +471,27 @@ async fn live_lyrics(
     duration: Option<i32>,
     songs_own: LyricsTiming,
 ) -> (Option<LyricsResult>, bool) {
-    let query = LyricsQuery::new(artist, LyricsText::query_title(title, artist), album, duration);
+    let query = LyricsQuery::new(
+        artist,
+        LyricsText::query_title(title, artist),
+        album.clone(),
+        duration,
+    );
+    // A lookup bound to a length that finds nothing asks once more without one.
+    let unbound = duration
+        .is_some()
+        .then(|| LyricsQuery::new(artist, LyricsText::query_title(title, artist), album, None));
     // Not tied to the request: a client that stops waiting must not stop the lookup.
     let limit = budget(BACKGROUND_LYRICS_LIMIT);
     let service = Arc::clone(&state.lyrics_service);
     let lookup = tokio::spawn(async move {
-        let answer = service.find(&query, &limit, songs_own).await;
+        let mut answer = service.find(&query, &limit, songs_own).await;
+        if answer.result.is_none()
+            && !answer.transient
+            && let Some(unbound) = unbound
+        {
+            answer = service.find(&unbound, &limit, songs_own).await;
+        }
         limit.cancel();
         answer
     });

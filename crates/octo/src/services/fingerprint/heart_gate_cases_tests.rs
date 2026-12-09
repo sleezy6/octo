@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use chrono::{TimeZone, Utc};
 use octo_core::fingerprint::acoust_id_client::{AcoustIdAnswer, AcoustIdOutcome, parse_answer};
 use octo_core::fingerprint::heart_gate::{
-    Acceptance, AcquisitionOrigin, FileFacts, FileLabels, GateVerdict, HeardAnswerReading, HeardMaster,
-    HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate, Judgement, MusicBrainzFact, Need,
-    Refusal, TagClaim, Undecided, WaitingFor, became, read_heard_answer,
+    Acceptance, AcquisitionOrigin, ExpectedSeconds, FileFacts, FileLabels, GateVerdict, HeardAnswerReading,
+    HeardMaster, HeardReading, HeardRecord, HeardRecording, HeardSource, HeartGate, Judgement,
+    MusicBrainzFact, Need, Refusal, TagClaim, Undecided, WaitingFor, became, read_heard_answer,
 };
 
 use super::preview_check;
@@ -90,6 +90,10 @@ fn words(verdict: &GateVerdict) -> String {
             tags: TagClaim::Recording { .. },
         } => "accept: the heard master".into(),
         GateVerdict::Accept {
+            by: Acceptance::HeardMaster,
+            tags: TagClaim::SongOnly,
+        } => "accept: the heard master, song only".into(),
+        GateVerdict::Accept {
             by: Acceptance::HeardAudio,
             ..
         } => "accept A0".into(),
@@ -101,12 +105,20 @@ fn words(verdict: &GateVerdict) -> String {
             by: Acceptance::SameTake,
             ..
         } => "accept: the same take".into(),
+        GateVerdict::Accept {
+            by: Acceptance::CatalogClip,
+            ..
+        } => "accept: the catalog clip".into(),
+        GateVerdict::Accept {
+            by: Acceptance::Isrc, ..
+        } => "accept: its ISRC".into(),
         GateVerdict::Refuse(Refusal::DiffersFromHeard) => "refuse: proof 2".into(),
         GateVerdict::Refuse(Refusal::Label) => "refuse: a label names another recording".into(),
         GateVerdict::Refuse(Refusal::AnotherRecording) => "refuse: AcoustID names another recording".into(),
         GateVerdict::Refuse(Refusal::NoEntry) => "refuse: AcoustID empty".into(),
         GateVerdict::Refuse(Refusal::Unknown) => "refuse: AcoustID unknown".into(),
         GateVerdict::Refuse(Refusal::Unreadable) => "refuse: AcoustID could not read it".into(),
+        GateVerdict::Refuse(Refusal::NotTheSong) => "refuse: not the song".into(),
         GateVerdict::Undecided(Undecided::KeepHeardCopy) => "undecided: keep the heard copy".into(),
         GateVerdict::Undecided(Undecided::NotYetProven) => "undecided: not yet proven".into(),
         GateVerdict::Hold(WaitingFor::AcoustId) => "hold: waiting for AcoustID to read what played".into(),
@@ -124,8 +136,10 @@ fn gate_for(catalog: &HeardRecording, heard: &str) -> HeartGate {
         r: Some(catalog.clone()),
         heard: None,
         heard_seconds: None,
+        expected_seconds: ExpectedSeconds::NotComputed,
+        legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
-        stand_in: None,
     };
     if heard == "-" {
         return gate;
@@ -143,6 +157,8 @@ fn gate_for(catalog: &HeardRecording, heard: &str) -> HeartGate {
             itag: Some(140),
         },
         sample_id: Some(format!("{print}-240")),
+        seconds: None,
+        server_made: false,
     });
     let outcome = if busy {
         AcoustIdOutcome::Busy
@@ -229,6 +245,9 @@ fn every_real_case_is_decided_as_the_reference_decides_it() {
                 }
                 Judgement::Needs(Need::IsrcRecordings(code)) => {
                     panic!("{case}: ISRC {code} asked of MusicBrainz with an answer to read")
+                }
+                Judgement::Needs(Need::CatalogClip) => {
+                    panic!("{case}: the catalog's clip was asked for with a key in hand")
                 }
             }
         }

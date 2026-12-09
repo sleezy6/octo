@@ -22,6 +22,9 @@ pub struct TrackMeta {
     /// for (not merely a search match) and the catalog does not mark it unplayable: what a
     /// play may ask Deezer for without searching again.
     pub track_id: Option<String>,
+    /// The found track's own title, as the catalog spells it, so a lookup by name can tell
+    /// whether the hit is another version of the song.
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

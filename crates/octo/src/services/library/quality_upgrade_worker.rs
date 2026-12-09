@@ -1,7 +1,8 @@
 //! The weekly quality upgrade (#70), its memory (`<config>/quality-upgrade.json`), and the
-//! Navidrome song-list parser `NavidromePlaylistApi::list_songs` uses.
+//! Navidrome song-list parser `NavidromePlaylistApi::walk_songs` uses.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +20,11 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use super::album_rule::{AlbumColumns, AlbumLevel};
 use super::duplicate_scan_worker::is_lossless_file;
 use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
+use super::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use super::upgrade_queue::{
     ApplyFn, HoldOverFn, MornyeHold, OfflineFn, apply_with, mornye_hold_over_with, soulseek_offline_with,
 };
@@ -72,6 +76,27 @@ pub struct LibrarySongRow {
     pub added_utc: Option<DateTime<Utc>>,
     /// The tempo in the file's BPM tag, when it has one (Navidrome sends 0 for none).
     pub bpm: Option<i32>,
+
+    // What the album rule reads.
+    /// The library the song is in, when Navidrome says (it has several from 0.55).
+    pub library_id: Option<i64>,
+    pub release_date: Option<String>,
+    /// The album version tag (`albumversion`).
+    pub album_version: Option<String>,
+    /// When Navidrome last read the file, as it sends it.
+    pub updated_at: Option<String>,
+    /// What the song says about its album, shared by the rows of one album where a read
+    /// interns it.
+    pub album_level: Arc<AlbumLevel>,
+    /// The `disctotal` tag: Navidrome has no column for it.
+    pub disc_total: Option<i32>,
+}
+
+impl LibrarySongRow {
+    /// The row's own album level, to change (tests).
+    pub fn album_level_mut(&mut self) -> &mut AlbumLevel {
+        Arc::make_mut(&mut self.album_level)
+    }
 }
 
 impl Default for LibrarySongRow {
@@ -108,6 +133,12 @@ impl Default for LibrarySongRow {
             album_artists: Vec::new(),
             added_utc: None,
             bpm: None,
+            library_id: None,
+            release_date: None,
+            album_version: None,
+            updated_at: None,
+            album_level: Arc::new(AlbumLevel::default()),
+            disc_total: None,
         }
     }
 }
@@ -142,6 +173,21 @@ pub struct QualityUpgradeState {
     pub mornye_holds: DotnetDictionary<MornyeHold>,
 }
 
+/// Why the weekly upgrade is not running: the words, and the dashboard tab that fixes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhyOff {
+    pub words: String,
+    pub tab: Option<&'static str>,
+}
+
+/// No download source is ready for Better quality: the sources it would take, in words, and the
+/// tab that sets up the first of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceGap {
+    pub names: String,
+    pub tab: &'static str,
+}
+
 /// What the Better quality page shows of the weekly run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityUpgradeStatus {
@@ -150,7 +196,13 @@ pub struct QualityUpgradeStatus {
     pub last_run_utc: Option<DateTime<Utc>>,
     pub last_outcome: Option<String>,
     pub next_due_utc: Option<DateTime<Utc>>,
+    /// While a failed walk holds the next run: why (the failure's words).
+    pub reason: Option<String>,
     pub tried: usize,
+    /// The tab that fixes what `off` names.
+    pub off_tab: Option<String>,
+    /// Running, and each run only rehearses.
+    pub rehearsing: bool,
 }
 
 /// What the weekly upgrade has tried, by file. Written straight away on every change: there is
@@ -216,8 +268,27 @@ impl QualityUpgradeStore {
     }
 }
 
-/// One walk of the library: the songs, and whether the walk reached the end.
-pub type ListSongsFn = Arc<dyn Fn() -> BoxFuture<'static, (Vec<LibrarySongRow>, bool)> + Send + Sync>;
+/// One walk of the library: the songs, whether the walk reached the end, and when it did not, why
+/// and whether any page was read first.
+#[derive(Debug, Clone)]
+pub struct SongsWalked {
+    pub songs: Vec<LibrarySongRow>,
+    pub complete: bool,
+    pub failure: Option<(WalkFailure, bool)>,
+}
+
+impl SongsWalked {
+    /// A walk with no failure to report.
+    pub fn of(songs: Vec<LibrarySongRow>, complete: bool) -> Self {
+        SongsWalked {
+            songs,
+            complete,
+            failure: None,
+        }
+    }
+}
+
+pub type ListSongsFn = Arc<dyn Fn() -> BoxFuture<'static, SongsWalked> + Send + Sync>;
 
 /// The worker's seams, which tests replace, the same way `SoulseekClient` exposes its clock and
 /// poll interval.
@@ -232,7 +303,8 @@ pub struct QualityUpgradeSeams {
     /// Whether a held song's Mornye pause may end early: its checks pass, or the Mornye that
     /// paused is switched off or moved.
     pub mornye_hold_over: HoldOverFn,
-    pub source_ready: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// None while a download source is ready; else what is missing.
+    pub missing_source: Arc<dyn Fn() -> Option<SourceGap> + Send + Sync>,
 }
 
 impl QualityUpgradeSeams {
@@ -246,10 +318,10 @@ impl QualityUpgradeSeams {
             apply: Arc::new(|_| {
                 async { Ok(LibraryActionOutcome::new(LibraryActionState::Failed, None)) }.boxed()
             }),
-            list_songs: Arc::new(|| async { (Vec::new(), true) }.boxed()),
+            list_songs: Arc::new(|| async { SongsWalked::of(Vec::new(), true) }.boxed()),
             soulseek_offline: Arc::new(|| async { false }.boxed()),
             mornye_hold_over: Arc::new(|_| async { false }.boxed()),
-            source_ready: Arc::new(|| true),
+            missing_source: Arc::new(|| None),
         }
     }
 }
@@ -266,6 +338,17 @@ pub enum Tick {
     Ran,
 }
 
+/// How long the Better quality page's lossy rows are kept, from when their listing started.
+pub const LOSSY_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// The lossy rows of one listing that reached the end of the library: when it started, its
+/// number (listings are numbered as they start), and the rows.
+struct KeptLossy {
+    started: tokio::time::Instant,
+    listing: u64,
+    rows: Arc<Vec<LibrarySongRow>>,
+}
+
 /// Trickles lossy songs through Better quality, a few a week (#70). Every safety the action has
 /// applies unchanged, because this only ever calls it: the allowlist, dry run, the quarantine,
 /// and putting the original back when the new file is not really better, and the upgraded song
@@ -275,12 +358,17 @@ pub struct QualityUpgradeWorker {
     settings: Arc<SettingsStore>,
     upgrades: Option<Arc<UpgradeQueue>>,
     last_unreachable_warning: Mutex<Option<DateTime<Utc>>>,
+    /// After a walk that read pages and then failed: when the list is asked for again, and the
+    /// failure's words. Cleared by a walk that succeeds.
+    walk_hold: Mutex<Option<(DateTime<Utc>, String)>>,
     seams: Mutex<QualityUpgradeSeams>,
+    /// The Better quality page's lossy rows, shared by every visit for [`LOSSY_FOR`].
+    lossy: Arc<Mutex<Option<KeptLossy>>>,
+    /// The next lossy listing's number.
+    lossy_listings: std::sync::atomic::AtomicU64,
 }
 
 impl QualityUpgradeWorker {
-    pub const PAGE_SIZE: i32 = 1000;
-    pub const MAX_PAGES: i32 = 200;
     /// A song that found nothing is not looked for again for four weeks, so a small library
     /// does not search for the same missing song every few hours.
     pub const RETRY_AFTER: TimeDelta = TimeDelta::days(28);
@@ -313,7 +401,12 @@ impl QualityUpgradeWorker {
             // Out only when every source is: a Soulseek outage leaves Lidarr when it is set up.
             soulseek_offline: soulseek_offline_with(sources.clone(), soulseek),
             mornye_hold_over: mornye_hold_over_with(sources),
-            source_ready: Arc::new(move || ready_sources.as_ref().is_none_or(|s| s.ready())),
+            missing_source: Arc::new(move || {
+                ready_sources.as_ref().filter(|s| !s.ready()).map(|s| SourceGap {
+                    names: s.missing_source_names(),
+                    tab: s.setup_tab(),
+                })
+            }),
         };
         Self::with_seams(store, settings, upgrades, seams)
     }
@@ -330,7 +423,10 @@ impl QualityUpgradeWorker {
             settings,
             upgrades,
             last_unreachable_warning: Mutex::new(None),
+            walk_hold: Mutex::new(None),
             seams: Mutex::new(seams),
+            lossy: Arc::new(Mutex::new(None)),
+            lossy_listings: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -344,26 +440,23 @@ impl QualityUpgradeWorker {
                 let walk = walk.clone();
                 let scope = scope.clone();
                 async move {
-                    let (songs, complete) = walk().await;
+                    let mut walked = walk().await;
                     if !scope.keeps_shared() {
-                        return (songs, complete);
+                        return walked;
                     }
                     let view = scope.shared_view();
-                    let shared = songs
-                        .into_iter()
-                        .filter(|row| {
-                            let full = crate::services::family::library_index::row_full_path(
-                                row.library_path.as_deref(),
-                                &row.path,
-                            );
-                            view.allows(
-                                &crate::services::family::LibraryScope::Shared,
-                                Some(&row.id),
-                                Some(&full),
-                            )
-                        })
-                        .collect();
-                    (shared, complete)
+                    walked.songs.retain(|row| {
+                        let full = crate::services::family::library_index::row_full_path(
+                            row.library_path.as_deref(),
+                            &row.path,
+                        );
+                        view.allows(
+                            &crate::services::family::LibraryScope::Shared,
+                            Some(&row.id),
+                            Some(&full),
+                        )
+                    });
+                    walked
                 }
                 .boxed()
             });
@@ -391,38 +484,63 @@ impl QualityUpgradeWorker {
         ))
     }
 
-    pub fn acting_user(settings: &LibraryActionSettings) -> Option<String> {
-        settings
-            .allowed_users
-            .iter()
-            .map(|user| user.trim())
-            .find(|user| !user.is_empty())
-            .map(str::to_string)
+    /// The policy each weekly run acts under: unattended, for the first person on the allowed
+    /// list, or for nobody while the list is empty.
+    pub fn run_policy(settings: &LibraryActionSettings) -> LibraryActionPolicy {
+        let as_user = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, settings)
+            .roster()
+            .and_then(|roster| roster.first());
+        LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user }, settings)
     }
 
+    /// The first thing that keeps the weekly upgrade from running, and its tab, or None.
     pub fn why_off(
-        settings: &LibraryActionSettings,
+        policy: &LibraryActionPolicy,
+        per_week: i32,
         has_admin: bool,
-        source_ready: bool,
-    ) -> Option<&'static str> {
-        if settings.effective_upgrade_per_week() <= 0 {
-            Some("Off.")
+        missing_source: Option<&SourceGap>,
+    ) -> Option<WhyOff> {
+        let off = |words: &str, tab: &'static str| {
+            Some(WhyOff {
+                words: words.to_string(),
+                tab: Some(tab),
+            })
+        };
+        if per_week <= 0 {
+            Some(WhyOff {
+                words: "Off.".to_string(),
+                tab: None,
+            })
         }
         // Every try would fail and be stamped as tried for four weeks.
-        else if !source_ready {
-            Some("Better quality has no source set up: it needs Deezer, slskd or Lidarr.")
-        } else if !settings.enabled {
-            Some("Library actions are off.")
-        } else if !settings
-            .effective_actions()
-            .iter()
-            .any(|a| a.action == LibraryAction::BetterQuality && a.enabled)
-        {
-            Some("Better quality is not switched on.")
-        } else if Self::acting_user(settings).is_none() {
-            Some("Nobody is on the allowed list.")
+        else if let Some(gap) = missing_source {
+            Some(WhyOff {
+                words: format!(
+                    "Better quality has no download source set up. Set up {} first.",
+                    gap.names
+                ),
+                tab: Some(gap.tab),
+            })
+        } else if !policy.on() {
+            off(
+                "Library actions are off. The weekly upgrade runs only while they are on.",
+                "libraryactions/library-actions-enable",
+            )
+        } else if !policy.action_on(LibraryAction::BetterQuality) {
+            off(
+                "The Better quality action is off under Library actions.",
+                "libraryactions/library-actions-list",
+            )
+        } else if policy.user().is_none() {
+            off(
+                "Nobody is on the Library actions allowed list, so the weekly upgrade has no one to act for.",
+                "libraryactions/library-actions-users",
+            )
         } else if !has_admin {
-            Some("Octo needs a Navidrome admin credential to read the library.")
+            off(
+                "Octo needs a Navidrome admin account to read the library. Add one on Music server.",
+                "subsonic/navidrome-admin",
+            )
         } else {
             None
         }
@@ -481,7 +599,16 @@ impl QualityUpgradeWorker {
     pub async fn tick(&self) -> Tick {
         let settings = self.settings.current().library_actions.clone();
         let seams = self.seams();
-        if Self::why_off(&settings, (seams.has_admin_identity)(), (seams.source_ready)()).is_some() {
+        let policy = Self::run_policy(&settings);
+        let missing = (seams.missing_source)();
+        if Self::why_off(
+            &policy,
+            settings.effective_upgrade_per_week(),
+            (seams.has_admin_identity)(),
+            missing.as_ref(),
+        )
+        .is_some()
+        {
             return Tick::Off;
         }
         let now = seams.clock.now();
@@ -507,19 +634,42 @@ impl QualityUpgradeWorker {
             return Tick::Offline;
         }
 
-        let (songs, complete) = (seams.list_songs)().await;
+        // A walk that read pages and then failed is not asked for again until the hour is up:
+        // each try is a thousand-row page a few dozen times over.
+        if self.walk_hold.lock().as_ref().is_some_and(|(at, _)| now < *at) {
+            return Tick::Unreachable;
+        }
+        let SongsWalked {
+            songs,
+            complete,
+            failure,
+        } = (seams.list_songs)().await;
         if !complete && songs.is_empty() {
             // Navidrome did not answer. Stamping the run would spend the week's slot on a
-            // library nobody could read, so it is tried again next minute instead.
+            // library nobody could read, so it is tried again next minute instead, or in an hour
+            // after a walk that had read pages.
+            let deep = failure.as_ref().is_some_and(|(_, deep)| *deep);
+            if deep {
+                let words = failure
+                    .as_ref()
+                    .map(|(failure, _)| failure.words())
+                    .unwrap_or_default();
+                *self.walk_hold.lock() = Some((now + WORKER_RETRY_AFTER_DEEP, words));
+            }
+            let why = failure
+                .as_ref()
+                .map_or_else(|| "no answer".to_string(), |(failure, _)| failure.to_string());
+            let again = if deep { "in an hour" } else { "every minute" };
             let mut warned = self.last_unreachable_warning.lock();
             if warned.is_none_or(|at| now - at >= Self::UNREACHABLE_WARNING_EVERY) {
                 *warned = Some(now);
-                warn!("Quality upgrade: Navidrome did not list the library; trying again every minute");
+                warn!("Quality upgrade: Navidrome did not list the library ({why}); trying again {again}");
             } else {
-                debug!("Quality upgrade: Navidrome still did not list the library");
+                debug!("Quality upgrade: Navidrome still did not list the library ({why})");
             }
             return Tick::Unreachable;
         }
+        *self.walk_hold.lock() = None;
         // A song Mornye's check kept is passed over until that pause ends, its checks pass, or
         // the Mornye that paused is switched off or moved.
         let mut over: Vec<String> = Vec::new();
@@ -536,7 +686,7 @@ impl QualityUpgradeWorker {
             });
             state = self.store.snapshot();
         }
-        let pick = Self::pick(&songs, &state, now, settings.dry_run).cloned();
+        let pick = Self::pick(&songs, &state, now, policy.rehearse()).cloned();
         self.store.update(|s| {
             // Stamped before the attempt, so a crash or restart mid-download cannot cause a burst.
             s.last_run_utc = Some(now);
@@ -564,11 +714,12 @@ impl QualityUpgradeWorker {
             "Quality upgrade: trying '{} - {}' ({})",
             pick.artist, pick.title, pick.suffix
         );
-        let user = Self::acting_user(&settings).unwrap_or_default();
+        let user = policy.user().unwrap_or_default().to_string();
         let outcome = match (seams.apply)(LibraryActionRequest::new(
             LibraryAction::BetterQuality,
             &pick.id,
             user,
+            policy.clone(),
         ))
         .await
         {
@@ -612,10 +763,81 @@ impl QualityUpgradeWorker {
     }
 
     /// `ListSongs`: one walk of the library, and whether it reached the end. The Better quality
-    /// page's list (`GET /api/admin/lossy`) reads it too.
-    pub async fn list_songs(&self) -> (Vec<LibrarySongRow>, bool) {
+    /// page's list (`GET /api/admin/lossy`) reads it through [`Self::lossy_rows`].
+    pub async fn list_songs(&self) -> SongsWalked {
         let list = self.seams().list_songs;
         list().await
+    }
+
+    /// The Better quality page's list: the library's songs that are not lossless. A listing that
+    /// reached the end is kept [`LOSSY_FOR`] from when it started and shared by every visit, and
+    /// it goes when its time is up, visited again or not; `refresh` lists again. A listing that
+    /// did not reach the end is answered but not kept, and a listing never replaces the rows of
+    /// one that started after it. `Err` with the words to show when Navidrome listed nothing and
+    /// did not reach the end (the walk's own words when it failed, else a plain sentence).
+    pub async fn lossy_rows(&self, refresh: bool) -> Result<Arc<Vec<LibrarySongRow>>, String> {
+        if !refresh {
+            let kept = self.lossy.lock();
+            if let Some(kept) = kept.as_ref()
+                && kept.started.elapsed() < LOSSY_FOR
+            {
+                return Ok(Arc::clone(&kept.rows));
+            }
+        }
+        let started = tokio::time::Instant::now();
+        let listing = self
+            .lossy_listings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let walked = self.list_songs().await;
+        if !walked.complete && walked.songs.is_empty() {
+            return Err(walked
+                .failure
+                .as_ref()
+                .map(|(failure, _)| failure.words())
+                .unwrap_or_else(|| "Navidrome did not list the library.".to_string()));
+        }
+        let rows: Arc<Vec<LibrarySongRow>> = Arc::new(
+            walked
+                .songs
+                .into_iter()
+                .filter(|song| !is_lossless_file(&song.suffix, song.bit_rate))
+                .collect(),
+        );
+        if walked.complete {
+            self.keep_lossy(KeptLossy {
+                started,
+                listing,
+                rows: Arc::clone(&rows),
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Keeps a listing's rows unless a later listing's are kept, and lets them go [`LOSSY_FOR`]
+    /// after their listing started unless newer rows took their place.
+    fn keep_lossy(&self, kept: KeptLossy) {
+        let (listing, until) = (kept.listing, kept.started + LOSSY_FOR);
+        {
+            let mut slot = self.lossy.lock();
+            if slot.as_ref().is_some_and(|newer| newer.listing > listing) {
+                return;
+            }
+            *slot = Some(kept);
+        }
+        let slot = Arc::clone(&self.lossy);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(until).await;
+            let mut kept = slot.lock();
+            if kept.as_ref().is_some_and(|rows| rows.listing == listing) {
+                *kept = None;
+            }
+        });
+    }
+
+    /// The lossy rows kept now (tests).
+    #[cfg(test)]
+    pub fn kept_lossy(&self) -> Option<Arc<Vec<LibrarySongRow>>> {
+        self.lossy.lock().as_ref().map(|kept| Arc::clone(&kept.rows))
     }
 
     /// What the weekly run has tried, by file, for the Better quality page.
@@ -627,22 +849,45 @@ impl QualityUpgradeWorker {
         let settings = self.settings.current().library_actions.clone();
         let seams = self.seams();
         let state = self.store.snapshot();
-        let off = Self::why_off(&settings, (seams.has_admin_identity)(), (seams.source_ready)());
-        let next = match (off, Self::interval(settings.effective_upgrade_per_week())) {
-            (None, Some(interval)) => Some(
+        let policy = Self::run_policy(&settings);
+        let missing = (seams.missing_source)();
+        let off = Self::why_off(
+            &policy,
+            settings.effective_upgrade_per_week(),
+            (seams.has_admin_identity)(),
+            missing.as_ref(),
+        );
+        let next = match (
+            off.is_none(),
+            Self::interval(settings.effective_upgrade_per_week()),
+        ) {
+            (true, Some(interval)) => Some(
                 state
                     .last_run_utc
                     .map_or_else(|| seams.clock.now(), |last| last + interval),
             ),
             _ => None,
         };
+        // While a failed walk holds the run, the hold's end is the next run and its words the why.
+        let hold = self
+            .walk_hold
+            .lock()
+            .clone()
+            .filter(|(at, _)| *at > seams.clock.now());
+        let (next, reason) = match (next, hold) {
+            (Some(next), Some((at, words))) => (Some(next.max(at)), Some(words)),
+            (next, _) => (next, None),
+        };
         QualityUpgradeStatus {
             per_week: settings.effective_upgrade_per_week(),
-            off: off.map(str::to_string),
+            off: off.as_ref().map(|why| why.words.clone()),
             last_run_utc: state.last_run_utc,
             last_outcome: state.last_outcome.clone(),
             next_due_utc: next,
+            reason,
             tried: state.attempts.len(),
+            off_tab: off.as_ref().and_then(|why| why.tab).map(str::to_string),
+            rehearsing: off.is_none() && policy.rehearse(),
         }
     }
 
@@ -667,18 +912,16 @@ impl QualityUpgradeWorker {
         Ok(())
     }
 
-    async fn walk(api: &NavidromePlaylistApi) -> (Vec<LibrarySongRow>, bool) {
-        let mut all = Vec::new();
-        for page in 0..Self::MAX_PAGES {
-            let Some((rows, count)) = api.list_songs(page * Self::PAGE_SIZE, Self::PAGE_SIZE).await else {
-                return (all, false);
-            };
-            all.extend(rows);
-            if count < Self::PAGE_SIZE as usize {
-                return (all, true);
-            }
+    /// One walk of the whole list: every song, or none and why (never a partial list).
+    async fn walk(api: &NavidromePlaylistApi) -> SongsWalked {
+        match api.list_all_songs().await {
+            Ok(songs) => SongsWalked::of(songs, true),
+            Err(failure) => SongsWalked {
+                songs: Vec::new(),
+                complete: false,
+                failure: Some(failure),
+            },
         }
-        (all, false)
     }
 }
 
@@ -767,6 +1010,14 @@ pub fn parse_songs(root: &Value) -> Result<Option<(Vec<LibrarySongRow>, usize)>,
             album_artists: participants(song, "albumartist"),
             added_utc: text(song, "createdAt").and_then(|created| added_utc(&created)),
             bpm: int(song, "bpm").filter(|&bpm| bpm > 0),
+            library_id: library_id_of(song),
+            release_date: text(song, "releaseDate").filter(|date| !date.is_empty()),
+            album_version: tag_values(song, "albumversion").into_iter().next(),
+            updated_at: text(song, "updatedAt"),
+            album_level: Arc::new(AlbumLevel::new(album_columns_of(song), tags_of(song))),
+            disc_total: tag_values(song, "disctotal")
+                .first()
+                .and_then(|total| total.trim().parse().ok()),
         });
     }
     Ok(Some((rows, count)))
@@ -836,6 +1087,57 @@ fn participants(song: &Value, role: &str) -> Vec<String> {
             .filter(|name| !name.is_empty())
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The library a song is in: the number Navidrome sends, or its text.
+fn library_id_of(song: &Value) -> Option<i64> {
+    match song.get("libraryId")? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Every tag in the song's tag map, by name, each with its non-empty values. A value sent as one
+/// string reads as a list of one; anything else is left out.
+fn tags_of(song: &Value) -> BTreeMap<String, Vec<String>> {
+    let Some(tags) = song.get("tags").and_then(|tags| tags.as_object()) else {
+        return BTreeMap::new();
+    };
+    tags.iter()
+        .filter_map(|(name, values)| {
+            let values: Vec<String> = match values {
+                Value::String(one) => vec![one.clone()],
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            }
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .collect();
+            (!values.is_empty()).then(|| (name.to_lowercase(), values))
+        })
+        .collect()
+}
+
+/// The columns of the song's row that say something about its album.
+fn album_columns_of(song: &Value) -> AlbumColumns {
+    let column = |name: &str| text(song, name).unwrap_or_default();
+    AlbumColumns {
+        album: column("album"),
+        album_artist: column("albumArtist"),
+        catalog_num: column("catalogNum"),
+        original_date: column("originalDate"),
+        release_date: column("releaseDate"),
+        date: column("date"),
+        mbz_release_group_id: column("mbzReleaseGroupId"),
+        sort_album_name: column("sortAlbumName"),
+        sort_album_artist_name: column("sortAlbumArtistName"),
+        compilation: song.get("compilation") == Some(&Value::Bool(true)),
     }
 }
 

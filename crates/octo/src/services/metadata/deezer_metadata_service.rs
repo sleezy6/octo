@@ -30,6 +30,7 @@ use regex::Regex;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
+use super::deezer_race::Searched;
 use super::deezer_rate_limit_handler::{AskFor, DeezerRateLimitHandler};
 use crate::services::framework::{InFlight, MemoryCache};
 use crate::services::library::album_ownership::AlbumOwnership;
@@ -70,6 +71,10 @@ const SAME_NAME_ARTISTS: usize = 3;
 /// qualified one was, so it puts covers, karaoke and live takes next to the real
 /// recording and the first row is not reliably the right one.
 const MATCH_CANDIDATES: i32 = 5;
+
+/// How many hits the plain search for a song's other versions lists: the catalog's own page size, enough for
+/// every version of all but the most covered songs.
+const VERSION_SEARCH_LIMIT: i32 = 50;
 
 /// How many of an artist's top songs a track search miss looks through.
 const ARTIST_TOP_SONGS: i32 = 50;
@@ -226,7 +231,7 @@ struct Inner {
 
     /// Requests on their way to the catalog, by cache key. The cache only answers
     /// once a request is back, so two callers asking the same thing at once each asked.
-    in_flight_artists: InFlight<Vec<ArtistHit>>,
+    in_flight_artists: InFlight<Searched<Vec<ArtistHit>>>,
     /// Asked for a song's ISRCs when search cannot find it (see [`IsrcSource`]); set once.
     isrc_source: std::sync::OnceLock<Arc<dyn IsrcSource>>,
     in_flight_counts: InFlight<Option<i32>>,
@@ -338,6 +343,12 @@ impl DeezerMetadataService {
                 answered();
             }
         }
+    }
+
+    /// Tells the answer hook that Deezer's clip CDN did (`transient == false`) or did not answer, so a hold
+    /// waiting on Deezer wakes when the CDN comes back as it does for the API.
+    pub fn note_clip_answer(&self, transient: bool) {
+        self.note_answer(transient);
     }
 
     fn base(&self) -> &str {
@@ -513,6 +524,7 @@ impl DeezerMetadataService {
                     year_unresolved = year_transient;
                 }
                 meta = Some(TrackMeta {
+                    title: str_prop(&t, "title")?.map(str::to_string),
                     album_id: (alb_id > 0).then_some(alb_id),
                     album_title: alb_title.map(str::to_string),
                     album_cover_url: cover.map(str::to_string),
@@ -529,7 +541,11 @@ impl DeezerMetadataService {
         match attempt.await {
             Ok(Flow::Return(answer)) => return answer,
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer enrich track '{artist} - {title}' failed: {e}"),
+            Err(e) => {
+                debug!("deezer enrich track '{artist} - {title}' failed: {e}");
+                // An answer that cannot be read is no answer: nothing is remembered.
+                return TrackAnswer::NoAnswer;
+            }
         }
 
         // Usable now, refetched next time, so the year gets another chance.
@@ -579,7 +595,10 @@ impl DeezerMetadataService {
         match attempt.await {
             Ok(Flow::Return(answer)) => return answer,
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer full enrich '{artist} - {title}' failed: {e}"),
+            Err(e) => {
+                debug!("deezer full enrich '{artist} - {title}' failed: {e}");
+                return None;
+            }
         }
 
         // Usable now, refetched next time, so the album detail gets another chance.
@@ -638,7 +657,13 @@ impl DeezerMetadataService {
                 });
             }
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer candidates '{artist} - {title}' failed: {e}"),
+            Err(e) => {
+                debug!("deezer candidates '{artist} - {title}' failed: {e}");
+                return Arc::new(CatalogCandidates {
+                    hits: Vec::new(),
+                    did_not_answer: true,
+                });
+            }
         }
 
         let empty = hits.is_empty();
@@ -813,7 +838,10 @@ impl DeezerMetadataService {
         match attempt.await {
             Ok(Flow::Return(answer)) => return answer,
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer enrich artist '{artist}' failed: {e}"),
+            Err(e) => {
+                debug!("deezer enrich artist '{artist}' failed: {e}");
+                return None;
+            }
         }
 
         let ttl = if meta.is_none() {
@@ -834,26 +862,63 @@ impl DeezerMetadataService {
     /// [`Self::search_artists`] on the catalog's background lane when `background` (New
     /// Releases), behind anything a listener is waiting on.
     pub async fn search_artists_on(&self, query: &str, limit: i32, background: bool) -> Vec<ArtistHit> {
+        self.search_artists_checked(query, limit, background)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// [`Self::search_artists_on`], telling a search that found no artists from one that could not
+    /// ask (a refusal, a network failure, an answer that cannot be read): only the first is
+    /// remembered as "nothing".
+    pub async fn search_artists_checked(
+        &self,
+        query: &str,
+        limit: i32,
+        background: bool,
+    ) -> Searched<Vec<ArtistHit>> {
         if is_blank(query) || limit <= 0 {
-            return Vec::new();
+            return Searched::Answered(Vec::new());
         }
         let generation = self.generation();
         let key = dotnet::to_lower_invariant(&format!("ars|{query}|{limit}"));
         if let Some(Cached::ArtistHits(cached)) = self.get_cached(&key) {
-            return cached;
+            return Searched::Answered(cached);
         }
         // An artist page names its artist and lists its albums in two requests at once, and
         // both search for the name. They share one search. It runs without any one caller:
-        // a caller giving up stops waiting, and the others still get their answer.
+        // a caller giving up stops waiting, and the others still get their answer. The lane is
+        // part of the key: a background search never joins one a listener waits on.
         let this = self.clone();
         let (query, fetch_key) = (query.to_string(), key.clone());
         self.inner
             .in_flight_artists
-            .run(&in_generation(generation, &key), async move {
-                this.fetch_artist_search(&query, limit, fetch_key, background, generation)
-                    .await
-            })
+            .run(
+                &format!("{}|{background}", in_generation(generation, &key)),
+                async move {
+                    this.fetch_artist_search(&query, limit, fetch_key, background, generation)
+                        .await
+                },
+            )
             .await
+    }
+
+    /// The address of an artist search: the one request the search's call sends and a race's
+    /// watch names.
+    fn artist_search_url(&self, query: &str, limit: i32) -> String {
+        format!(
+            "{}/search/artist?q={}&limit={limit}",
+            self.base(),
+            escape_data_string(query)
+        )
+    }
+
+    /// The address of an album search (see [`Self::artist_search_url`]).
+    fn album_search_url(&self, query: &str, limit: i32) -> String {
+        format!(
+            "{}/search/album?q={}&limit={limit}",
+            self.base(),
+            escape_data_string(query)
+        )
     }
 
     async fn fetch_artist_search(
@@ -863,15 +928,11 @@ impl DeezerMetadataService {
         key: String,
         background: bool,
         generation: u64,
-    ) -> Vec<ArtistHit> {
+    ) -> Searched<Vec<ArtistHit>> {
         let mut hits = Vec::new();
         let attempt = async {
-            let q = escape_data_string(query);
             let r = self
-                .get_json(
-                    &format!("{}/search/artist?q={q}&limit={limit}", self.base()),
-                    background,
-                )
+                .get_json(&self.artist_search_url(query, limit), background)
                 .await;
             // Caching an empty list on a refusal is what would make external artists
             // silently vanish from search3 for the rest of the process.
@@ -882,9 +943,13 @@ impl DeezerMetadataService {
             Ok(Flow::Done)
         };
         match attempt.await {
-            Ok(Flow::Return(())) => return Vec::new(),
+            Ok(Flow::Return(())) => return Searched::CouldNotAsk,
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer artist search '{query}' failed: {e}"),
+            Err(e) => {
+                debug!("deezer artist search '{query}' failed: {e}");
+                // An answer that cannot be read is no answer: nothing is remembered.
+                return Searched::CouldNotAsk;
+            }
         }
 
         let ttl = if hits.is_empty() {
@@ -893,7 +958,7 @@ impl DeezerMetadataService {
             POSITIVE_TTL
         };
         self.put(generation, key, Cached::ArtistHits(hits.clone()), ttl);
-        hits
+        Searched::Answered(hits)
     }
 
     /// The artists the catalog lists as related to one, most related first. Empty when it lists
@@ -920,10 +985,14 @@ impl DeezerMetadataService {
         if r.transient {
             return Vec::new();
         }
-        let mut hits = artist_hits(r.doc.as_ref()).unwrap_or_else(|e| {
-            debug!("deezer related artists of {deezer_artist_id} failed: {e}");
-            Vec::new()
-        });
+        let mut hits = match artist_hits(r.doc.as_ref()) {
+            Ok(hits) => hits,
+            Err(e) => {
+                debug!("deezer related artists of {deezer_artist_id} failed: {e}");
+                // An answer that cannot be read is no answer: nothing is remembered.
+                return Vec::new();
+            }
+        };
         hits.truncate(usize::try_from(limit).unwrap_or(0));
         let ttl = if hits.is_empty() {
             NEGATIVE_TTL
@@ -961,8 +1030,23 @@ impl DeezerMetadataService {
         keep_singles: bool,
         purpose: AskFor,
     ) -> Vec<AlbumHit> {
+        self.search_albums_checked(query, limit, keep_singles, purpose)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// [`Self::search_albums_for`], telling a search that found no albums from one that could not
+    /// ask (a refusal, a network failure, an answer that cannot be read): only the first is
+    /// remembered as "nothing".
+    pub async fn search_albums_checked(
+        &self,
+        query: &str,
+        limit: i32,
+        keep_singles: bool,
+        purpose: AskFor,
+    ) -> Searched<Vec<AlbumHit>> {
         if is_blank(query) || limit <= 0 {
-            return Vec::new();
+            return Searched::Answered(Vec::new());
         }
         let generation = self.generation();
         let key = dotnet::to_lower_invariant(&format!(
@@ -970,18 +1054,14 @@ impl DeezerMetadataService {
             if keep_singles { "True" } else { "False" }
         ));
         if let Some(Cached::AlbumHits(cached)) = self.get_cached(&key) {
-            return cached;
+            return Searched::Answered(cached);
         }
 
         let mut hits = Vec::new();
         let mut partial = false;
         let attempt = async {
-            let q = escape_data_string(query);
             let r = self
-                .get_json_for(
-                    &format!("{}/search/album?q={q}&limit={limit}", self.base()),
-                    purpose,
-                )
+                .get_json_for(&self.album_search_url(query, limit), purpose)
                 .await;
             // Caching an empty list here is what would make external albums silently
             // vanish from search3 for the rest of the process.
@@ -989,51 +1069,17 @@ impl DeezerMetadataService {
                 return anyhow::Ok(Flow::Return(()));
             }
             partial = is_partial(r.doc.as_ref());
-            if let Some(data) = data_array(r.doc.as_ref())? {
-                for a in enumerate_array(data)? {
-                    let id = match try_get_property(a, "id")? {
-                        Some(aid @ Value::Number(_)) => Some(get_int64(aid)?.to_string()),
-                        _ => None,
-                    };
-                    let title = str_prop(a, "title")?;
-                    let (Some(id), Some(title)) = (id, title.filter(|t| !is_blank(t))) else {
-                        continue;
-                    };
-
-                    let record_type = str_prop(a, "record_type")?;
-                    let track_count = int(a, "nb_tracks")?.unwrap_or(0);
-                    // Search lists albums; a one- or two-track single is a song there. The cover
-                    // upgrade keeps them: a library of singles has their covers to replace.
-                    if !keep_singles
-                        && record_type.is_some_and(|t| dotnet::eq_ignore_case(t, "single"))
-                        && track_count <= 2
-                    {
-                        continue;
-                    }
-
-                    let artist = match try_get_property(a, "artist")? {
-                        Some(art) => str_prop(art, "name")?,
-                        None => None,
-                    };
-                    hits.push(AlbumHit {
-                        deezer_id: id,
-                        title: title.to_string(),
-                        artist: artist.unwrap_or("").to_string(),
-                        cover_url: deezer_image(a, &["cover_xl", "cover_medium"])?.map(str::to_string),
-                        year: None,
-                        track_count,
-                        record_type: record_type.map(str::to_string),
-                        release_date: None,
-                        explicit_lyrics: bool_prop(a, "explicit_lyrics")?,
-                    });
-                }
-            }
+            hits = album_hits(r.doc.as_ref(), keep_singles)?;
             Ok(Flow::Done)
         };
         match attempt.await {
-            Ok(Flow::Return(())) => return Vec::new(),
+            Ok(Flow::Return(())) => return Searched::CouldNotAsk,
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer album search '{query}' failed: {e}"),
+            Err(e) => {
+                debug!("deezer album search '{query}' failed: {e}");
+                // An answer that cannot be read is no answer: nothing is remembered.
+                return Searched::CouldNotAsk;
+            }
         }
 
         let ttl = if partial {
@@ -1044,7 +1090,7 @@ impl DeezerMetadataService {
             POSITIVE_TTL
         };
         self.put(generation, key, Cached::AlbumHits(hits.clone()), ttl);
-        hits
+        Searched::Answered(hits)
     }
 
     /// An artist's own releases for their page: albums, then EPs, then singles, then their own
@@ -1205,7 +1251,11 @@ impl DeezerMetadataService {
         match attempt.await {
             Ok(Flow::Return(())) => return Vec::new(),
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer artist albums '{deezer_artist_id}' failed: {e}"),
+            Err(e) => {
+                debug!("deezer artist albums '{deezer_artist_id}' failed: {e}");
+                // An answer that cannot be read is no answer: nothing is remembered.
+                return Vec::new();
+            }
         }
 
         // Said out loud, because a page that stops short otherwise looks like a whole career.
@@ -1333,7 +1383,10 @@ impl DeezerMetadataService {
         match attempt.await {
             Ok(Flow::Return(answer)) => return answer,
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer album id lookup '{artist} - {album}' failed: {e}"),
+            Err(e) => {
+                debug!("deezer album id lookup '{artist} - {album}' failed: {e}");
+                return None;
+            }
         }
         // Album search does not always list the album at all (searching "Grimes Visions" finds
         // Gary Grimes' "Starhand Visions" and not Grimes' "Visions"): look in the artist's own
@@ -1629,7 +1682,11 @@ impl DeezerMetadataService {
         match attempt.await {
             Ok(Flow::Return(answer)) => return answer,
             Ok(Flow::Done) => {}
-            Err(e) => debug!("deezer album detail {deezer_id} failed: {e}"),
+            Err(e) => {
+                debug!("deezer album detail {deezer_id} failed: {e}");
+                // Not remembered: the album did not answer this time.
+                return unavailable;
+            }
         }
 
         let ttl = match (&detail, partial) {
@@ -1826,32 +1883,53 @@ impl DeezerMetadataService {
     /// it. Asked on the interactive lane with its permit taken before the request's timer starts,
     /// and never cached: the clip's URL is signed and soon runs out.
     pub async fn clip_track(&self, id: &str) -> DeezerAsked<DeezerTrack> {
+        self.clip_track_on(id, false).await
+    }
+
+    /// [`Self::clip_track`] on the background lane when `background`: an import's or a sweep's own questions
+    /// never queue ahead of a person's.
+    pub async fn clip_track_on(&self, id: &str, background: bool) -> DeezerAsked<DeezerTrack> {
         let id = id.trim();
         if id.is_empty() {
             return DeezerAsked::NoData;
         }
         let url = format!("{}/track/{}", self.base(), escape_data_string(id));
-        read_track(self.get_json_after_permit(&url, false).await.asked())
+        read_track(self.get_json_after_permit(&url, background).await.asked())
     }
 
     /// The track Deezer files under an ISRC (`track/isrc:<CODE>`), asked as [`Self::clip_track`]
     /// is. NoData, without asking, for a value that is not an ISRC.
     pub async fn clip_track_by_isrc(&self, isrc: &str) -> DeezerAsked<DeezerTrack> {
+        self.clip_track_by_isrc_on(isrc, false).await
+    }
+
+    /// [`Self::clip_track_by_isrc`] on the lane `background` names.
+    pub async fn clip_track_by_isrc_on(&self, isrc: &str, background: bool) -> DeezerAsked<DeezerTrack> {
         let Some(code) = SongIdentity::normalize_isrc(isrc) else {
             return DeezerAsked::NoData;
         };
         let url = format!("{}/track/isrc:{code}", self.base());
-        read_track(self.get_json_after_permit(&url, false).await.asked())
+        read_track(self.get_json_after_permit(&url, background).await.asked())
     }
 
     /// The track [`Self::enrich_track_full`] finds for an artist and title, by its own searches,
     /// then that track asked as [`Self::clip_track`] is. Every question takes its permit before
     /// its timer starts. A search answer that cannot be read is NoData.
     pub async fn clip_track_search(&self, artist: &str, title: &str) -> DeezerAsked<DeezerTrack> {
+        self.clip_track_search_on(artist, title, false).await
+    }
+
+    /// [`Self::clip_track_search`] on the lane `background` names.
+    pub async fn clip_track_search_on(
+        &self,
+        artist: &str,
+        title: &str,
+        background: bool,
+    ) -> DeezerAsked<DeezerTrack> {
         if is_blank(artist) && is_blank(title) {
             return DeezerAsked::NoData;
         }
-        let found = match self.find_track(artist, title, false, true).await {
+        let found = match self.find_track(artist, title, background, true).await {
             Ok((true, _)) => return DeezerAsked::Busy,
             Ok((false, found)) => found,
             Err(e) => {
@@ -1860,8 +1938,46 @@ impl DeezerMetadataService {
             }
         };
         match found.as_ref().map(|(hit, _)| number_id(hit)) {
-            Some(Ok(Some(id))) => self.clip_track(&id).await,
+            Some(Ok(Some(id))) => self.clip_track_on(&id, background).await,
             _ => DeezerAsked::NoData,
+        }
+    }
+
+    /// The tracks one plain search for `artist title` lists (limit 50), each with its clip URL and length:
+    /// the song's other versions are among them. One request on the lane `background` names, never cached
+    /// (a clip's URL is signed and runs out) and never read from the page cache. Busy when the request did not
+    /// answer; NoData when Deezer has no data or the answer lists no `data` array. A row with no id is left
+    /// out; a row with no `isrc` or no `preview` is kept as it is.
+    pub async fn clip_track_versions(
+        &self,
+        artist: &str,
+        title: &str,
+        background: bool,
+    ) -> DeezerAsked<Vec<DeezerTrack>> {
+        if is_blank(artist) && is_blank(title) {
+            return DeezerAsked::NoData;
+        }
+        let url = format!(
+            "{}/search?q={}&limit={VERSION_SEARCH_LIMIT}",
+            self.base(),
+            escape_data_string(&plain_query(&[artist, title]))
+        );
+        match self.get_json_after_permit(&url, background).await.asked() {
+            DeezerAsked::Busy => DeezerAsked::Busy,
+            DeezerAsked::NoData => DeezerAsked::NoData,
+            DeezerAsked::Answer(doc) => {
+                let Some(rows) = doc.get("data").and_then(Value::as_array) else {
+                    return DeezerAsked::NoData;
+                };
+                let tracks = rows
+                    .iter()
+                    .filter_map(|row| match read_track(DeezerAsked::Answer(row.clone())) {
+                        DeezerAsked::Answer(track) => Some(track),
+                        DeezerAsked::NoData | DeezerAsked::Busy => None,
+                    })
+                    .collect();
+                DeezerAsked::Answer(tracks)
+            }
         }
     }
 
@@ -2093,7 +2209,11 @@ impl DeezerMetadataService {
     /// and title, its track remembered as [`Self::enrich_track`] would remember it (without a
     /// year) so the rows built from it need no lookup of their own. None when Deezer could not
     /// answer.
-    pub async fn search_tracks(&self, query: &str, limit: i32) -> Option<Vec<(String, String)>> {
+    pub async fn search_tracks(
+        &self,
+        query: &str,
+        limit: i32,
+    ) -> Option<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
         if is_blank(query) || limit <= 0 {
             return Some(Vec::new());
         }
@@ -2107,7 +2227,7 @@ impl DeezerMetadataService {
         if r.transient {
             return None;
         }
-        let read = || -> ElementResult<Vec<(String, String)>> {
+        let read = || -> ElementResult<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
             let mut found = Vec::new();
             let Some(data) = data_array(r.doc.as_ref())? else {
                 return Ok(found);
@@ -2167,6 +2287,7 @@ impl DeezerMetadataService {
                         duration,
                         artist_name: Some(artist.to_string()),
                         artist_image_url: art_img.map(str::to_string),
+                        title: Some(title.to_string()),
                         explicit_content: if song_key(hit)?.is_some_and(|key| explicit_songs.contains(&key)) {
                             Some(explicit_status::EXPLICIT)
                         } else {
@@ -2181,7 +2302,11 @@ impl DeezerMetadataService {
                     };
                     self.put(generation, key, Cached::Track(Some(meta)), POSITIVE_TTL);
                 }
-                found.push((artist.to_string(), title.to_string()));
+                found.push(crate::services::i_music_metadata_service::CatalogHit {
+                    artist: artist.to_string(),
+                    title: title.to_string(),
+                    seconds: duration.filter(|seconds| *seconds > 0),
+                });
             }
             Ok(found)
         };
@@ -2823,6 +2948,51 @@ fn artist_hits(doc: Option<&Value>) -> ElementResult<Vec<ArtistHit>> {
     Ok(hits)
 }
 
+/// The albums of a catalog search (`data`), each with an id and a title. Without `keep_singles`,
+/// a one- or two-track single is left out: a search lists it as a song. The cover upgrade keeps
+/// them, because a library of singles has their covers to replace.
+fn album_hits(doc: Option<&Value>, keep_singles: bool) -> ElementResult<Vec<AlbumHit>> {
+    let mut hits = Vec::new();
+    if let Some(data) = data_array(doc)? {
+        for a in enumerate_array(data)? {
+            let id = match try_get_property(a, "id")? {
+                Some(aid @ Value::Number(_)) => Some(get_int64(aid)?.to_string()),
+                _ => None,
+            };
+            let title = str_prop(a, "title")?;
+            let (Some(id), Some(title)) = (id, title.filter(|t| !is_blank(t))) else {
+                continue;
+            };
+
+            let record_type = str_prop(a, "record_type")?;
+            let track_count = int(a, "nb_tracks")?.unwrap_or(0);
+            if !keep_singles
+                && record_type.is_some_and(|t| dotnet::eq_ignore_case(t, "single"))
+                && track_count <= 2
+            {
+                continue;
+            }
+
+            let artist = match try_get_property(a, "artist")? {
+                Some(art) => str_prop(art, "name")?,
+                None => None,
+            };
+            hits.push(AlbumHit {
+                deezer_id: id,
+                title: title.to_string(),
+                artist: artist.unwrap_or("").to_string(),
+                cover_url: deezer_image(a, &["cover_xl", "cover_medium"])?.map(str::to_string),
+                year: None,
+                track_count,
+                record_type: record_type.map(str::to_string),
+                release_date: None,
+                explicit_lyrics: bool_prop(a, "explicit_lyrics")?,
+            });
+        }
+    }
+    Ok(hits)
+}
+
 /// A cache or join key under a catalog generation.
 fn in_generation(generation: u64, key: &str) -> String {
     format!("g{generation}|{key}")
@@ -2975,6 +3145,9 @@ pub use explicit::DeezerExplicitCatalog;
 #[path = "deezer_charts.rs"]
 mod charts;
 pub use charts::CHART_LIMIT;
+// The searches a person waits on, raced against Apple's catalog when Deezer goes quiet.
+#[path = "deezer_metadata_service_race.rs"]
+mod race;
 
 #[cfg(test)]
 #[path = "deezer_metadata_service_tests.rs"]

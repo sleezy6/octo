@@ -71,6 +71,30 @@ pub(crate) fn settings(url: &str) -> AppSettings {
     }
 }
 
+/// Answers every acquisition a Wait for lossless play queues as "not proven" the moment it is
+/// queued, so the play falls to the FLAC stand-in; stops when dropped.
+pub(crate) struct UnprovenAnswers(tokio::task::JoinHandle<()>);
+
+impl Drop for UnprovenAnswers {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// [`UnprovenAnswers`] over `state`'s acquisition queue.
+pub(crate) fn answer_waits_unproven(state: &AppState) -> UnprovenAnswers {
+    let queue = state.track_acquisition_queue.clone();
+    UnprovenAnswers(tokio::spawn(async move {
+        let never = CancellationToken::new();
+        while let Some(request) = queue.dequeue(&never).await {
+            queue.release(&request);
+            request.completion.try_set_error(anyhow::Error::new(
+                crate::services::common::track_acquisition_queue::PlayOutcome::NotProven,
+            ));
+        }
+    }))
+}
+
 /// `AppState::for_tests`, with some of its services swapped. Only the controller's own view
 /// changes: services built over the originals keep them.
 pub(crate) fn state_with(settings: AppSettings, change: impl FnOnce(&mut AppInner)) -> AppState {
@@ -79,9 +103,14 @@ pub(crate) fn state_with(settings: AppSettings, change: impl FnOnce(&mut AppInne
         panic!("a fresh test state is held once");
     };
     change(&mut inner);
-    AppState {
+    // The held files were built over the stores the state was made with: they are built again
+    // over the ones `change` put in.
+    inner.held_files = std::sync::OnceLock::new();
+    let state = AppState {
         inner: Arc::new(inner),
-    }
+    };
+    state.rewire_held_files();
+    state
 }
 
 /// The app as a client sees it: the middleware around the Subsonic routes and the catch-all.
@@ -192,6 +221,7 @@ impl FakeStreams {
                     content_range: None,
                     video_id: None,
                     itag: None,
+                    seconds: None,
                 })
             })),
         );
@@ -319,6 +349,35 @@ impl FakeLibrary {
 
 #[async_trait]
 impl ILocalLibraryService for FakeLibrary {
+    /// The file mapped for the song in `local_paths`, as the real service answers its one mapping.
+    fn kept_version(
+        &self,
+        _: Option<&str>,
+        provider: &str,
+        external_id: &str,
+        check_disk: bool,
+    ) -> Option<crate::services::local::KeptFile> {
+        let path = self
+            .local_paths
+            .lock()
+            .get(&(provider.to_string(), external_id.to_string()))
+            .cloned()?;
+        if check_disk && !std::path::Path::new(&path).is_file() {
+            return None;
+        }
+        Some(crate::services::local::KeptFile {
+            suffix: std::path::Path::new(&path)
+                .extension()
+                .map(|ext| ext.to_string_lossy().to_lowercase())
+                .unwrap_or_default(),
+            size: check_disk
+                .then(|| std::fs::metadata(&path).ok().map(|meta| meta.len()))
+                .flatten(),
+            path,
+            ..Default::default()
+        })
+    }
+
     async fn get_local_path_for_external_song(&self, provider: &str, external_id: &str) -> Option<String> {
         self.local_paths
             .lock()

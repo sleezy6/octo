@@ -2,8 +2,8 @@
 //! server, and its fixes, for people on other Subsonic clients. Admins only: behind the dashboard
 //! sign-in like every admin endpoint, every call needs a Navidrome admin (the recovery code is
 //! not one, and the gate's `LIBRARY_FILE_ROUTES` refuses it first), and the writes act as that
-//! admin, refused unless they are on the library actions allowed list, exactly as the app's
-//! libraryAction is. Writes carry X-Octo-Admin, as every dashboard write does.
+//! admin with the dashboard's Library actions policy (on, listed, never rehearsing), so only what
+//! the server can do holds a fix back. Writes carry X-Octo-Admin, as every dashboard write does.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +25,7 @@ use super::json_body::{FromBody, Kind, Member, Shape};
 use super::plumbing::{BROWSE_COOKIE_NAME, accepted, ok, request_cookie};
 use super::request_binding::{SIGN_IN_FIRST, bind_body, error, query, split, status, utc, utc_opt};
 use crate::app::AppState;
+use crate::controllers::admin::run_caller::AdminRun;
 use crate::http::routes::RouteSet;
 use crate::services::admin::{AdminCaller, AdminCallerKind};
 use crate::services::health::health_fixes::{
@@ -35,14 +36,16 @@ use crate::services::health::keep_marks::{self, PlaylistUses, SetMarks};
 use crate::services::health::library_health::{
     self as health, DuplicateSet, HealthCheck, HealthTag, SplitAlbum,
 };
-use crate::services::health::library_health_service::Row;
+use crate::services::health::library_health_service::{Row, cross_library};
 use crate::services::health::{
     HealthAbilities, HealthRun, IHealthFields, LibraryHealthService, ServerSongFields,
 };
+use crate::services::library::album_rule::{AlbumRuleReader, album_rule_wire};
+use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::library_identity_sweep::{IdentitySweepStatus, TagFinding};
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::library_write_gate::LibraryWriteGate;
-use crate::services::library::quality_upgrade_worker::compare_ordinal;
+use crate::services::library::quality_upgrade_worker::{LibrarySongRow, compare_ordinal};
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
@@ -95,10 +98,22 @@ fn fields_of(fields: &Fields) -> &dyn IHealthFields<Row> {
     fields
 }
 
+/// The Join sheet's line about a server that groups albums by folder, for a join onto `lead`: by
+/// the rule of the lead's own library, as the join reads it, and only for a lead with no album
+/// version and no release id, which that line is worded for.
+pub(crate) fn split_sheet_line(rules: &AlbumRuleReader, lead: &LibrarySongRow) -> Option<&'static str> {
+    let given = |value: &Option<String>| value.as_deref().is_some_and(|value| !is_blank(value));
+    if given(&lead.album_version) || given(&lead.release_id) {
+        return None;
+    }
+    let (rule, source) = rules.rules(lead.library_id);
+    words::RuleClass::from_wire(album_rule_wire(&rule, source)).and_then(words::sheet_line)
+}
+
 // ---- reading ----------------------------------------------------------------------------
 
 /// The findings, grouped, with counts, plain-words reasons, paths, and what can be fixed.
-async fn get_report(State(state): State<AppState>, request: Request) -> Response {
+async fn get_report(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let Some(user) = navidrome_user(&state, &parts) else {
         return not_admin();
@@ -107,12 +122,16 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
     let fresh = matches!(query(&parts.uri, "fresh").as_deref(), Some("1" | "true" | "True"));
     let health = state.library_health.clone();
     let Some(found) = health.report(fresh).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Octo could not read your library from Navidrome. It needs a Navidrome admin sign-in under Music server.",
-        );
+        let words = health.failure_words().unwrap_or_else(|| {
+            "Octo could not read your library from Navidrome. It needs a Navidrome admin sign-in under Music server."
+                .to_string()
+        });
+        return error(StatusCode::SERVICE_UNAVAILABLE, &words);
     };
-    let can = health.abilities(&user);
+    let (rule, rule_source) = state.album_rule.rules_waiting(None).await;
+    let rule_class = words::RuleClass::from_wire(album_rule_wire(&rule, rule_source));
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    let can = health.abilities(&policy);
     let report = &found.report;
     let fields = fields_of(&found.fields);
     let mut used: HashSet<String> = HashSet::new();
@@ -129,9 +148,27 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         item.insert("title".into(), json!(words::title(check)));
         item.insert("count".into(), json!(count));
         item.insert("countLabel".into(), json!(words::count_label(check, count)));
-        item.insert("meaning".into(), json!(words::meaning(check)));
+        let all_cross_library =
+            !report.split_albums.is_empty() && report.split_albums.iter().all(cross_library);
+        item.insert(
+            "meaning".into(),
+            json!(words::meaning_for(check, count, all_cross_library)),
+        );
         item.insert("advice".into(), json!(words::advice(check)));
-        item.insert("fixMeaning".into(), json!(words::fix_meaning(check)));
+        // Who can fix it (null when anyone on this page can, or the banner above already says it),
+        // and the hand edit.
+        let banner = !can.blockers(None).is_empty();
+        let (who, hand) = words::dashboard_words(
+            check,
+            can.refusal(check).as_ref(),
+            rule_class,
+            banner,
+            count,
+            all_cross_library,
+        );
+        item.insert("whoCanFix".into(), json!(who));
+        item.insert("handLine".into(), json!(hand));
+        item.insert("fixMeaning".into(), json!(words::fix_meaning_for(check, count)));
         match check {
             HealthCheck::Duplicates => {
                 item.insert("fixAllLabel".into(), json!(words::fix_all_label(check, count)));
@@ -176,11 +213,32 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
                 item.insert("sets".into(), Value::Array(sets));
             }
             HealthCheck::SplitAlbums => {
-                item.insert("fixAllLabel".into(), json!(words::fix_all_label(check, count)));
+                // Fix all joins only the albums a join can make one.
+                let joinable = report
+                    .split_albums
+                    .iter()
+                    .filter(|album| !cross_library(album))
+                    .count();
+                item.insert(
+                    "fixAllLabel".into(),
+                    json!((joinable > 0).then(|| words::fix_all_label(check, joinable))),
+                );
                 let albums: Vec<Value> = report
                     .split_albums
                     .iter()
                     .map(|album| {
+                        let apart = cross_library(album);
+                        // An album in two libraries is apart for that alone, so no folder reason.
+                        let summary = if apart {
+                            words::album_summary_cross_library(album)
+                        } else {
+                            words::album_summary_for(album, rule_class)
+                        };
+                        let summary = match (apart, summary.is_empty()) {
+                            (false, _) => summary,
+                            (true, true) => words::CROSS_LIBRARY_LINE.to_string(),
+                            (true, false) => format!("{summary} {}", words::CROSS_LIBRARY_LINE),
+                        };
                         let join = fixes::album_join(album);
                         let parts: Vec<Value> = album
                             .parts
@@ -193,11 +251,12 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
                         json!({
                             "key": album_key(album),
                             "heading": words::album_heading(album),
-                            "summary": words::album_summary(album),
+                            "summary": summary,
                             "reasons": album.reasons.iter().map(words::reason_words).collect::<Vec<_>>(),
                             "differences": album.differences.iter().map(words::difference_words).collect::<Vec<_>>(),
                             "parts": parts,
                             "join": { "words": join.words(), "lead": join.lead.id, "moving": join.moving.len() },
+                            "crossLibrary": apart,
                         })
                     })
                     .collect();
@@ -388,40 +447,41 @@ impl FromBody for PreviewRequest {
 /// narrows it to some sets, albums or songs. With `keepRated`, every copy someone starred or
 /// rated stays, only the others go, and a set where every copy is starred or rated is left out of
 /// the steps. Each set says what stays and what goes. Writes nothing.
-async fn preview(State(state): State<AppState>, request: Request) -> Response {
+async fn preview(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: PreviewRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
         Err(answer) => return *answer,
     };
-    let Some(user) = navidrome_user(&state, &parts) else {
+    if navidrome_user(&state, &parts).is_none() {
         return not_admin();
-    };
+    }
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
     if request
         .check
         .as_deref()
         .is_some_and(|check| eq_ignore_case(check, TAGS))
     {
-        return tags_preview(&state, &user, request.keys.as_deref());
+        return tags_preview(&state, request.keys.as_deref(), &policy);
     }
     if request
         .check
         .as_deref()
         .is_some_and(|check| eq_ignore_case(check, super::health_versions::VERSIONS))
     {
-        return super::health_versions::preview(&state, &user, request.keys.as_deref());
+        return super::health_versions::preview(&state, request.keys.as_deref(), &policy);
     }
     let Some(check) = parse_check(request.check.as_deref()) else {
         return error(StatusCode::BAD_REQUEST, "Say which finding to fix.");
     };
     let health = state.library_health.clone();
     let Some(found) = health.report(false).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Octo could not read your library from Navidrome.",
-        );
+        let words = health
+            .failure_words()
+            .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
+        return error(StatusCode::SERVICE_UNAVAILABLE, &words);
     };
-    let can = health.abilities(&user);
+    let can = health.abilities(&policy);
     let report = &found.report;
     let keys: Option<HashSet<&str>> = request
         .keys
@@ -570,6 +630,24 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
             if albums.is_empty() {
                 return gone();
             }
+            // Albums in two libraries are never joined: Fix all leaves them out, and a page that
+            // still offers one is told why.
+            let (apart, albums): (Vec<&SplitAlbum<Row>>, Vec<&SplitAlbum<Row>>) =
+                albums.into_iter().partition(|album| cross_library(album));
+            if albums.is_empty() {
+                if keys.is_none() {
+                    return gone();
+                }
+                return ok(&json!({
+                    "title": words::album_heading(apart[0]),
+                    "meaning": Value::Null,
+                    "label": "Joining albums",
+                    "canFix": false,
+                    "why": words::CROSS_LIBRARY_LINE,
+                    "albums": [],
+                    "steps": [],
+                }));
+            }
             let joins: Vec<AlbumJoin<'_, Row>> =
                 albums.iter().map(|album| fixes::album_join(album)).collect();
             let moving: usize = joins.iter().map(|join| join.moving.len()).sum();
@@ -582,6 +660,7 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
                         "words": join.words(),
                         "reasons": join.album.reasons.iter().map(words::reason_words).collect::<Vec<_>>(),
                         "diff": join_diff(join, fields),
+                        "sheetLine": split_sheet_line(&state.album_rule, &join.lead),
                     })
                 })
                 .collect();
@@ -618,7 +697,7 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
             if fills.is_empty() {
                 return ok(&json!({
                     "title": words::title(check),
-                    "meaning": words::fix_meaning(check),
+                    "meaning": words::fix_meaning_for(check, songs.len()),
                     "canFix": false,
                     "why": "The rest of the album does not agree on it, so it can only be looked up.",
                     "steps": [],
@@ -635,7 +714,7 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
                 .collect();
             ok(&json!({
                 "title": fill_in,
-                "meaning": words::fix_meaning(check),
+                "meaning": words::fix_meaning_for(check, songs.len()),
                 "go": fill_in,
                 "label": "Filling in tags",
                 "canFix": can.edit,
@@ -819,8 +898,8 @@ fn tag_check_view(status: &IdentitySweepStatus) -> Value {
 
 /// What Use the audio's tags would write: for the songs in `keys`, or with none named, every
 /// finding whose identity is sure. Writes nothing.
-fn tags_preview(state: &AppState, user: &str, keys: Option<&[String]>) -> Response {
-    let can: HealthAbilities = state.library_health.abilities(user);
+fn tags_preview(state: &AppState, keys: Option<&[String]>, policy: &LibraryActionPolicy) -> Response {
+    let can: HealthAbilities = state.library_health.abilities(policy);
     let findings = state.library_identity_sweep.findings();
     let picked: Vec<&TagFinding> = match keys.filter(|keys| !keys.is_empty()) {
         Some(keys) => {
@@ -911,7 +990,7 @@ async fn start_tags(State(state): State<AppState>, request: Request) -> Response
     if per_hour == 0 {
         return error(
             StatusCode::BAD_REQUEST,
-            "Set how many songs an hour to check under Library actions first.",
+            "Set how many songs an hour to check under Tag check, on this page, first.",
         );
     }
     state.library_identity_sweep.set_paused(false);
@@ -1200,7 +1279,7 @@ impl FromBody for ApplyRequest {
 
 /// Runs the steps a preview gave (or a person picked from a lookup), one song at a time, as the
 /// signed-in admin. 202 when it started; 409 while another run is going.
-async fn apply(State(state): State<AppState>, request: Request) -> Response {
+async fn apply(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: ApplyRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
@@ -1210,7 +1289,8 @@ async fn apply(State(state): State<AppState>, request: Request) -> Response {
         return not_admin();
     };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     if let Some(busy) = job_writing(&state) {
@@ -1242,7 +1322,8 @@ async fn apply(State(state): State<AppState>, request: Request) -> Response {
         _ => "Fixing your library".to_string(),
     };
     let label = first_utf16(&label, 80);
-    if let Some(busy) = health.start_fix(&label, parse_check(request.check.as_deref()), steps, &user) {
+    let check = parse_check(request.check.as_deref());
+    if let Some(busy) = health.start_fix(&label, check, steps, &user, policy) {
         return busy_answer(&busy);
     }
     accepted(&json!({ "started": true, "run": run_view(health.run().as_deref()) }))
@@ -1276,7 +1357,7 @@ impl FromBody for LookupRequest {
 /// Looks songs up the way a download is tagged, and writes nothing: the songs named, or with
 /// none named, every song the check found. What it found comes back in the run as it goes, each
 /// change marked picked or not, for a person to choose.
-async fn lookup(State(state): State<AppState>, request: Request) -> Response {
+async fn lookup(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: LookupRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
@@ -1286,7 +1367,8 @@ async fn lookup(State(state): State<AppState>, request: Request) -> Response {
         return not_admin();
     };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     let check = parse_check(request.check.as_deref());
@@ -1358,19 +1440,20 @@ async fn stop(State(state): State<AppState>, request: Request) -> Response {
 
 /// Puts back everything the last finished run did: removed copies out of the trash, tags, albums
 /// and covers as they were (each only while the file has not changed since).
-async fn undo(State(state): State<AppState>, request: Request) -> Response {
+async fn undo(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let Some(user) = navidrome_user(&state, &parts) else {
         return not_admin();
     };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     if let Some(busy) = job_writing(&state) {
         return busy;
     }
-    if let Some(why) = health.start_undo(&user) {
+    if let Some(why) = health.start_undo(&user, policy) {
         return error(StatusCode::CONFLICT, why);
     }
     accepted(&json!({ "started": true, "run": run_view(health.run().as_deref()) }))

@@ -34,12 +34,14 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::library_edit_service::{LibraryEditOutcome, LibraryEditService};
-use super::library_review_sweep_worker::{IReviewSweepVerifier, LibraryReviewSweepWorker};
+use super::library_review_sweep_worker::{IReviewSweepVerifier, identity_not_ready_line};
 use super::library_snapshot::LibrarySnapshot;
 use super::navidrome_song_path_resolver::{Candidate, NavidromeSongPathResolver, PathSource};
 use super::notice_queue::set_aside;
 use super::quality_upgrade_worker::compare_ordinal;
+use super::stamp_written::same_second;
 use super::version_check::{self, KeptCover, KeptVersion, VersionInput, VersionSources};
 use crate::services::common::IAcquisitionActivity;
 use crate::services::family::library_index::row_full_path;
@@ -71,13 +73,21 @@ pub trait IdentitySweepLibrary: Send + Sync {
     async fn songs(&self) -> Option<Vec<SweepSong>>;
     /// The song's file on this server, proved by its size, or None.
     fn locate(&self, song: &SweepSong) -> Option<String>;
+    /// Why `songs` could not read the library, as a sentence, when it could not.
+    fn failure_words(&self) -> Option<String> {
+        None
+    }
+    /// Whether the library is holding off after a failed read, so `songs` is not asked for yet.
+    fn holding_off(&self) -> bool {
+        false
+    }
 }
 
 /// The journaled edit path the check writes stray spaces through.
 #[async_trait]
 pub trait IdentitySweepEdits: Send + Sync {
     /// Why files may not be changed for this user now, or None when they may.
-    fn refusal(&self, user: &str) -> Option<String>;
+    fn refusal(&self, policy: &LibraryActionPolicy) -> Option<String>;
     /// Writes the changes, unless the file's stamp is no longer `expected_stamp`: a file
     /// replaced since its tags were read keeps the new tags.
     async fn retag(
@@ -86,6 +96,7 @@ pub trait IdentitySweepEdits: Send + Sync {
         user: &str,
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<String>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome;
 }
 
@@ -112,6 +123,14 @@ pub struct SnapshotSweepLibrary {
 
 #[async_trait]
 impl IdentitySweepLibrary for SnapshotSweepLibrary {
+    fn failure_words(&self) -> Option<String> {
+        self.snapshot.failure_words()
+    }
+
+    fn holding_off(&self) -> bool {
+        self.snapshot.holding_off()
+    }
+
     async fn songs(&self) -> Option<Vec<SweepSong>> {
         let index = self.snapshot.current().await?;
         let view = self
@@ -157,6 +176,7 @@ impl IdentitySweepLibrary for SnapshotSweepLibrary {
             source: PathSource::NativeApi,
             missing: false,
             album_artist: None,
+            library_id: None,
         };
         self.resolver
             .verify(&candidate, &self.resolver.music_root(), true)
@@ -169,8 +189,8 @@ pub struct EditServiceSweepEdits(pub Arc<LibraryEditService>);
 
 #[async_trait]
 impl IdentitySweepEdits for EditServiceSweepEdits {
-    fn refusal(&self, user: &str) -> Option<String> {
-        self.0.refusal(Some(user), true)
+    fn refusal(&self, policy: &LibraryActionPolicy) -> Option<String> {
+        self.0.refusal(policy, true)
     }
 
     async fn retag(
@@ -179,9 +199,10 @@ impl IdentitySweepEdits for EditServiceSweepEdits {
         user: &str,
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<String>,
+        policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         self.0
-            .retag_unchanged(id, user, changes, expected_stamp.as_deref())
+            .retag_unchanged(id, user, changes, expected_stamp.as_deref(), policy)
             .await
     }
 }
@@ -647,7 +668,7 @@ impl LibraryIdentitySweep {
         if per_hour == 0 {
             return self.hold(
                 "Off",
-                Some("Set how many songs an hour to check under Library actions."),
+                Some("Set how many songs an hour to check under Tag check on Library health."),
                 Self::IDLE_CHECK,
             );
         }
@@ -657,7 +678,7 @@ impl LibraryIdentitySweep {
         if !self.verifier.is_ready() {
             return self.hold(
                 "Paused",
-                Some("AcoustID is not set up: turn on download verification and add a key."),
+                Some(identity_not_ready_line(&self.settings.current().soulseek)),
                 Self::IDLE_CHECK,
             );
         }
@@ -690,12 +711,20 @@ impl LibraryIdentitySweep {
             return self.hold("Done", Some(Self::DONE), Self::IDLE_CHECK);
         }
         if self.songs.lock().is_none() {
+            // A snapshot that failed lately is not asked again every minute: the hold line stays.
+            if self.library.holding_off() {
+                let words = self
+                    .library
+                    .failure_words()
+                    .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
+                return self.hold("Paused", Some(words.as_str()), Self::IDLE_CHECK);
+            }
             let Some(mut listed) = self.library.songs().await else {
-                return self.hold(
-                    "Paused",
-                    Some("Octo could not read your library from Navidrome."),
-                    Self::IDLE_CHECK,
-                );
+                let words = self
+                    .library
+                    .failure_words()
+                    .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
+                return self.hold("Paused", Some(words.as_str()), Self::IDLE_CHECK);
             };
             if generation != self.generation.load(Ordering::SeqCst) {
                 return Duration::ZERO;
@@ -1134,7 +1163,7 @@ impl LibraryIdentitySweep {
     /// be checked.
     pub async fn check_now(&self, id: &str) -> Result<CheckedSong, String> {
         if !self.verifier.is_ready() {
-            return Err("AcoustID is not set up: turn on download verification and add a key.".to_string());
+            return Err(identity_not_ready_line(&self.settings.current().soulseek).to_string());
         }
         let listed = match self.songs.lock().clone() {
             Some(songs) => songs.iter().find(|song| song.id == id).cloned(),
@@ -1146,7 +1175,11 @@ impl LibraryIdentitySweep {
                 .library
                 .songs()
                 .await
-                .ok_or_else(|| "Octo could not read your library from Navidrome.".to_string())?
+                .ok_or_else(|| {
+                    self.library
+                        .failure_words()
+                        .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string())
+                })?
                 .into_iter()
                 .find(|song| song.id == id),
         };
@@ -1163,6 +1196,11 @@ impl LibraryIdentitySweep {
         self.store
             .read(|s| s.songs.get(id).cloned())
             .ok_or_else(|| "The check was started over meanwhile.".to_string())
+    }
+
+    /// Why the library could not be read, as a sentence, when it could not.
+    pub fn failure_words(&self) -> Option<String> {
+        self.library.failure_words()
     }
 
     /// The library songs a search names, for Check one song now: the one with this id, or every
@@ -1400,18 +1438,27 @@ impl LibraryIdentitySweep {
         }
         let edits = self.edits.as_ref()?;
         let settings = self.settings.current();
-        if settings.library_actions.dry_run {
+        let unattended = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended { as_user: None },
+            &settings.library_actions,
+        );
+        let user = unattended
+            .roster()?
+            .keeper(settings.subsonic.admin_username.as_deref())?;
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended {
+                as_user: Some(user.clone()),
+            },
+            &settings.library_actions,
+        );
+        if policy.rehearse() {
             return None;
         }
-        let user = LibraryReviewSweepWorker::keeper(
-            &settings.library_actions,
-            settings.subsonic.admin_username.as_deref(),
-        )?;
-        if edits.refusal(&user).is_some() {
+        if edits.refusal(&policy).is_some() {
             return None;
         }
         let what = Fixed::of(&changes);
-        let outcome = edits.retag(id, &user, changes.clone(), read_stamp).await;
+        let outcome = edits.retag(id, &user, changes.clone(), read_stamp, &policy).await;
         if outcome.state != "applied" {
             info!(
                 "Library tag check could not put right {} on {}: {}",
@@ -1726,6 +1773,21 @@ pub(crate) fn stamp_of(path: &str) -> Option<String> {
         .map(|modified| dotnet_ticks(DateTime::<Utc>::from(modified)))
         .unwrap_or(0);
     Some(format!("{}:{ticks}", metadata.len()))
+}
+
+/// Whether two "size:ticks" stamps name the same file: the size exactly, the time at whole
+/// seconds, as the library's mount keeps it. A stamp that is not of that shape compares as text.
+pub(crate) fn same_stamp(a: &str, b: &str) -> bool {
+    let parts = |stamp: &str| -> Option<(i64, i64)> {
+        let (size, ticks) = stamp.split_once(':')?;
+        Some((size.parse().ok()?, ticks.parse().ok()?))
+    };
+    match (parts(a), parts(b)) {
+        (Some((a_size, a_ticks)), Some((b_size, b_ticks))) => {
+            a_size == b_size && same_second(a_ticks, b_ticks)
+        }
+        _ => a == b,
+    }
 }
 
 /// Where the cursor's song is, or the place after it in id order.

@@ -55,6 +55,7 @@ use tracing::{info, warn};
 
 use super::{AlbumJob, Inner, translate_imported_path};
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
+use crate::services::common::folder_token::FileState;
 use crate::services::i_download_service::HeldEnd;
 use crate::services::lidarr::lidarr_pending_albums::{
     FollowEnd, FollowedGrab, FollowedItem, HELD_FOR_LIDARR, HeldPlacement, PROVEN_ELSEWHERE, PendingAlbum,
@@ -299,7 +300,11 @@ impl Inner {
             self.finish_follow(&job, run).await;
         } else {
             // Stopped as a restart stops it: what lives in memory goes, and the saved entry is
-            // followed on by whoever starts next.
+            // followed on by whoever starts next. The wants the job held are left as they are,
+            // for that follow to take again.
+            for held in job.close_attempts() {
+                held.attempt.withdraw();
+            }
             {
                 let job_key = dotnet::ordinal_ignore_case_key(&key);
                 let mut jobs = self.jobs.lock();
@@ -347,7 +352,7 @@ impl Inner {
 
         let windows = self.windows(&mut entry, run, &reading).await?;
         self.record_grabs(&mut entry, run, &reading, &windows, &mut end);
-        let ready = self.read_queue(&mut entry, run, &reading, &mut end);
+        let ready = self.read_queue(job, &mut entry, run, &reading, &mut end);
         if ready && entry.following() && self.turn_lost(&entry, run, &reading) {
             info!(
                 "A rescan or an import of the user's is coming before Octo's own import of {}; Octo steps aside",
@@ -358,7 +363,7 @@ impl Inner {
         self.judge_files(job, &mut entry, run, &reading, settings, &mut end)
             .await?;
         self.tell_replaced(&mut entry, &reading).await;
-        self.account(&mut entry, run, &reading, &mut end).await?;
+        self.account(job, &mut entry, run, &reading, &mut end).await?;
         let all_accounted = entry.watched().next().is_none() && entry.pending_items.is_empty();
         if end.is_none() && entry.following() && !windows.research_running {
             if entry.grabs.is_empty() && entry.pending_items.is_empty() && windows.search_ended {
@@ -693,6 +698,7 @@ impl Inner {
     /// import.
     fn read_queue(
         &self,
+        job: &AlbumJob,
         entry: &mut PendingAlbum,
         run: &FollowRun,
         reading: &Reading,
@@ -719,6 +725,11 @@ impl Inner {
                     let state = item.tracked_download_state.as_deref().unwrap_or("");
                     if following && FAILED_STATES.contains(&state) {
                         info!("Lidarr's download {id} of {} is {state}; the pick ends", run.key);
+                        job.say(match state {
+                            "importBlocked" => "Lidarr blocked the import of its download",
+                            "importFailed" => "Lidarr could not import its download",
+                            _ => "Lidarr's download failed",
+                        });
                         end.get_or_insert(FollowEnd::Failed);
                     }
                     let stalled = item
@@ -1088,6 +1099,7 @@ impl Inner {
     /// settled absence is the download finishing, and Octo imports its files as that download.
     async fn account(
         &self,
+        job: &AlbumJob,
         entry: &mut PendingAlbum,
         run: &FollowRun,
         reading: &Reading,
@@ -1124,6 +1136,7 @@ impl Inner {
                         grab.download_id,
                         run.key
                     );
+                    job.say("Lidarr's download failed");
                     failed = true;
                 }
                 continue;
@@ -1147,12 +1160,15 @@ impl Inner {
                 .client
                 .as_deref()
                 .is_some_and(|client| clients.contains(&dotnet::ordinal_ignore_case_key(client)));
+            // Only a refresh that began after the grab can have seen the download: the queue of an
+            // earlier one never lists it, whatever else its client lists.
+            let after_grab = grab.grabbed_at.is_none_or(|grabbed| refreshed_at > grabbed);
             // Missing from a refresh that began after its grab, its client listing nothing else:
             // Lidarr gives no proof it is gone, so it stays watched, and the Lidarr card says so.
-            if missing && !client_answered && grab.grabbed_at.is_none_or(|grabbed| refreshed_at > grabbed) {
+            if missing && !client_answered && after_grab {
                 unseen.push(grab.download_id.clone());
             }
-            let absent = missing && client_answered;
+            let absent = missing && client_answered && after_grab;
             if !absent {
                 continue;
             }
@@ -1162,6 +1178,7 @@ impl Inner {
                     grab.download_id, run.key
                 );
                 entry.grabs[index].account(refreshed_at);
+                job.say("Lidarr's download left its queue without an import");
                 failed = true;
                 continue;
             }
@@ -1393,11 +1410,22 @@ impl Inner {
                     "Could not place {} from {}; it plays from there and is placed again later",
                     held.song, held.held_path
                 );
-                if Path::new(&held.held_path).exists() {
-                    self.pending.hold_again(HeldPlacement {
+                let judged = self.pending.tell_copy(&held).await;
+                if judged.state == FileState::Gone {
+                    info!(
+                        "The held {} is gone from where it waited; it is let go",
+                        held.held_path
+                    );
+                } else {
+                    let again = HeldPlacement {
                         follows: Vec::new(),
+                        token: held.token.clone().or(judged.stamped),
                         ..held.clone()
-                    });
+                    };
+                    self.pending.hold_again(again.clone());
+                    if judged.state == FileState::CannotTell {
+                        self.park_copy(&again);
+                    }
                 }
             }
         }
@@ -1432,7 +1460,11 @@ impl Inner {
         }
         let lidarr_gone = run.lidarr_gone;
         let key = run.key;
-        self.clone().settle(job.clone(), key.clone(), true).await;
+        job.freeze_people();
+        if self.settle_told(job, &key, true).await {
+            self.park_finish(job, &key);
+            return;
+        }
         if self.pending.get(&key).is_none() {
             self.let_go(&key, FollowEnd::Done).await;
         }
@@ -1500,6 +1532,9 @@ impl Inner {
                 ..NotificationEvent::new(NotificationEventType::AlbumCompleted)
             });
         }
+        // The wants the follow held end with what it found, then the hearts it served hear that it
+        // is over. Neither is told while any lock of the follow is held.
+        let mut hearts = self.settle_attempts(job);
         job.end();
         // Nothing more is filed against the hearted albums' gates.
         job.gate_holds.lock().clear();
@@ -1515,6 +1550,88 @@ impl Inner {
         }
         if let Some(claims) = &self.claims {
             claims.heart_ended(&key);
+        }
+        for heart in job.songs.lock().album_hearts.iter() {
+            if !hearts.contains(heart) {
+                hearts.push(heart.clone());
+            }
+        }
+        let ended = self.follow_ended.lock().clone();
+        if let Some(ended) = ended {
+            for heart in &hearts {
+                if let Some((provider, album)) = heart.split_once(':') {
+                    ended(provider, album);
+                }
+            }
+        }
+    }
+
+    /// The follow is over but a held track of its album cannot be told (its folder is not there):
+    /// the entry stays as it is, nothing is let go, put back, restored or forgotten, no notice goes
+    /// out and the hearts are not told. The job ends as a stopped follow's does, its wants left for
+    /// the follow that runs again once the folder is back, and the album is parked until then.
+    fn park_finish(self: &Arc<Self>, job: &Arc<AlbumJob>, key: &str) {
+        let landed_titles = job
+            .landed
+            .lock()
+            .iter()
+            .filter(|landed| landed.starts_with("t:"))
+            .count();
+        if landed_titles > 0 {
+            self.pending.update(key, |saved| saved.landed = true);
+        }
+        for held in job.close_attempts() {
+            held.attempt.withdraw();
+        }
+        job.end();
+        job.gate_holds.lock().clear();
+        {
+            let job_key = dotnet::ordinal_ignore_case_key(key);
+            let mut jobs = self.jobs.lock();
+            if jobs
+                .get(&job_key)
+                .is_some_and(|current| Arc::ptr_eq(current, job))
+            {
+                jobs.remove(&job_key);
+            }
+        }
+        if let Some(claims) = &self.claims {
+            claims.heart_ended(key);
+        }
+        warn!(
+            "Octo's follow of Lidarr's album {key} is over, but a held track of it cannot be told while its folder is not there; the album's end waits for the folder"
+        );
+        self.park_album(key);
+    }
+
+    /// Parks a held copy whose file cannot be told now: once it can, every held file that waits
+    /// for no follow is placed again, as a restart places them.
+    fn park_copy(&self, held: &HeldPlacement) {
+        let me = self.me.get().cloned();
+        warn!(
+            "{} cannot be told while its folder is not there; it is placed once the folder is back",
+            held.held_path
+        );
+        self.pending.folder().park(
+            &format!("lidarr-place:{}", held.held_path),
+            vec![(held.held_path.clone(), held.token.clone())],
+            Arc::new(move || {
+                if let Some(me) = me.as_ref().and_then(std::sync::Weak::upgrade) {
+                    me.spawn_place_unfollowed();
+                }
+                true
+            }),
+        );
+    }
+
+    fn spawn_place_unfollowed(self: &Arc<Self>) {
+        tokio::spawn(self.clone().place_unfollowed());
+    }
+
+    /// Places every held file that waits for no follow that may still import.
+    async fn place_unfollowed(self: Arc<Self>) {
+        for held in self.pending.release_unfollowed() {
+            self.place_held(held, FollowEnd::Done).await;
         }
     }
 

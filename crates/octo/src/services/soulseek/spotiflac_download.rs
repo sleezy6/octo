@@ -15,6 +15,7 @@ use octo_core::spotiflac::{
 };
 
 use super::*;
+use crate::services::common::LosslessMember;
 use crate::services::spotiflac::{
     CheckSong, Connection, MornyeWaiting, SPOTIFLAC_FOLDER, SpotiflacClient, SpotiflacError,
     make_shared_folder, mornye_waited, octo_folder_name,
@@ -28,6 +29,26 @@ pub const SPOTIFLAC_SOURCE: &str = "Mornye";
 /// How many failed calls in a row end the wait for a job.
 const CALLS_THAT_MAY_FAIL: u32 = 5;
 
+/// Why a download that asks Mornye alone fails while Mornye is off.
+const MORNYE_OFF: &str = "Mornye is off";
+
+/// Why the Mornye step leaves a song in an Asian script alone: the Soulseek step asked Mornye
+/// for it first.
+const MORNYE_ASKED_FIRST: &str = "Mornye was asked for this song before Soulseek";
+
+/// Whether the song's artist, title or album is written in Chinese, Japanese, Korean or Thai
+/// script.
+fn names_in_asian_script(routing: &SoulseekRouting) -> bool {
+    [
+        routing.artist.as_deref(),
+        routing.title.as_deref(),
+        routing.album.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(octo_core::settings::spotiflac::in_asian_script)
+}
+
 impl SoulseekDownloadService {
     /// Mornye's client, when Mornye is on.
     pub(super) fn spotiflac_on(&self) -> Option<Arc<SpotiflacClient>> {
@@ -36,6 +57,7 @@ impl SoulseekDownloadService {
 
     /// The lossless sources, Soulseek and Mornye, in the order Mornye's placement gives.
     /// With Mornye off this is Soulseek alone; with Soulseek off, Mornye alone.
+    /// A download's lossless member narrows it to the member's sources.
     pub(super) async fn download_lossless(
         &self,
         base: &BaseDownloadService,
@@ -44,8 +66,33 @@ impl SoulseekDownloadService {
         profile: &SearchProfile,
         ct: &CancellationToken,
     ) -> anyhow::Result<String> {
+        match download.lossless_member {
+            Some(LosslessMember::Soulseek) => {
+                return self
+                    .download_via_soulseek(base, routing, download, profile, ct)
+                    .await;
+            }
+            Some(LosslessMember::SoulseekAsianFirst) if !names_in_asian_script(routing) => {
+                return self
+                    .download_via_soulseek(base, routing, download, profile, ct)
+                    .await;
+            }
+            Some(LosslessMember::MornyeNotAsian) if names_in_asian_script(routing) => {
+                anyhow::bail!(MORNYE_ASKED_FIRST);
+            }
+            Some(LosslessMember::Mornye | LosslessMember::MornyeNotAsian) => {
+                let Some(client) = self.spotiflac_on() else {
+                    anyhow::bail!(MORNYE_OFF);
+                };
+                return self
+                    .download_via_spotiflac(base, &client, routing, download, ct)
+                    .await;
+            }
+            // A song in an Asian script: Mornye first, then Soulseek, below.
+            Some(LosslessMember::SoulseekAsianFirst) | None => {}
+        }
         // Soulseek takes its turn only when slskd is set up and logged in: a search while it
-        // is not logged in finds nothing and would keep SpotiFLAC waiting for it.
+        // is not logged in finds nothing and would keep Mornye waiting for it.
         let soulseek_on = self.slskd.is_on() && !self.slskd_not_logged_in().await;
         let Some(client) = self.spotiflac_on() else {
             return self
@@ -58,7 +105,9 @@ impl SoulseekDownloadService {
             routing.album.as_deref(),
         ];
         let track_key = download.song.external_id.clone().unwrap_or_default();
-        if !soulseek_on || client.settings().goes_first(&names) {
+        let mornye_first = download.lossless_member == Some(LosslessMember::SoulseekAsianFirst)
+            || client.settings().goes_first(&names);
+        if !soulseek_on || mornye_first {
             let first = self
                 .download_via_spotiflac(base, &client, routing, download, ct)
                 .await;
@@ -128,8 +177,6 @@ impl SoulseekDownloadService {
         if download_path.is_empty() {
             return Err(InvalidOperationException("DownloadPath is not configured".into()).into());
         }
-        let measured = self.with_expected_length(base, routing, download).await;
-        let routing = measured.as_ref().unwrap_or(routing);
         let (artist, title) = names(routing);
         let settings = client.settings();
         let connection = Connection::of(&settings);

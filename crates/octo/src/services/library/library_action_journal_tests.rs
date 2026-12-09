@@ -2,7 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 
+use octo_core::settings::LibraryActionSettings;
+
 use super::*;
+use crate::controllers::admin::run_caller::DashboardAdmin;
+use crate::services::library::library_action_policy::RunCaller;
 
 fn entry(
     action: LibraryAction,
@@ -26,6 +30,7 @@ fn entry(
         state,
         detail: None,
         dry_run,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,
@@ -475,6 +480,7 @@ fn a_denied_source_is_optional_and_kept_when_there_is_one() {
         DeniedSource {
             username: "peer".into(),
             filename: "Music\\a.flac".into(),
+            scope: None,
         },
     );
     assert!(journal.flush());
@@ -492,6 +498,7 @@ fn a_denied_source_is_optional_and_kept_when_there_is_one() {
         Some(DeniedSource {
             username: "peer".into(),
             filename: "Music\\a.flac".into(),
+            scope: None,
         })
     );
 }
@@ -625,4 +632,213 @@ fn keys_and_fingerprints_keep_their_format() {
         ),
         "BetterQuality|nd-1|8650752:639322000000000000"
     );
+}
+
+/// A Pending entry of a duplicate fix, keyed as keep-marks keys its own.
+fn keep_marks_row(
+    action: LibraryAction,
+    id: &str,
+    source: Option<&str>,
+    trashed: Option<&str>,
+    revealed: Option<&str>,
+) -> LibraryActionEntry {
+    LibraryActionEntry {
+        key: LibraryActionJournal::make_key(action, id, &format!("{KEEP_MARKS_MARK}639322000000000000")),
+        source_path: source.map(str::to_string),
+        quarantine_path: trashed.map(str::to_string),
+        revealed_path: revealed.map(str::to_string),
+        ..plain(action, id, LibraryActionState::Pending)
+    }
+}
+
+fn state_of(journal: &LibraryActionJournal, key: &str) -> LibraryActionEntry {
+    journal
+        .recent(usize::MAX)
+        .into_iter()
+        .find(|entry| entry.key == key)
+        .expect("the entry")
+}
+
+#[test]
+fn reconcile_leaves_a_duplicate_fixs_own_entries_to_library_health() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let journal = LibraryActionJournal::new();
+    let revealed = temp_file(&dir);
+    let trashed = temp_file(&dir);
+    let marked = keep_marks_row(
+        LibraryAction::BetterQuality,
+        "target",
+        None,
+        Some(&trashed),
+        Some(&revealed),
+    );
+    journal.record(marked.clone());
+    let other = LibraryActionEntry {
+        quarantine_path: Some(temp_file(&dir)),
+        source_path: None,
+        ..plain(LibraryAction::Delete, "song-b", LibraryActionState::Pending)
+    };
+    journal.record(other.clone());
+
+    assert_eq!(journal.reconcile(None), 1);
+
+    assert_eq!(state_of(&journal, &marked.key).state, LibraryActionState::Pending);
+    assert_eq!(state_of(&journal, &other.key).state, LibraryActionState::Applied);
+}
+
+#[test]
+fn reconcile_named_settles_only_the_named_entries_by_the_same_rules_and_puts_nothing_back() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let journal = LibraryActionJournal::new();
+    let revealed = temp_file(&dir);
+    let source = temp_file(&dir);
+    let trashed = temp_file(&dir);
+    let fetching_trash = temp_file(&dir);
+    let later_trash = temp_file(&dir);
+    let in_place = keep_marks_row(LibraryAction::BetterQuality, "a", None, None, Some(&revealed));
+    let never_began = keep_marks_row(LibraryAction::BetterQuality, "b", Some(&source), None, None);
+    let removed = keep_marks_row(LibraryAction::Delete, "c", None, Some(&trashed), None);
+    let fetching = keep_marks_row(
+        LibraryAction::BetterQuality,
+        "d",
+        None,
+        Some(&fetching_trash),
+        None,
+    );
+    let later = keep_marks_row(LibraryAction::Delete, "e", None, Some(&later_trash), None);
+    for row in [&in_place, &never_began, &removed, &fetching, &later] {
+        journal.record(row.clone());
+    }
+    let named: Vec<String> = [&in_place, &never_began, &removed, &fetching]
+        .iter()
+        .map(|row| row.key.clone())
+        .collect();
+
+    assert_eq!(journal.reconcile_named(&named), 4);
+
+    assert_eq!(
+        state_of(&journal, &in_place.key).state,
+        LibraryActionState::Applied
+    );
+    let began = state_of(&journal, &never_began.key);
+    assert_eq!(began.state, LibraryActionState::Failed);
+    assert_eq!(
+        began.detail.as_deref(),
+        Some("Octo stopped before this action was applied; nothing was changed.")
+    );
+    assert_eq!(
+        state_of(&journal, &removed.key).state,
+        LibraryActionState::Applied
+    );
+    assert_eq!(
+        state_of(&journal, &fetching.key).state,
+        LibraryActionState::Failed
+    );
+    assert!(Path::new(&fetching_trash).exists(), "nothing is put back");
+    assert_eq!(state_of(&journal, &later.key).state, LibraryActionState::Pending);
+    assert_eq!(
+        journal.reconcile_named(&named),
+        0,
+        "a settled entry is not settled again"
+    );
+}
+
+fn stamp(rehearsed: bool, via: Option<Via>) -> JournalStamp {
+    JournalStamp { rehearsed, via }
+}
+
+/// T-R2z. A stamp says what the run decided (a dashboard run is real, the rest rehearse on default
+/// settings) and marks only dashboard runs; `happened` is real for every caller, so an app Keep
+/// under rehearsal is journaled as real. Fails without the change because there is no stamp at
+/// the base: every entry's `dry_run` is the saved setting.
+#[test]
+fn a_stamp_says_what_the_run_decided_and_where_it_came_from() {
+    let rehearsing = LibraryActionSettings::default();
+    let run = |caller: RunCaller| LibraryActionPolicy::for_run(&caller, &rehearsing);
+    let dashboard = run(RunCaller::Dashboard(DashboardAdmin::for_test("root")));
+    let app = run(RunCaller::App {
+        user: Some("alice".into()),
+    });
+    let unattended = run(RunCaller::Unattended { as_user: None });
+    let display = run(RunCaller::Display);
+
+    assert_eq!(JournalStamp::of(&dashboard), stamp(false, Some(Via::Dashboard)));
+    assert_eq!(JournalStamp::of(&app), stamp(true, None));
+    assert_eq!(JournalStamp::of(&unattended), stamp(true, None));
+    assert_eq!(JournalStamp::of(&display), stamp(true, None));
+    assert_eq!(JournalStamp::happened(&app), stamp(false, None));
+    assert_eq!(
+        JournalStamp::happened(&dashboard),
+        stamp(false, Some(Via::Dashboard))
+    );
+}
+
+/// T-R2z. A dashboard entry is written with `"Via": "dashboard"` and reads back as
+/// `Some(Via::Dashboard)` after the journal is reopened from its file; an app entry is written
+/// with no `Via` key. Fails without the change because `Written` has no `via`, so the mark never
+/// reaches the file.
+#[test]
+fn a_dashboard_entry_keeps_its_mark_through_the_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("library-actions.json");
+    {
+        let journal = LibraryActionJournal::with_path(Some(path.clone()));
+        let mut removed = plain(LibraryAction::Delete, "song-a", LibraryActionState::Applied);
+        removed.via = Some(Via::Dashboard);
+        journal.record(removed);
+        journal.record(plain(
+            LibraryAction::Delete,
+            "song-b",
+            LibraryActionState::Applied,
+        ));
+        assert!(journal.flush());
+    }
+
+    let text = std::fs::read_to_string(&path).expect("the journal file");
+    let written: Vec<serde_json::Value> = serde_json::from_str(&text).expect("JSON");
+    let by_id = |id: &str| {
+        written
+            .iter()
+            .find(|entry| entry["NavidromeId"] == id)
+            .expect("the entry")
+            .clone()
+    };
+    assert_eq!(by_id("song-a")["Via"], "dashboard");
+    assert_eq!(by_id("song-b").get("Via"), None);
+
+    let reopened = LibraryActionJournal::with_path(Some(path));
+    let read_back = |id: &str| {
+        reopened
+            .recent(10)
+            .into_iter()
+            .find(|entry| entry.navidrome_id == id)
+            .map(|entry| entry.via)
+    };
+    assert_eq!(read_back("song-a"), Some(Some(Via::Dashboard)));
+    assert_eq!(read_back("song-b"), Some(None));
+}
+
+/// T-R2z. A journal file an older build wrote has no `Via`: its entry reads as app, and an app
+/// entry recorded now is written without the key, so an older build reads the file as before.
+/// Fails without the change if `via` lacked `serde(default)` (the old file would not load) or
+/// `Written` lacked the skip rule (`"Via":null` on every app entry).
+#[test]
+fn an_old_journal_reads_as_app_and_an_app_entry_writes_no_mark() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("library-actions.json");
+    let old = r#"[{"Key":"a","Action":0,"State":1,"DryRun":false}]"#;
+    std::fs::write(&path, old).expect("written");
+    let journal = LibraryActionJournal::with_path(Some(path.clone()));
+    let entries = journal.recent(10);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].via, None);
+
+    journal.record(plain(
+        LibraryAction::Delete,
+        "song-b",
+        LibraryActionState::Applied,
+    ));
+    assert!(journal.flush());
+    let text = std::fs::read_to_string(&path).expect("the journal file");
+    assert!(!text.contains("\"Via\""), "{text}");
 }

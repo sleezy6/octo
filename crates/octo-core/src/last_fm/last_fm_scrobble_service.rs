@@ -53,12 +53,16 @@ pub struct LastFmScrobbleUser {
 ///
 /// `favorites_loved`: the favorites they had were loved with this connection. `loving`: that
 /// pass is running now. `last`: the latest love or unlove Last.fm took since Octo started.
+/// `refused`: why Last.fm refuses loves for the key just now (loving a track needs Last.fm Pro
+/// on the key's account since 2026-12-01), absent while it takes them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LastFmLoves {
     pub favorites_loved: bool,
     pub loving: bool,
     pub last: Option<LastFmSentLove>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 /// A love or unlove Last.fm took.
@@ -197,6 +201,7 @@ mod tests {
                 favorites_loved: true,
                 loving: false,
                 last: None,
+                refused: None,
             }),
         };
         assert_eq!(

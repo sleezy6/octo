@@ -10,6 +10,7 @@ use octo_core::models::subsonic::ExternalPlaylist;
 use serde_json::Value;
 use tracing::warn;
 
+use crate::subsonic_response_builder::AlbumShape;
 use crate::subsonic_response_builder::{
     Fields, SUBSONIC_NAMESPACE, SubsonicResponseBuilder, curator_artist_id, curator_artist_name, text_of,
 };
@@ -157,6 +158,7 @@ impl SubsonicModelMapper {
     /// `trailing_local_songs`: library rows that follow the outside ones. Only a later page of
     /// a search has any: there the rest of the library comes after the outside songs page one
     /// started.
+    #[allow(clippy::too_many_arguments)]
     pub fn merge_search_results(
         &self,
         local_songs: Vec<Row>,
@@ -166,6 +168,7 @@ impl SubsonicModelMapper {
         external_playlists: &[ExternalPlaylist],
         is_json: bool,
         trailing_local_songs: Option<Vec<Row>>,
+        album_shape: AlbumShape,
     ) -> SearchRows {
         let trailing = trailing_local_songs.unwrap_or_default();
         if is_json {
@@ -176,6 +179,7 @@ impl SubsonicModelMapper {
                 external_result,
                 external_playlists,
                 trailing,
+                album_shape,
             )
         } else {
             self.merge_search_results_xml(
@@ -185,6 +189,7 @@ impl SubsonicModelMapper {
                 external_result,
                 external_playlists,
                 trailing,
+                album_shape,
             )
         }
     }
@@ -204,6 +209,7 @@ impl SubsonicModelMapper {
         local.has(song)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge_search_results_json(
         &self,
         local_songs: Vec<Row>,
@@ -212,6 +218,7 @@ impl SubsonicModelMapper {
         external_result: &SearchResult,
         external_playlists: &[ExternalPlaylist],
         trailing_local_songs: Vec<Row>,
+        album_shape: AlbumShape,
     ) -> SearchRows {
         // Local songs first, external (YouTube placeholder) after. The earlier
         // version flipped this to put externals first because Arpeggi's "play
@@ -267,7 +274,7 @@ impl SubsonicModelMapper {
         let outside_albums: Vec<Row> = kept
             .into_iter()
             .map(|a| {
-                let mut fields = self.response_builder.convert_album_to_json(a);
+                let mut fields = self.response_builder.convert_album_to_json_as(a, album_shape);
                 // In a stub's place, the library's own cover: no catalog cover to fetch.
                 if let Some(cover) = stub_cover(&stubs, &local_covers, a) {
                     fields.insert("coverArt".into(), cover.into());
@@ -318,6 +325,7 @@ impl SubsonicModelMapper {
 
     /// The XML merge. Every library row here is an element, and a JSON row cannot reach it (rows
     /// are read as JSON exactly when the merge is JSON), so one is skipped.
+    #[allow(clippy::too_many_arguments)]
     fn merge_search_results_xml(
         &self,
         local_songs: Vec<Row>,
@@ -326,6 +334,7 @@ impl SubsonicModelMapper {
         external_result: &SearchResult,
         external_playlists: &[ExternalPlaylist],
         trailing_local_songs: Vec<Row>,
+        album_shape: AlbumShape,
     ) -> SearchRows {
         let ns = Some(SUBSONIC_NAMESPACE);
         let rename = |mut element: XElement, name: &str| {
@@ -380,7 +389,9 @@ impl SubsonicModelMapper {
         let outside_albums: Vec<Row> = kept
             .into_iter()
             .map(|album| {
-                let mut element = self.response_builder.convert_album_to_xml(album, ns);
+                let mut element = self
+                    .response_builder
+                    .convert_album_to_xml_as(album, ns, album_shape);
                 if let Some(cover) = stub_cover(&stubs, &local_covers, album) {
                     element.set_attr("coverArt", cover);
                 }

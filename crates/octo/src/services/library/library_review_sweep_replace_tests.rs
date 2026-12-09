@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 
-use octo_core::settings::{LibraryActionDefinition, NoticeKind, SubsonicSettings};
+use octo_core::settings::{LibraryActionDefinition, LibraryActionSettings, NoticeKind, SubsonicSettings};
 use serde_json::json;
 use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -337,7 +337,7 @@ async fn the_sweep_replaces_a_song_its_preview_says_is_another_and_put_back_rest
             ..Default::default()
         },
     );
-    let put_back = edits.restore("nd-1", "admin").await;
+    let put_back = edits.app_restore("nd-1", "admin").await;
 
     assert_eq!(put_back.state, "applied", "{put_back:?}");
     assert_eq!(std::fs::read(&song).expect("the song"), original_bytes);
@@ -492,6 +492,8 @@ async fn replaced_then_put_back(
                     itag: Some(140),
                 },
                 sample_id: None,
+                seconds: None,
+                server_made: false,
             }),
             as_heard: true,
             ..Default::default()
@@ -527,7 +529,7 @@ async fn replaced_then_put_back(
     ));
     assert!(resolver.resolve("nd-1").await.is_some());
 
-    let mut request = LibraryActionRequest::new(action, "nd-1", "admin");
+    let mut request = LibraryActionRequest::app(action, "nd-1", "admin");
     if action == LibraryAction::BetterQuality {
         request.anyway = Some(crate::services::common::download_picks::AnywaySong {
             title: "Teardrop".into(),
@@ -537,7 +539,7 @@ async fn replaced_then_put_back(
         });
     }
     let applying = actions.clone();
-    let applied = tokio::spawn(async move { applying.apply(request).await });
+    let applied = tokio::spawn(async move { applying.apply_app(request).await });
     let never = CancellationToken::new();
     let download = tokio::time::timeout(Duration::from_secs(10), queue.dequeue(&never))
         .await
@@ -585,7 +587,7 @@ async fn replaced_then_put_back(
             ..Default::default()
         },
     );
-    let put_back = edits.restore("nd-1", "admin").await;
+    let put_back = edits.app_restore("nd-1", "admin").await;
     assert_eq!(put_back.state, "applied", "{put_back:?}");
     assert_eq!(std::fs::read(&song).expect("the song"), original_bytes);
     let restored = library.mappings.lock().clone();
@@ -752,7 +754,7 @@ async fn better_quality_over_a_kept_as_heard_file_is_judged_by_its_heart_and_a_r
         let applying = actions.clone();
         let applied = tokio::spawn(async move {
             applying
-                .apply(LibraryActionRequest::new(
+                .apply_app(LibraryActionRequest::app(
                     LibraryAction::BetterQuality,
                     "nd-1",
                     "admin",
@@ -826,7 +828,7 @@ async fn an_upgrade_of_a_kept_file_that_meets_a_busy_lookup_stops_quietly_and_ho
         let applying = rig.actions.clone();
         let applied = tokio::spawn(async move {
             applying
-                .apply(LibraryActionRequest::new(
+                .apply_app(LibraryActionRequest::app(
                     LibraryAction::BetterQuality,
                     "nd-1",
                     "admin",
@@ -872,7 +874,7 @@ async fn an_upgrade_of_a_kept_file_that_meets_a_busy_lookup_stops_quietly_and_ho
         let applying = rig.actions.clone();
         let again = tokio::spawn(async move {
             applying
-                .apply(LibraryActionRequest::new(
+                .apply_app(LibraryActionRequest::app(
                     LibraryAction::BetterQuality,
                     "nd-1",
                     "admin",
@@ -1126,7 +1128,7 @@ impl WrongRig {
         LibraryActionOutcome,
     > {
         let applying = self.actions.clone();
-        let mut applied = tokio::spawn(async move { applying.apply(request).await });
+        let mut applied = tokio::spawn(async move { applying.apply_app(request).await });
         let never = CancellationToken::new();
         let download = tokio::select! {
             download = tokio::time::timeout(Duration::from_secs(10), self.queue.dequeue(&never)) => {
@@ -1193,7 +1195,7 @@ async fn a_wrong_version_of_a_clustered_original_downloads_nothing_and_marks_the
     let rig = wrong_rig(&clustered(), None).await.expect("a rig");
 
     let outcome = rig
-        .until_download(LibraryActionRequest::new(
+        .until_download(LibraryActionRequest::app(
             LibraryAction::WrongVersion,
             "nd-1",
             "admin",
@@ -1221,7 +1223,7 @@ async fn a_wrong_version_of_a_clustered_original_downloads_nothing_and_marks_the
     ] {
         let rig = wrong_rig(answer, None).await.expect("a rig");
         let outcome = rig
-            .until_download(LibraryActionRequest::new(
+            .until_download(LibraryActionRequest::app(
                 LibraryAction::WrongVersion,
                 "nd-1",
                 "admin",
@@ -1255,7 +1257,7 @@ async fn a_clear_original_is_refused_again_and_an_ambiguous_wrong_songs_song_too
             .await
             .expect("a rig");
         let (applied, download) = rig
-            .until_download(LibraryActionRequest::new(action, "nd-1", "admin"))
+            .until_download(LibraryActionRequest::app(action, "nd-1", "admin"))
             .await
             .expect("a download");
         let deny = download.place().deny.expect("refused by its sound");
@@ -1287,7 +1289,7 @@ async fn a_clear_original_is_refused_again_and_an_ambiguous_wrong_songs_song_too
     ]);
     let rig = wrong_rig(&ambiguous, None).await.expect("a rig");
     let (applied, download) = rig
-        .until_download(LibraryActionRequest::new(
+        .until_download(LibraryActionRequest::app(
             LibraryAction::WrongSong,
             "nd-1",
             "admin",
@@ -1307,6 +1309,112 @@ async fn a_clear_original_is_refused_again_and_an_ambiguous_wrong_songs_song_too
     ended(applied).await;
 }
 
+/// A replacement's R, as a catalog that answers `CatalogR` gives it.
+struct FixedR(crate::services::library::library_action_executor::CatalogR);
+
+#[async_trait::async_trait]
+impl crate::services::library::library_action_executor::ReplacementIdentity for FixedR {
+    async fn catalog_r(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<u32>,
+    ) -> crate::services::library::library_action_executor::CatalogR {
+        self.0.clone()
+    }
+}
+
+/// Every replacement is judged by a gate of its own (origin Replacement) holding the catalog's R,
+/// built before the source loop; the import rule holds a Wrong version's file to it, never a Wrong
+/// song's.
+#[tokio::test]
+async fn a_replacement_is_checked_by_ids() {
+    use crate::services::library::library_action_executor::CatalogR;
+    use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardRecording};
+    for (action, rule) in [
+        (LibraryAction::WrongSong, false),
+        (LibraryAction::WrongVersion, true),
+    ] {
+        let rig = wrong_rig(&clear("rec-2015", "Teardrop", "Massive Attack"), None)
+            .await
+            .expect("a rig");
+        rig.actions
+            .use_replacement_r(Arc::new(FixedR(CatalogR::Known(HeardRecording {
+                ids: vec!["rec-teardrop".into()],
+                artist_ids: vec!["art-massive".into()],
+                title: "Teardrop".into(),
+                artist: "Massive Attack".into(),
+                ..Default::default()
+            }))));
+        let (applied, download) = rig
+            .until_download(LibraryActionRequest::app(action, "nd-1", "admin"))
+            .await
+            .expect("a download");
+        let place = download.place();
+        assert_eq!(place.origin, Some(AcquisitionOrigin::Replacement), "{action:?}");
+        assert_eq!(place.gates.len(), 1, "{action:?}");
+        assert_eq!(
+            place.gates[0].origin,
+            AcquisitionOrigin::Replacement,
+            "{action:?}"
+        );
+        assert_eq!(
+            place.gates[0].r.as_ref().map(|r| r.ids.clone()),
+            Some(vec!["rec-teardrop".to_string()]),
+            "{action:?}"
+        );
+        assert_eq!(place.import_rule, rule, "{action:?}");
+        rig.queue.release(&download);
+        download
+            .completion
+            .try_set_error(anyhow::anyhow!("nothing found"));
+        ended(applied).await;
+    }
+}
+
+/// With MusicBrainz or the catalog not answering, a replacement goes on with the routing's names,
+/// marked as names only (so it is kept for Review rather than confirmed by names), for every
+/// action the executor runs.
+#[tokio::test]
+async fn replacement_gates_when_musicbrainz_is_busy() {
+    use crate::services::library::library_action_executor::{CatalogR, replacement_r};
+    use octo_core::fingerprint::heart_gate::HeardRecording;
+    let named = HeardRecording {
+        title: "Teardrop".into(),
+        artist: "Massive Attack".into(),
+        ..Default::default()
+    };
+    for action in [
+        LibraryAction::BetterQuality,
+        LibraryAction::WrongSong,
+        LibraryAction::WrongVersion,
+    ] {
+        let (r, _) = replacement_r(action, false, None, CatalogR::Busy, named.clone()).expect("a gate");
+        assert!(r.names_only, "{action:?}");
+        assert!(r.ids.is_empty(), "{action:?}");
+    }
+    let rig = wrong_rig(&clear("rec-2015", "Teardrop", "Massive Attack"), None)
+        .await
+        .expect("a rig");
+    rig.actions.use_replacement_r(Arc::new(FixedR(CatalogR::Busy)));
+    let (applied, download) = rig
+        .until_download(LibraryActionRequest::app(
+            LibraryAction::WrongSong,
+            "nd-1",
+            "admin",
+        ))
+        .await
+        .expect("a download");
+    let r = download.place().gates[0].r.clone().expect("R");
+    assert!(r.names_only);
+    rig.queue.release(&download);
+    download
+        .completion
+        .try_set_error(anyhow::anyhow!("nothing found"));
+    ended(applied).await;
+}
+
 /// A Wrong song original AcoustID does not know, tagged as the wanted song: nothing of its sound
 /// is denied, never by its own tags, so a right copy lands.
 #[tokio::test]
@@ -1315,7 +1423,7 @@ async fn a_wrong_song_original_acoustid_does_not_know_lands_a_right_copy() {
         .await
         .expect("a rig");
     let (applied, download) = rig
-        .until_download(LibraryActionRequest::new(
+        .until_download(LibraryActionRequest::app(
             LibraryAction::WrongSong,
             "nd-1",
             "admin",
@@ -1348,7 +1456,7 @@ async fn a_pick_for_a_marked_song_replaces_it_unless_it_is_the_rejected_master()
     let picked = || LibraryActionRequest {
         picked: true,
         only_source: Some(DownloadSource::Soulseek),
-        ..LibraryActionRequest::new(LibraryAction::WrongVersion, "nd-1", "admin")
+        ..LibraryActionRequest::app(LibraryAction::WrongVersion, "nd-1", "admin")
     };
 
     // Another copy of the rejected master.

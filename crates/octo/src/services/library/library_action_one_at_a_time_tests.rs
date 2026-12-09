@@ -122,7 +122,18 @@ impl Fixture {
         soulseek_link: Option<Arc<dyn ISoulseekLink>>,
         sources: Option<Arc<UpgradeSources>>,
     ) -> Arc<LibraryActionExecutor> {
-        let settings = store(AppSettings {
+        self.executor_with(keep_originals, soulseek_link, sources, |_| {})
+    }
+
+    /// [`Self::executor`] with `change` made to its settings.
+    fn executor_with(
+        &self,
+        keep_originals: bool,
+        soulseek_link: Option<Arc<dyn ISoulseekLink>>,
+        sources: Option<Arc<UpgradeSources>>,
+        change: impl FnOnce(&mut AppSettings),
+    ) -> Arc<LibraryActionExecutor> {
+        let mut settings = AppSettings {
             library_actions: LibraryActionSettings {
                 enabled: true,
                 dry_run: false,
@@ -150,7 +161,9 @@ impl Fixture {
                 ..Default::default()
             },
             ..Default::default()
-        });
+        };
+        change(&mut settings);
+        let settings = store(settings);
         settings.set_raw("Library:DownloadPath", Some(&slash_root(&self.root)));
         let executor = executor(
             &settings,
@@ -269,11 +282,11 @@ async fn reveal(download: &AcquisitionRequest, staged: &str) -> Result<String, R
 }
 
 fn wrong_version() -> LibraryActionRequest {
-    LibraryActionRequest::new(LibraryAction::WrongVersion, "nd-1", "alice")
+    LibraryActionRequest::app(LibraryAction::WrongVersion, "nd-1", "alice")
 }
 
 fn better_quality() -> LibraryActionRequest {
-    LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+    LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
 }
 
 fn spawn_apply(
@@ -281,7 +294,7 @@ fn spawn_apply(
     request: LibraryActionRequest,
 ) -> tokio::task::JoinHandle<LibraryActionOutcome> {
     let executor = executor.clone();
-    tokio::spawn(async move { executor.apply(request).await.expect("an outcome") })
+    tokio::spawn(async move { executor.apply_app(request).await.expect("an outcome") })
 }
 
 async fn outcome_of(action: tokio::task::JoinHandle<LibraryActionOutcome>) -> LibraryActionOutcome {
@@ -303,7 +316,7 @@ async fn better_quality_during_a_soulseek_outage_touches_nothing_and_stays_asked
     let f = Fixture::new().await;
     let executor = f.executor(false, Some(Arc::new(OfflineLink)), None);
 
-    let outcome = executor.apply(better_quality()).await.expect("an outcome");
+    let outcome = executor.apply_app(better_quality()).await.expect("an outcome");
 
     assert_eq!(outcome.state, LibraryActionState::Failed);
     assert_eq!(
@@ -319,6 +332,39 @@ async fn better_quality_during_a_soulseek_outage_touches_nothing_and_stays_asked
         f.original_size
     );
     assert!(f.journal.recent(10).is_empty());
+}
+
+/// An app's request on Library actions off is skipped with today's words and writes nothing;
+/// with rehearsal on it rehearses, queues nothing, and its entry says rehearsed and not the
+/// dashboard's. Fails without the change because `apply_app` and the journal's `via` do not
+/// exist.
+#[tokio::test]
+async fn an_apps_request_follows_the_saved_switches() {
+    let f = Fixture::new().await;
+    let off = f.executor_with(false, None, None, |s| {
+        s.library_actions = LibraryActionSettings::default();
+    });
+
+    let outcome = off.apply_app(wrong_version()).await.expect("an outcome");
+
+    assert_eq!(outcome.state, LibraryActionState::Skipped);
+    assert_eq!(outcome.detail.as_deref(), Some("Library actions are off."));
+    assert!(f.journal.recent(10).is_empty());
+
+    let rehearsing = f.executor_with(false, None, None, |s| s.library_actions.dry_run = true);
+
+    let outcome = rehearsing.apply_app(wrong_version()).await.expect("an outcome");
+
+    assert_eq!(outcome.state, LibraryActionState::Rehearsed, "{outcome:?}");
+    assert!(f.queue.is_idle());
+    let entry = f
+        .journal
+        .recent(10)
+        .into_iter()
+        .find(|entry| entry.state == LibraryActionState::Rehearsed)
+        .expect("a rehearsed entry");
+    assert!(entry.dry_run);
+    assert_eq!(entry.via, None);
 }
 
 #[tokio::test]
@@ -343,7 +389,7 @@ async fn wrong_song_honors_a_picked_source() {
 
     // With nothing to try, the request waits as Better quality does: not consumed, nothing touched.
     let outcome = executor
-        .apply(LibraryActionRequest {
+        .apply_app(LibraryActionRequest {
             only_source: Some(DownloadSource::Soulseek),
             ..wrong_version()
         })
@@ -368,7 +414,7 @@ async fn a_second_action_on_the_same_song_is_skipped_while_the_first_runs() {
     let download = f.next_download().await;
 
     // The rating worker, the playlist worker or the weekly upgrade asking at the same time.
-    let second = tokio::time::timeout(Duration::from_secs(10), executor.apply(wrong_version()))
+    let second = tokio::time::timeout(Duration::from_secs(10), executor.apply_app(wrong_version()))
         .await
         .expect("in time")
         .expect("an outcome");
@@ -441,6 +487,33 @@ async fn a_joined_download_leaves_the_file_it_returned_alone() {
     );
     assert!(Path::new(&f.revealed()).exists());
     assert!(f.quarantined().is_empty());
+}
+
+#[tokio::test]
+async fn an_original_whose_time_the_mount_cut_to_the_second_during_the_download_is_still_swapped() {
+    let f = Fixture::new().await;
+    let set = |time: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&f.original)
+            .expect("open")
+            .set_modified(time)
+            .expect("touched");
+    };
+    let whole = std::time::UNIX_EPOCH + Duration::from_secs(1_795_760_551);
+    set(whole + Duration::from_millis(700));
+    let action = spawn_apply(&f.plain_executor(), wrong_version());
+    let download = f.next_download().await;
+
+    // Uploaded meanwhile: the mount now shows the whole second.
+    set(whole);
+    let placed = reveal(&download, &f.staged(&flac(), ".flac"))
+        .await
+        .expect("admitted");
+    f.finish(&download, &placed);
+    let outcome = outcome_of(action).await;
+
+    assert_eq!(outcome.state, LibraryActionState::Applied, "{outcome:?}");
 }
 
 #[tokio::test]
@@ -708,7 +781,7 @@ async fn better_quality_waits_for_mornyes_check_when_every_source_is_out() {
     let f = Fixture::new().await;
     let executor = f.executor(false, Some(Arc::new(OfflineLink)), Some(Arc::new(sources)));
 
-    let outcome = executor.apply(better_quality()).await.expect("an outcome");
+    let outcome = executor.apply_app(better_quality()).await.expect("an outcome");
 
     assert_eq!(
         outcome.code.as_deref(),
@@ -800,7 +873,7 @@ async fn better_quality_with_no_source_set_up_fails_without_downloading() {
 
     let outcome = f
         .executor(false, None, none)
-        .apply(better_quality())
+        .apply_app(better_quality())
         .await
         .expect("an outcome");
 
@@ -1061,8 +1134,8 @@ async fn a_delete_quarantines_the_file_and_is_never_done_twice() {
         ..settings_with_delete
     });
 
-    let request = LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice");
-    let outcome = executor.apply(request.clone()).await.expect("an outcome");
+    let request = LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice");
+    let outcome = executor.apply_app(request.clone()).await.expect("an outcome");
 
     assert_eq!(outcome.state, LibraryActionState::Applied, "{outcome:?}");
     assert!(!Path::new(&f.original).exists());
@@ -1078,7 +1151,7 @@ async fn a_delete_quarantines_the_file_and_is_never_done_twice() {
     );
 
     // Navidrome still points at the old file, which is gone: nothing more is done.
-    let again = executor.apply(request).await.expect("an outcome");
+    let again = executor.apply_app(request).await.expect("an outcome");
     assert_eq!(again.state, LibraryActionState::Unresolved);
 }
 
@@ -1091,7 +1164,7 @@ async fn a_dry_run_rehearses_and_is_not_consumed() {
     current.library_actions.dry_run = true;
     executor.settings.set(current);
 
-    let outcome = executor.apply(wrong_version()).await.expect("an outcome");
+    let outcome = executor.apply_app(wrong_version()).await.expect("an outcome");
 
     assert_eq!(outcome.state, LibraryActionState::Rehearsed);
     assert!(!outcome.consumed());
@@ -1099,7 +1172,7 @@ async fn a_dry_run_rehearses_and_is_not_consumed() {
         outcome
             .detail
             .unwrap_or_default()
-            .starts_with("Dry run: would replace (wrong version) ")
+            .starts_with("Rehearsal: would replace (wrong version) ")
     );
     assert!(f.queue.is_idle());
     assert!(f.journal.recent(10)[0].dry_run);
@@ -1120,7 +1193,7 @@ async fn a_journal_that_cannot_be_written_stops_the_action_before_the_file_moves
 
     let outcome = f
         .plain_executor()
-        .apply(wrong_version())
+        .apply_app(wrong_version())
         .await
         .expect("an outcome");
 
@@ -1132,4 +1205,220 @@ async fn a_journal_that_cannot_be_written_stops_the_action_before_the_file_moves
     assert!(Path::new(&f.original).exists());
     assert!(f.queue.is_idle());
     assert_eq!(f.action().state, LibraryActionState::Failed);
+}
+
+/// With Show who asked off, a replacement's download still carries the person it acts for.
+#[tokio::test]
+async fn a_replacement_download_carries_its_person_with_show_who_asked_off() {
+    let f = Fixture::new().await;
+    let executor = f.executor_with(true, None, None, |settings| {
+        settings.subsonic.record_requested_by = false;
+    });
+    let action = spawn_apply(
+        &executor,
+        LibraryActionRequest {
+            only_source: Some(DownloadSource::Soulseek),
+            ..better_quality()
+        },
+    );
+
+    let download = f.next_download().await;
+    assert_eq!(download.requested_by(), ["alice"]);
+    f.fail(&download, anyhow::anyhow!("no copy found"));
+    let _ = outcome_of(action).await;
+}
+
+/// A record is written under the request's journal name: nobody for `Shown(None)`, the name for
+/// `Shown(Some)`, and the person the request acts as for `Asker`.
+#[tokio::test]
+async fn a_replacements_record_is_written_under_its_journal_name() {
+    for (journal_name, recorded) in [
+        (JournalName::Shown(None), ""),
+        (JournalName::Shown(Some("alice".into())), "alice"),
+        (JournalName::Asker, "alice"),
+    ] {
+        let f = Fixture::new().await;
+        let action = spawn_apply(
+            &f.executor(true, None, None),
+            LibraryActionRequest {
+                only_source: Some(DownloadSource::Soulseek),
+                journal_name: journal_name.clone(),
+                ..better_quality()
+            },
+        );
+        let download = f.next_download().await;
+        let records = f.journal.recent(10);
+        assert_eq!(records.len(), 1, "{journal_name:?}");
+        assert_eq!(records[0].username, recorded, "{journal_name:?}");
+        f.fail(&download, anyhow::anyhow!("no copy found"));
+        let _ = outcome_of(action).await;
+    }
+}
+
+/// A person off the allowlist is named in the skip, unless the record keeps their name back.
+#[tokio::test]
+async fn a_person_off_the_allowlist_is_named_in_the_skip_unless_the_name_is_hidden() {
+    let f = Fixture::new().await;
+    let skipped = |journal_name: JournalName| LibraryActionRequest {
+        journal_name,
+        ..LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "carol")
+    };
+
+    let hidden = f
+        .plain_executor()
+        .apply_app(skipped(JournalName::Shown(None)))
+        .await
+        .expect("an outcome");
+    assert_eq!(hidden.state, LibraryActionState::Skipped);
+    assert_eq!(
+        hidden.detail.as_deref(),
+        Some(LibraryActionExecutor::ASKER_NOT_ALLOWED)
+    );
+
+    let named = f
+        .plain_executor()
+        .apply_app(skipped(JournalName::Asker))
+        .await
+        .expect("an outcome");
+    assert_eq!(named.state, LibraryActionState::Skipped);
+    assert_eq!(named.detail.as_deref(), Some("carol is not on the allowlist."));
+}
+
+/// A Wrong version that lands, with replaced originals kept or not; answers its executor.
+async fn replaced(f: &Fixture, keep_originals: bool) -> Arc<LibraryActionExecutor> {
+    let executor = f.executor(keep_originals, None, None);
+    let action = spawn_apply(&executor, wrong_version());
+    let download = f.next_download().await;
+    let placed = reveal(&download, &f.staged(&flac(), ".flac"))
+        .await
+        .expect("admitted");
+    f.finish(&download, &placed);
+    let outcome = outcome_of(action).await;
+    assert_eq!(outcome.state, LibraryActionState::Applied, "{:?}", outcome.detail);
+    executor
+}
+
+#[tokio::test]
+async fn a_kept_originals_note_says_which_file_took_its_place() {
+    let f = Fixture::new().await;
+    let executor = replaced(&f, true).await;
+
+    let trashed = f.quarantined();
+    assert_eq!(trashed.len(), 1);
+    let note = executor
+        .quarantine()
+        .read_note(&trashed[0])
+        .expect("read")
+        .expect("its note");
+    assert_eq!(
+        note.revealed_path.as_deref().map(get_full_path),
+        Some(get_full_path(&f.revealed()))
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_whose_bookkeeping_failed_still_notes_its_kept_original() {
+    let f = Fixture::new().await;
+    let executor = f.executor(true, None, None);
+    let action = spawn_apply(&executor, wrong_version());
+    let download = f.next_download().await;
+    reveal(&download, &f.staged(&flac(), ".flac"))
+        .await
+        .expect("admitted");
+    f.fail(
+        &download,
+        anyhow::Error::new(std::io::Error::other("the mappings could not be saved")),
+    );
+    let outcome = outcome_of(action).await;
+
+    assert_eq!(outcome.state, LibraryActionState::Applied);
+    let trashed = f.quarantined();
+    assert_eq!(trashed.len(), 1);
+    let note = executor
+        .quarantine()
+        .read_note(&trashed[0])
+        .expect("read")
+        .expect("its note");
+    assert_eq!(
+        note.revealed_path.as_deref().map(get_full_path),
+        Some(get_full_path(&f.revealed()))
+    );
+}
+
+#[tokio::test]
+async fn an_original_not_kept_is_deleted_with_no_note_write_tried() {
+    let kept = Fixture::new().await;
+    let with_original = replaced(&kept, true).await;
+    let dropped = Fixture::new().await;
+    let without_original = replaced(&dropped, false).await;
+
+    assert!(dropped.quarantined().is_empty());
+    assert_eq!(
+        without_original.quarantine().note_writes() + 1,
+        with_original.quarantine().note_writes(),
+        "only a kept original's note learns the file in its place"
+    );
+}
+
+/// T32: a replacement held again because its file's share is not mounted (its mount point an empty folder) deletes
+/// nothing and waits for the folder while the action still runs; once the share is back, the same source goes on with
+/// that file and the replacement lands from it.
+#[tokio::test]
+async fn a_replacement_held_for_its_folder_deletes_nothing_and_lands_once_the_share_is_back() {
+    let f = Fixture::new().await;
+    // The lane gives turns at once here, so only the folder can hold the replacement.
+    f.queue
+        .use_turns(Arc::new(|wake: Box<dyn FnOnce() + Send>| wake()));
+    let action = spawn_apply(&f.plain_executor(), wrong_version());
+    let download = f.next_download().await;
+    let music = f.root.join("share");
+    let folder = music
+        .join(INCOMING_FOLDER_NAME)
+        .join("held")
+        .join("Track_soulseek_teardrop");
+    std::fs::create_dir_all(&folder).expect("a hold folder");
+    let name = "0123456789abcdef0123456789abcdef-teardrop.flac";
+    let held = slash_root(&folder.join(name));
+    std::fs::write(&held, flac()).expect("written");
+    let away = music.with_extension("away");
+    std::fs::rename(&music, &away).expect("the share goes");
+    std::fs::create_dir_all(&music).expect("its empty mount point");
+
+    f.fail(
+        &download,
+        anyhow::Error::new(crate::services::common::AcquisitionHeld {
+            waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::SoundUnread,
+            line: "Waiting for the download folder to come back".into(),
+            files: vec![held.clone()],
+            lidarr: Vec::new(),
+            users: Vec::new(),
+        }),
+    );
+    until(|| {
+        crate::services::common::folder_token::shared()
+            .parked()
+            .iter()
+            .any(|key| key.starts_with("told:"))
+    })
+    .await;
+    assert!(!action.is_finished(), "the action waits for the folder");
+    assert!(
+        away.join(INCOMING_FOLDER_NAME)
+            .join("held")
+            .join("Track_soulseek_teardrop")
+            .join(name)
+            .is_file(),
+        "nothing was deleted"
+    );
+
+    std::fs::remove_dir_all(&music).expect("the empty mount point goes");
+    std::fs::rename(&away, &music).expect("the share is back");
+    let again = f.next_download().await;
+    assert_eq!(again.place().held_files, std::slice::from_ref(&held));
+    assert!(again.replacement.is_some(), "still the same replacement");
+    let landed = reveal(&again, &held).await.expect("admitted");
+    f.finish(&again, &landed);
+    let outcome = outcome_of(action).await;
+    assert_eq!(outcome.state, LibraryActionState::Applied);
+    assert!(Path::new(&f.revealed()).exists());
 }
