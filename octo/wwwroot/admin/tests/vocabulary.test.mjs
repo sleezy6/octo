@@ -179,8 +179,9 @@ test('the page-only stream-source value is Soulseek, in the page and in the scri
   assert.ok(!/'Lossless'/.test(sources['admin.js']), 'admin.js still names the value Lossless');
   assert.match(indexHtml, /<option value="Soulseek">/);
   assert.equal([...indexHtml.matchAll(/data-stream-source="Soulseek"/g)].length === 1, true);
-  assert.match(sources['admin.js'], /waitForLossless \? 'Soulseek' : 'YouTube'/);
-  assert.match(sources['admin.js'], /wait\.checked \? 'Soulseek' : 'YouTube'/);
+  // This fork: a third arm, Deezer, between waiting for FLAC and YouTube.
+  assert.match(sources['admin.js'], /waitForLossless \? 'Soulseek' : fromDeezer \? 'Deezer' : 'YouTube'/);
+  assert.match(sources['admin.js'], /wait\.checked \? 'Soulseek' : stream\?\.value === 'Deezer' \? 'Deezer' : 'YouTube'/);
   assert.match(sources['admin.js'], /event\.target\.value === 'Soulseek'/);
 });
 

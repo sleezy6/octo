@@ -90,30 +90,32 @@ function world({ settings = null, status = null, albumOn = false } = {}) {
   return { api, list, hiddenInput, help, warning, classes, detail, requested, holds, calls };
 }
 
+// This fork: a Deezer row, which a list that lacks it always ends with, off.
 test('four rows keep the order sent, an unknown source stays in place, a missing known one goes last and off', () => {
   const { api } = world();
   const sources = list => list.map(step => step.Source);
 
   const all = api.normalizeHeartSourceSteps(rows(['YouTube', true, false], ['Mornye', false, false], ['Soulseek', true, true], ['Lidarr', false, false]));
-  assert.deepEqual(sources(all), ['YouTube', 'Mornye', 'Soulseek', 'Lidarr']);
+  assert.deepEqual(sources(all), ['YouTube', 'Mornye', 'Soulseek', 'Lidarr', 'Deezer']);
   assert.ok(all.every(step => !('unknown' in step)));
 
   const legacy = api.normalizeHeartSourceSteps(rows(['Soulseek', true, true], ['YouTube', false, false], ['Lidarr', false, false]));
-  assert.deepEqual(sources(legacy), ['Soulseek', 'YouTube', 'Lidarr', 'Mornye']);
-  assert.deepEqual(legacy.at(-1), { Source: 'Mornye', SongEnabled: false, AlbumEnabled: false });
+  assert.deepEqual(sources(legacy), ['Soulseek', 'YouTube', 'Lidarr', 'Mornye', 'Deezer']);
+  assert.deepEqual(legacy.at(-2), { Source: 'Mornye', SongEnabled: false, AlbumEnabled: false });
+  assert.deepEqual(legacy.at(-1), { Source: 'Deezer', SongEnabled: false, AlbumEnabled: false });
 
   const odd = api.normalizeHeartSourceSteps([
     ...rows(['Soulseek', true, true]),
     { Source: 'Napster', Enabled: true },
     ...rows(['Soulseek', false, false], ['YouTube', true, true]),
   ]);
-  assert.deepEqual(sources(odd), ['Soulseek', 'Napster', 'YouTube', 'Mornye', 'Lidarr']);
+  assert.deepEqual(sources(odd), ['Soulseek', 'Napster', 'YouTube', 'Mornye', 'Lidarr', 'Deezer']);
   assert.deepEqual(odd[1], { Source: 'Napster', SongEnabled: true, AlbumEnabled: true, unknown: true });
   assert.equal(odd[0].SongEnabled, true, 'the first row for a source wins');
 
   assert.equal(api.normalizeHeartSourceSteps([{ Source: '__proto__', SongEnabled: true }])[0].unknown, true);
-  assert.deepEqual(sources(api.normalizeHeartSourceSteps('x')), ['Soulseek', 'Mornye', 'YouTube', 'Lidarr']);
-  assert.deepEqual(sources(api.normalizeHeartSourceSteps(undefined)), ['Soulseek', 'Mornye', 'YouTube', 'Lidarr']);
+  assert.deepEqual(sources(api.normalizeHeartSourceSteps('x')), ['Soulseek', 'Mornye', 'YouTube', 'Lidarr', 'Deezer']);
+  assert.deepEqual(sources(api.normalizeHeartSourceSteps(undefined)), ['Soulseek', 'Mornye', 'YouTube', 'Lidarr', 'Deezer']);
 });
 
 test('the list shows four rows in order, Mornye with its own mark, no ", with Mornye" and no tooltip', () => {
@@ -132,7 +134,7 @@ test('the list shows four rows in order, Mornye with its own mark, no ", with Mo
   assert.ok(out.includes('Whole albums, through your Lidarr. A song heart brings its album.'));
   assert.match(out, /class="source-priority-row is-disabled"\s+data-source="Mornye"/);
   assert.doesNotMatch(out, /class="source-priority-row"\s+data-source="Mornye"/);
-  assert.deepEqual(JSON.parse(hiddenInput.value).map(step => step.Source), ['Soulseek', 'Mornye', 'YouTube', 'Lidarr']);
+  assert.deepEqual(JSON.parse(hiddenInput.value).map(step => step.Source), ['Soulseek', 'Mornye', 'YouTube', 'Lidarr', 'Deezer']);
   assert.deepEqual(calls, ['syncDependents'], 'the render ends with one dependents sync');
 });
 
@@ -146,7 +148,7 @@ test('an unknown source draws escaped, holds its two switches, and still saves a
   assert.equal(holds.length, 2);
   assert.ok(holds.every(([, held, note]) => held === true && note === UNKNOWN_NOTE));
   const saved = JSON.parse(hiddenInput.value);
-  assert.equal(saved.length, 5);
+  assert.equal(saved.length, 6, "the four sent, Mornye and this fork's Deezer");
   assert.deepEqual(saved[1], { Source: '<b>x</b>', SongEnabled: true, AlbumEnabled: false });
   assert.ok(saved.every(step => !('unknown' in step)));
 
@@ -223,7 +225,7 @@ test('the downloads page says Source order, Download sources, the helper address
   for (const words of [
     'Source order', 'Download sources', 'Where a heart finds a copy to keep.', 'YouTube helper address',
     'The yt-dlp helper that finds, streams and downloads YouTube songs. The default works in Octo\'s docker-compose.',
-    'Songs you don\'t own play from', 'YouTube starts at once. A FLAC download plays once it lands.',
+    'Songs you don\'t own play from', 'YouTube and Deezer start at once. A FLAC download plays once it lands.',
     'Wait for the FLAC', 'After this, the song plays from YouTube while the download carries on. 0 waits as long as it takes.',
     'Downloads each song you play that is not in your library yet, radio included, from your first download source.',
     'Where a heart gets its song, and how songs you don\'t own play. To follow a heart, open',

@@ -487,6 +487,6 @@ test('the radio rows and the keep-what-is-played row wait on their switches in t
   Object.entries(waits).forEach(([row, parent]) => {
     assert.equal(doc.getElementById(row).getAttribute('data-depends-on'), parent, row);
   });
-  assert.equal(doc.getElementById('download-on-play-after-row').getAttribute('data-stream-source'), 'YouTube', 'the source hide still composes with the hold');
+  assert.equal(doc.getElementById('download-on-play-after-row').getAttribute('data-stream-source'), 'YouTube Deezer', 'the source hide still composes with the hold (this fork: Deezer plays right away too)');
   assert.equal(source.includes("classList.toggle('is-disabled', !enabled)"), false, 'no code dims these rows any more');
 });

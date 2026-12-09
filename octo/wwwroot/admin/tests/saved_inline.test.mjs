@@ -430,13 +430,17 @@ test('(i) Undo of "when a song is missing" shows the saved mode\'s sections and 
   const form = w.el('f-playback-source').closest('form');
   const options = Array.from(w.el('f-playback-source').options).map(option => option.value);
   const youtube = 'YouTube';
-  const other = options.find(value => value !== youtube);
+  // This fork lists Deezer between them: the other mode here is waiting for a FLAC download.
+  const other = 'Soulseek';
+  assert.ok(options.includes(other));
   w.context.buildSegments();
   const seg = form.querySelector('.seg');
   const buttons = Array.from(seg.querySelectorAll('button'));
   buttons.forEach((button, index) => { button.offsetLeft = 4 + index * 100; button.offsetWidth = 96; });
   const thumb = seg.querySelector('.seg-thumb');
+  // A row names every source it shows for ("YouTube Deezer" in this fork); each shown row's sources.
   const shown = () => Array.from(form.querySelectorAll('[data-stream-source]')).filter(row => !row.hidden).map(row => row.getAttribute('data-stream-source'));
+  const allFor = source => shown().length > 0 && shown().every(sources => sources.split(' ').includes(source));
 
   w.context.ensureSaveBar(form);
   w.context.syncPlaybackSourceControl();
@@ -444,7 +448,7 @@ test('(i) Undo of "when a song is missing" shows the saved mode\'s sections and 
   w.context.syncSegments(false);
   w.context.markClean(form);
   assert.equal(w.el('f-playback-source').value, youtube);
-  assert.deepEqual([...new Set(shown())], [youtube]);
+  assert.ok(allFor(youtube), shown().join(', '));
   assert.equal(thumb.style.left, '4px');
 
   buttons.find(button => button.getAttribute('data-value') === other).click();
@@ -452,11 +456,12 @@ test('(i) Undo of "when a song is missing" shows the saved mode\'s sections and 
   w.context.updateStreamSettings();
   w.context.syncSegments(false);
   assert.deepEqual([...new Set(shown())], [other], 'the other mode\'s sections show while it is chosen');
-  assert.equal(thumb.style.left, '104px');
+  const otherAt = buttons.findIndex(button => button.getAttribute('data-value') === other);
+  assert.equal(thumb.style.left, `${4 + otherAt * 100}px`);
 
   w.context.revertForm(form);
   assert.equal(w.el('f-playback-source').value, youtube, 'the choice is the saved one');
-  assert.deepEqual([...new Set(shown())], [youtube], 'and so are the sections');
+  assert.ok(allFor(youtube), 'and so are the sections');
   assert.equal(thumb.style.left, '4px', 'the thumb moved back under the saved choice');
   assert.equal(form.classList.contains('unsaved'), false);
 });

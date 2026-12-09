@@ -27,6 +27,8 @@ const GETTING_SONGS = [
   { tab: 'downloads', icon: '#i-heart', label: 'Streams & hearts' },
   { tab: 'checks', icon: '#i-seal-check', label: 'Download checks' },
   { tab: 'soulseek', icon: '#b-slskd', label: 'Soulseek' },
+  // This fork's Deezer page.
+  { tab: 'deezer', icon: '#b-deezer', label: 'Deezer' },
   { tab: 'spotiflac', icon: '#i-plugs-connected', label: 'Mornye (SpotiFLAC)' },
   { tab: 'lidarr', icon: '#b-lidarr', label: 'Lidarr' },
   { tab: 'imports', icon: '#i-file-arrow-up', label: 'Import playlists' },

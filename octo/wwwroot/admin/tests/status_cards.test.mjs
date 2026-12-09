@@ -27,8 +27,9 @@ const mornyeBlock = slice('const MORNYE_OFF_PROBE =', '// Whether the Notificati
 const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-const SERVICES = ['octo', 'navidrome', 'slskd', 'mornye', 'lidarr', 'ytDlpShim', 'sonic', 'lastfm', 'catalog'];
-const TITLES = { octo: 'Octo', navidrome: 'Music server', slskd: 'Soulseek', mornye: 'Mornye', lidarr: 'Lidarr', ytDlpShim: 'YouTube downloader', sonic: 'Sound analysis', lastfm: 'Last.fm', catalog: 'Music catalog' };
+// This fork: a Deezer card, after Lidarr.
+const SERVICES = ['octo', 'navidrome', 'slskd', 'mornye', 'lidarr', 'deezer', 'ytDlpShim', 'sonic', 'lastfm', 'catalog'];
+const TITLES = { octo: 'Octo', navidrome: 'Music server', slskd: 'Soulseek', mornye: 'Mornye', lidarr: 'Lidarr', deezer: 'Deezer', ytDlpShim: 'YouTube downloader', sonic: 'Sound analysis', lastfm: 'Last.fm', catalog: 'Music catalog' };
 
 function makeCard(svc) {
   const parts = {
@@ -222,7 +223,7 @@ test('Octo was updated: the first read sets the version, a later different one s
   assert.match(html, /id="octo-updated-reload">Reload<\/button>/);
 });
 
-test('the page has the nine cards with their titles and feet, and no Optional foot or old button', () => {
+test('the page has the ten cards with their titles and feet, and no Optional foot or old button', () => {
   const grid = html.slice(html.indexOf('id="status-grid"'), html.indexOf('class="status-meta"'));
   for (const svc of SERVICES) {
     const card = grid.slice(grid.indexOf(`data-svc="${svc}"`));
@@ -230,7 +231,7 @@ test('the page has the nine cards with their titles and feet, and no Optional fo
     assert.match(card.slice(0, card.indexOf('</article>')), /class="status-card-actions"><span class="status-card-state visually-hidden">Checking<\/span><button type="button" class="btn btn-sm status-card-action" hidden><\/button><\/div>/, svc);
   }
   const feet = [...grid.matchAll(/status-card-foot">([^<]*)</g)].map(m => m[1]);
-  assert.deepEqual(feet, ['This server', 'Your music library', 'slskd, downloads on heart', "Songs Soulseek doesn't have", 'Whole albums', 'yt-dlp shim, songs from YouTube', 'octo-sonic, sounds alike and transitions', 'Radio and scrobbling', 'Albums, artists and song details']);
+  assert.deepEqual(feet, ['This server', 'Your music library', 'slskd, downloads on heart', "Songs Soulseek doesn't have", 'Whole albums', 'Songs from Deezer, your own account', 'yt-dlp shim, songs from YouTube', 'octo-sonic, sounds alike and transitions', 'Radio and scrobbling', 'Albums, artists and song details']);
   assert.ok(!html.includes('data-status-action'));
   assert.ok(!admin.includes('data-status-action'));
 });

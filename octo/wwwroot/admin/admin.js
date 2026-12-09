@@ -6937,9 +6937,14 @@ document.getElementById('radio-artist-bans')?.addEventListener('click', async ev
   button.disabled = true;
   try {
     const response = await api(`/api/admin/lastfm/radio/artist-ban?user=${encodeURIComponent(user)}&artist=${encodeURIComponent(artist)}`, { method: 'DELETE' });
-    const data = await response.json(); if (!response.ok) throw new Error(data.error || data.title || `HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, `Octo could not lift the ban on ${artist}. Try again.`);
+    const data = await response.json();
     toast(`${artist} can play on ${user}'s radio again.`); renderArtistBans(data.bannedArtists || [], user);
-  } catch (error) { toast(`Could not lift the ban: ${error.message}`, 'error'); button.disabled = false; }
+  } catch (error) {
+    const words = failureWords(error, `Octo could not lift the ban on ${artist}. Try again.`);
+    if (words) toast(words, 'error');
+    button.disabled = false;
+  }
 });
 document.getElementById('radio-user')?.addEventListener('change', loadRadioStatus);
 document.getElementById('radio-reset')?.addEventListener('click', async event => {
@@ -14522,7 +14527,7 @@ async function loadDeezerCache() {
   if (!out) return;
   try {
     const response = await api('/api/admin/deezer/cache', { cache: 'no-store' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, "Octo could not read the Deezer cache. Reload the page to try again.");
     const cache = await response.json();
     const songs = `${cache.songs.toLocaleString()} song${cache.songs === 1 ? '' : 's'}`;
     const filling = cache.filling ? `, ${cache.filling} downloading now` : '';
@@ -14533,7 +14538,7 @@ async function loadDeezerCache() {
         : 'Off.';
     if (clear) clear.disabled = cache.songs === 0;
   } catch (error) {
-    out.textContent = `Could not read the cache: ${error.message}`;
+    out.textContent = failureWords(error, "Octo could not read the Deezer cache. Reload the page to try again.");
   }
 }
 document.getElementById('deezer-cache-clear')?.addEventListener('click', async event => {
@@ -14543,10 +14548,13 @@ document.getElementById('deezer-cache-clear')?.addEventListener('click', async e
   button.disabled = true;
   try {
     const response = await api('/api/admin/deezer/cache', { method: 'DELETE' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not empty the Deezer cache. Try again.');
     const data = await response.json();
     toast(`Removed ${data.removed.toLocaleString()} cached song${data.removed === 1 ? '' : 's'}.`);
-  } catch (error) { toast(`Could not empty the cache: ${error.message}`, 'error'); }
+  } catch (error) {
+    const words = failureWords(error, 'Octo could not empty the Deezer cache. Try again.');
+    if (words) toast(words, 'error');
+  }
   await loadDeezerCache();
 });
 // ────────────────────────────────────────────────────────────────
@@ -14591,10 +14599,10 @@ async function loadDeezerRequests() {
   if (!summary) return;
   try {
     const response = await api('/api/admin/deezer/requests', { cache: 'no-store' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not read the Deezer counts. Press Refresh to try again.');
     renderDeezerRequests(await response.json());
   } catch (error) {
-    summary.textContent = `Could not read the counts: ${error.message}`;
+    summary.textContent = failureWords(error, 'Octo could not read the Deezer counts. Press Refresh to try again.');
   }
 }
 document.getElementById('deezer-requests-refresh')?.addEventListener('click', loadDeezerRequests);
@@ -14621,7 +14629,7 @@ async function loadDeezerAccount(fresh = false) {
   if (!out) return;
   try {
     const response = await api(`/api/admin/deezer/account${fresh ? '?fresh=true' : ''}`, { cache: 'no-store' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw await failure(response, 'Octo could not check the Deezer account. Try again in a moment.');
     const data = await response.json();
     if (!data.configured) {
       out.textContent = 'No ARL is saved yet.';
@@ -14636,7 +14644,7 @@ async function loadDeezerAccount(fresh = false) {
       notes.innerHTML = (data.notes || []).map(note => escapeHtml(note)).join('<br>');
     }
   } catch (error) {
-    out.textContent = `Could not check the account: ${error.message}`;
+    out.textContent = failureWords(error, 'Octo could not check the Deezer account. Try again in a moment.');
   }
 }
 document.getElementById('deezer-account-check')?.addEventListener('click', async event => {
@@ -14731,10 +14739,14 @@ document.getElementById('art-look-again')?.addEventListener('click', async event
   button.disabled = true;
   try {
     const response = await api('/api/admin/animated-art/look-again', { method: 'POST' });
+    if (!response.ok) throw await failure(response, 'Octo could not start looking again for animated art. Try again.');
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
     toast(`Looking again at ${Number(data.forgotten).toLocaleString()} album${data.forgotten === 1 ? '' : 's'}.`);
-  } catch (error) { toast(`Could not start: ${error.message}`, 'error'); button.disabled = false; }
+  } catch (error) {
+    const words = failureWords(error, 'Octo could not start looking again for animated art. Try again.');
+    if (words) toast(words, 'error');
+    button.disabled = false;
+  }
   setTimeout(loadAnimatedArt, 800);
 });
 document.getElementById('art-more')?.addEventListener('click', () => loadArtWall(false));

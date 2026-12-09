@@ -401,7 +401,8 @@
               <span class="status-dot pending"></span>
             </div>
             <div class="status-card-body">Checking…</div>
-            <div class="status-card-foot">Optional, your own account</div>
+            <div class="status-card-actions"><span class="status-card-state visually-hidden">Checking</span><button type="button" class="btn btn-sm status-card-action" hidden></button></div>
+            <div class="status-card-foot">Songs from Deezer, your own account</div>
           </article>
           <article class="status-card" data-svc="ytDlpShim">
             <div class="status-card-head">
@@ -1389,6 +1390,7 @@
               <div class="set-info"><div class="set-info-t">Deezer</div><div class="set-info-d">Deezer's mix for the song, the list behind the radio button in Deezer's own player, or its radio for the artist when Deezer does not have the song. Needs no Deezer account.</div><div class="set-info-more">Every song it suggests is one Deezer has, so it plays when songs you don't own play from Deezer. Deezer receives the song's id in its catalog, as its own player sends it.</div></div>
               <label class="switch"><input type="checkbox" name="RadioSources.Deezer" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
+            <div class="set-row">
               <div class="set-info"><div class="set-info-t">ListenBrainz</div><div class="set-info-d">Songs people play alongside it, from ListenBrainz's open listening data. With the main ListenBrainz token (on the ListenBrainz page) it also fills artist and genre stations.</div></div>
               <label class="switch"><input type="checkbox" id="f-radio-lb" name="RadioSources.ListenBrainz" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -1405,9 +1407,9 @@
               <label class="switch"><input type="checkbox" name="RadioSources.SoundsAlike" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Sounds alike from</div><div class="set-info-d"><strong>octo-sonic</strong> uses Octo's own analysis of your songs. <strong>Navidrome</strong> asks Navidrome's similar songs instead, which a plugin such as AudioMuse-AI can answer; songs are still read for their transition profiles. Either way, only library songs.</div></div>
+              <div class="set-info"><div class="set-info-t">Sounds alike from</div><div class="set-info-d"><strong>Octo</strong> uses its own analysis of your songs. <strong>Navidrome</strong> asks Navidrome's similar songs instead, which a plugin such as AudioMuse-AI can answer; songs are still read for their transition profiles. Either way, only library songs.</div></div>
               <select class="set-input" name="RadioSources.SoundsAlikeFrom">
-                <option value="octo-sonic">octo-sonic</option>
+                <option value="octo-sonic">Octo</option>
                 <option value="navidrome">Navidrome</option>
               </select>
             </div>
@@ -3569,8 +3571,8 @@
             </div>
             <div class="set-row stack">
               <div class="set-info">
-                <label class="set-info-t" for="f-deezer-arl-fallback">Fallback ARL <span class="set-opt">optional</span></label>
-                <div class="set-info-d">A second account, tried when the first cannot be given a song: another country's catalog, say.</div>
+                <label class="set-info-t" for="f-deezer-arl-fallback">Fallback ARL</label>
+                <div class="set-info-d">A second account, tried when the first cannot be given a song: another country's catalog, say. Leave it empty for none.</div>
               </div>
               <input class="set-input" id="f-deezer-arl-fallback" name="Deezer.ArlFallback" type="password" autocomplete="new-password" />
             </div>
@@ -3641,8 +3643,8 @@
             </div>
             <div class="set-row stack">
               <div class="set-info">
-                <label class="set-info-t" for="f-deezer-cache-days">Keep for <span class="set-opt">days since last played</span></label>
-                <div class="set-info-d">0 keeps songs until the size limit removes them.</div>
+                <label class="set-info-t" for="f-deezer-cache-days">Keep for <span class="set-opt">days</span></label>
+                <div class="set-info-d">Counted from a song's last play. 0 keeps songs until the size limit removes them.</div>
               </div>
               <input class="set-input" id="f-deezer-cache-days" name="Deezer.CacheRetentionDays" type="number" min="0" step="1" data-number="true" />
             </div>
