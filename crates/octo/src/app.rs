@@ -216,6 +216,8 @@ impl Deref for AppState {
 pub struct AppInner {
     /// The live settings: every section typed, and the raw configuration by key.
     pub settings: Arc<SettingsStore>,
+    /// This fork: AudioMuse-AI's Smart Fade plans for the Octo apps (getTransitionPlan).
+    pub audio_muse: Arc<crate::services::audio_muse::AudioMuseFades>,
     /// `RestartTracker`, snapshotted when the state is built, before anything can change a
     /// setting, so it holds the values this process actually started with.
     pub restart_tracker: Arc<RestartTracker>,
@@ -4587,6 +4589,7 @@ impl AppState {
         let inner = AppInner {
             settings_writer,
             restart_tracker: Arc::new(restart_tracker),
+            audio_muse: Arc::new(crate::services::audio_muse::AudioMuseFades::new(settings.clone())),
             settings,
             workers,
             album_rule,
@@ -5169,6 +5172,7 @@ impl AppState {
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
         let inner = AppInner {
             restart_tracker,
+            audio_muse: Arc::new(crate::services::audio_muse::AudioMuseFades::new(settings.clone())),
             settings,
             settings_writer,
             workers: Arc::new(WorkerSupervisor::new()),

@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod apple;
+pub mod audio_muse;
 pub mod charts;
 pub mod common;
 pub mod cover_art;

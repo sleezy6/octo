@@ -262,3 +262,116 @@ async fn with_sounds_alike_off_the_extension_is_listed_and_profiles_are_served()
     let answer = ask(&off, &format!("getTransitionProfile?{ALICE}&id=nd-1")).await;
     assert_eq!(answer["transitionProfile"]["ready"], true);
 }
+
+// ---- getTransitionPlan and octoTransitionPlans (this fork: AudioMuse-AI's smart fades) ----
+
+/// AudioMuse-AI answering both calls for any pair: its points, then this plan.
+async fn audio_muse(plan: Value) -> MockServer {
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::path;
+    let server = MockServer::start().await;
+    Mock::given(path("/api/recording_search/smart_fade"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "count": 2,
+            "results": [
+                {"item_id": "nd-1", "fade_in_seconds": 0.0, "fade_out_seconds": 201.5, "duration_seconds": 240.0},
+                {"item_id": "nd-2", "fade_in_seconds": 12.25, "fade_out_seconds": 180.0, "duration_seconds": 200.0}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/recording_search/transition"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(plan))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn a_plan() -> Value {
+    json!({
+        // Whole numbers as Octo's JSON writes them (6, not 6.0), so the answer compares as sent.
+        "type": "crossfade", "start": 201.5, "duration": 6, "middle": 3, "step": 0.5,
+        "from": {"gain": 0.9, "speed": [1, 1], "volume": [1, 0]},
+        "to": {"gain": 1.1, "speed": [1, 1], "volume": [0, 1], "start": 12.25, "continue_from": 18.25}
+    })
+}
+
+fn use_audio_muse(h: &Harness, server: &MockServer, fades: bool) {
+    let mut settings = (*h.state.settings.current()).clone();
+    settings.audio_muse = octo_core::settings::AudioMuseSettings {
+        url: server.uri(),
+        api_token: "token".into(),
+        fades,
+    };
+    h.state.settings.set(settings);
+}
+
+#[tokio::test]
+async fn a_plan_is_pending_first_then_comes_whole_from_audio_muse() {
+    let h = harness(true).await;
+    let server = audio_muse(a_plan()).await;
+    use_audio_muse(&h, &server, true);
+    let query = format!("getTransitionPlan?{ALICE}&from=nd-1&to=nd-2");
+
+    let first = ask(&h, &query).await;
+    assert_eq!(first["status"], "ok");
+    assert_eq!(
+        first["transitionPlan"],
+        json!({"from": "nd-1", "to": "nd-2", "ready": false, "pending": true})
+    );
+    let mut answer = first;
+    for _ in 0..200 {
+        answer = ask(&h, &query).await;
+        if answer["transitionPlan"]["ready"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        answer["transitionPlan"],
+        json!({"from": "nd-1", "to": "nd-2", "ready": true, "source": "audiomuse", "plan": a_plan()})
+    );
+}
+
+#[tokio::test]
+async fn a_song_from_outside_the_library_or_fades_off_get_no_plan() {
+    let h = harness(true).await;
+    let server = audio_muse(a_plan()).await;
+    use_audio_muse(&h, &server, true);
+    let outside = ask(&h, &format!("getTransitionPlan?{ALICE}&from=nd-1&to=Yt9aZ")).await;
+    assert_eq!(outside["transitionPlan"]["ready"], false);
+    assert_eq!(outside["transitionPlan"]["pending"], false);
+
+    use_audio_muse(&h, &server, false);
+    let off = ask(&h, &format!("getTransitionPlan?{ALICE}&from=nd-1&to=nd-2")).await;
+    assert_eq!(off["transitionPlan"]["pending"], false);
+    assert!(
+        server.received_requests().await.unwrap_or_default().is_empty(),
+        "AudioMuse-AI is never asked"
+    );
+
+    let refused = ask(&h, &format!("getTransitionPlan?{WRONG}&from=nd-1&to=nd-2")).await;
+    assert_eq!(refused["error"]["code"], 40);
+    let missing = ask(&h, &format!("getTransitionPlan?{ALICE}&from=nd-1")).await;
+    assert_eq!(missing["error"]["code"], 10);
+}
+
+#[tokio::test]
+async fn the_plans_extension_is_listed_while_fades_are_set_up() {
+    let h = harness(true).await;
+    let query = format!("getOpenSubsonicExtensions?{ALICE}&f=json");
+    assert!(!extensions(&ask(&h, &query).await).contains(&"octoTransitionPlans".to_string()));
+    let server = audio_muse(a_plan()).await;
+    use_audio_muse(&h, &server, true);
+    let listed = ask(&h, &query).await;
+    let entry = listed["openSubsonicExtensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "octoTransitionPlans")
+        .cloned();
+    assert_eq!(
+        entry,
+        Some(json!({ "name": "octoTransitionPlans", "versions": [1] }))
+    );
+}

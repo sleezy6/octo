@@ -3,6 +3,9 @@
 //! hands out what octo-sonic made beforehand. A song from outside the library is answered only
 //! while its profile was read from the file its play gets now; when that file is another, or
 //! changed since, it is queued to be read again.
+//!
+//! getTransitionPlan (octoTransitionPlans, this fork): AudioMuse-AI's Smart Fade plan for one
+//! library song mixing into the next, while its fades are set up ([`crate::services::audio_muse`]).
 
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
@@ -13,6 +16,7 @@ use super::stream_versions::kept_file;
 use crate::app::AppState;
 use crate::http::error::AppResult;
 use crate::http::routes::RouteSet;
+use crate::services::audio_muse::PlanLookup;
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::family::{FamilyCaller, family_caller};
 use crate::services::prefetch::{AheadSidecar, sidecar_path};
@@ -20,10 +24,49 @@ use crate::services::sonic::{SonicFile, TransitionEntry, TransitionLookup};
 use crate::services::you_tube::stream_versions::copy_is_another_version;
 
 pub fn routes() -> RouteSet {
-    RouteSet::new().subsonic(
-        "getTransitionProfile",
-        get(get_transition_profile).post(get_transition_profile),
-    )
+    RouteSet::new()
+        .subsonic(
+            "getTransitionProfile",
+            get(get_transition_profile).post(get_transition_profile),
+        )
+        .subsonic(
+            "getTransitionPlan",
+            get(get_transition_plan).post(get_transition_plan),
+        )
+}
+
+/// The plan for library song `from` mixing into library song `to`: AudioMuse-AI's, once it has
+/// made one. The first ask for a pair starts the work and answers `pending`; a song from outside
+/// the library, or fades that are off, answer no plan. Always JSON; the caller must be signed in.
+pub async fn get_transition_plan(State(state): State<AppState>, req: Request) -> AppResult {
+    let call = match SubsonicCall::read(&state, req).await {
+        Ok(call) => call,
+        Err(response) => return Ok(response),
+    };
+    if let Some(refused) = refuse_unless_signed_in(&state, &call, "json").await? {
+        return Ok(refused);
+    }
+    let from = call.param_opt("from").unwrap_or("").trim().to_string();
+    let to = call.param_opt("to").unwrap_or("").trim().to_string();
+    if from.is_empty() || to.is_empty() {
+        return Ok(state
+            .subsonic_response_builder
+            .create_error("json", 10, "Required parameter is missing: from and to")
+            .into_response());
+    }
+    let in_library = |id: &str| !state.local_library.parse_song_id(id).0;
+    let found = if in_library(&from) && in_library(&to) {
+        state.audio_muse.plan(&from, &to)
+    } else {
+        PlanLookup::None
+    };
+    let builder = &state.subsonic_response_builder;
+    Ok(match found {
+        PlanLookup::Ready(plan) => builder.create_transition_plan_response(&from, &to, Some(&plan), false),
+        PlanLookup::Pending => builder.create_transition_plan_response(&from, &to, None, true),
+        PlanLookup::None => builder.create_transition_plan_response(&from, &to, None, false),
+    }
+    .into_response())
 }
 
 /// Whether the extension is listed: once octo-sonic has said it makes profiles, which it does

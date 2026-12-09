@@ -143,6 +143,7 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("getPlace", Read),
     ("getAnimatedArt", Read),
     ("getTopChart", Read),
+    ("getTransitionPlan", Read),
     ("getTransitionProfile", Read),
     ("getUpgrades", Read),
     ("importAction", LibraryWrite),

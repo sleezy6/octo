@@ -92,6 +92,10 @@ fn missing_from(document: &Value) -> Vec<String> {
         if section == "Prefetch" && document.get("Prefetch").is_none() {
             continue;
         }
+        // And this fork's AudioMuse-AI fades (effective_document_keeps_audio_muse).
+        if section == "AudioMuse" && document.get("AudioMuse").is_none() {
+            continue;
+        }
         // And Listening, once changed from its defaults or saved.
         if section == "Listening" && document.get("Listening").is_none() {
             continue;
@@ -108,6 +112,34 @@ fn missing_from(document: &Value) -> Vec<String> {
         }
     }
     missing
+}
+
+/// This fork's AudioMuse-AI fades: off and unsaved, neither document lists them; once set, both
+/// list every property, the token masked.
+#[tokio::test]
+async fn effective_document_keeps_audio_muse() {
+    let (_, off) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        assert!(get(&off, path).await.json().get("AudioMuse").is_none(), "{path}");
+    }
+    let mut settings = factory_settings();
+    settings.audio_muse = octo_core::settings::AudioMuseSettings {
+        url: "http://audiomuse:8000".into(),
+        api_token: "s3cret".into(),
+        fades: true,
+    };
+    let on = app(AppState::for_tests(settings));
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&on, path).await.json();
+        assert_eq!(document["AudioMuse"]["Fades"], Value::Bool(true), "{path}");
+        assert_eq!(document["AudioMuse"]["Url"], "http://audiomuse:8000", "{path}");
+        assert_eq!(
+            document["AudioMuse"]["ApiToken"],
+            super::plumbing::SECRET_PLACEHOLDER,
+            "{path}"
+        );
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
 }
 
 #[tokio::test]

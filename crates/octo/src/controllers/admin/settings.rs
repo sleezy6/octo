@@ -14,9 +14,9 @@ use octo_core::common::dotnet::{is_blank, ordinal_ignore_case_key, utf16_len};
 use octo_core::common::layout::Layout;
 use octo_core::json::dom::Node;
 use octo_core::settings::{
-    AnimatedArtMode, FamilySettings, FolderStructure, GenreMatchMode, JsonObject, LastFmUserSession,
-    LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo, PrefetchScope, PrefetchSettings,
-    SettingsWriteError, SpotiflacSettings, SubsonicSettings,
+    AnimatedArtMode, AudioMuseSettings, FamilySettings, FolderStructure, GenreMatchMode, JsonObject,
+    LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo, PrefetchScope,
+    PrefetchSettings, SettingsWriteError, SpotiflacSettings, SubsonicSettings,
 };
 use std::collections::HashSet;
 use tracing::{error, info, warn};
@@ -749,6 +749,20 @@ pub fn render(
         doc.insert(
             "Spotiflac".into(),
             spotiflac_section(spotiflac, current.asian_scripts_first_effective()),
+        );
+    }
+    // This fork: AudioMuse-AI's fades are off by default, and listed the same way.
+    let audio_muse = &current.audio_muse;
+    if *audio_muse != AudioMuseSettings::default()
+        || file.keys().any(|key| key.eq_ignore_ascii_case("AudioMuse"))
+    {
+        doc.insert(
+            "AudioMuse".into(),
+            n_obj([
+                ("Url", n_str(&audio_muse.url)),
+                ("ApiToken", n_str(&mask_secret(Some(&audio_muse.api_token)))),
+                ("Fades", Node::Bool(audio_muse.fades)),
+            ]),
         );
     }
     // Getting upcoming songs ahead is off by default, and listed the same way.

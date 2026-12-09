@@ -15,7 +15,12 @@ mod places;
 mod reply;
 pub mod row_writer;
 mod top_songs;
+mod transition_plan;
 mod transition_profile;
+pub use transition_plan::{
+    AUDIO_MUSE_SOURCE, TRANSITION_PLANS_EXTENSION, TRANSITION_PLANS_EXTENSION_VERSION,
+    with_transition_plans_extension,
+};
 
 #[cfg(test)]
 #[path = "tests.rs"]

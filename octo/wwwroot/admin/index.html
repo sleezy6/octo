@@ -1438,6 +1438,34 @@
           </form>
         </div>
 
+        <div class="set-section" data-spot="audiomuse-fades">
+          <div class="set-head"><h3 class="set-title">Smart fades from AudioMuse-AI</h3><p class="set-desc">Your AudioMuse-AI server plans how each song mixes into the next, and the Octo apps play its plan. Library songs only; other songs blend as before.</p></div>
+          <form data-section="audiomuse" class="set-card" id="audiomuse-form">
+            <div class="set-row">
+              <div class="set-info">
+                <label class="set-info-t" for="f-audiomuse-fades">Use AudioMuse-AI's fades</label>
+                <div class="set-info-d">Needs Search by Recording on in AudioMuse-AI, with its analysis done.</div>
+                <div class="set-info-more">An app asks for the next song's plan while the current one plays. AudioMuse-AI fetches both songs from Navidrome to plan it, which takes a few seconds; until then, and for any pair it has no plan for, the app blends from Octo's own song profiles.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-audiomuse-fades" name="AudioMuse.Fades" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row stack">
+              <div class="set-info">
+                <label class="set-info-t" for="f-audiomuse-url">Address</label>
+                <div class="set-info-d">AudioMuse-AI's web address, reachable from Octo's container.</div>
+              </div>
+              <input class="set-input" id="f-audiomuse-url" name="AudioMuse.Url" type="url" placeholder="http://audiomuse:8000" autocomplete="url" />
+            </div>
+            <div class="set-row stack">
+              <div class="set-info">
+                <label class="set-info-t" for="f-audiomuse-token">API token</label>
+                <div class="set-info-d">The token from AudioMuse-AI's Setup Wizard, the same one its Navidrome plugin uses.</div>
+              </div>
+              <input class="set-input" id="f-audiomuse-token" name="AudioMuse.ApiToken" type="password" autocomplete="new-password" />
+            </div>
+          </form>
+        </div>
+
         <div class="set-section">
           <div class="set-head"><h3 class="set-title">Tag stations</h3><p class="set-desc">Stations you name, each from up to five tags, such as jazz or idm. Up to 12.</p><p class="set-desc radio-note" id="radio-tag-note" hidden></p></div>
           <form data-section="lastfm-discovery" class="set-card" id="radio-discovery-form" data-depends-on="f-lastfm-radio">
