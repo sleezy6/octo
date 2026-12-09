@@ -5,7 +5,8 @@ use std::path::Path;
 
 use super::*;
 use crate::config::{ConfigTree, bind};
-use crate::settings::HeartDownloadSource::{Lidarr, Mornye, Soulseek, YouTube};
+// This fork's Deezer step stands in every heart list, after upstream's three.
+use crate::settings::HeartDownloadSource::{Deezer, Lidarr, Mornye, Soulseek, YouTube};
 use crate::settings::SpotiflacHeartStep;
 use crate::settings::SpotiflacPlacement::{AfterSoulseek, BeforeSoulseek, BeforeSoulseekForAsianScripts};
 
@@ -71,8 +72,8 @@ fn nothing_stored_after_soulseek_puts_mornye_just_below_soulseek_with_its_switch
 
     let order = settings.heart_download_order();
 
-    assert_eq!(order.len(), 4);
-    assert_eq!(sources(&order), [Soulseek, Mornye, YouTube, Lidarr]);
+    assert_eq!(order.len(), 5);
+    assert_eq!(sources(&order), [Soulseek, Mornye, YouTube, Lidarr, Deezer]);
     assert_eq!(order[1], row(Mornye, true, false));
     let place = settings.mornye_heart_place();
     assert!(!place.stored && !place.reconciled && !place.asian_scripts_first);
@@ -91,14 +92,14 @@ fn before_soulseek_puts_mornye_just_above_soulseek() {
     );
     assert_eq!(
         sources(&listed.heart_download_order()),
-        [YouTube, Mornye, Soulseek, Lidarr]
+        [YouTube, Mornye, Soulseek, Lidarr, Deezer]
     );
     assert_eq!(listed.heart_download_order()[1], row(Mornye, true, false));
 
     let derived = settings(Vec::new(), BeforeSoulseek);
     assert_eq!(
         sources(&derived.heart_download_order()),
-        [Mornye, Soulseek, YouTube, Lidarr]
+        [Mornye, Soulseek, YouTube, Lidarr, Deezer]
     );
     assert!(!derived.mornye_heart_place().reconciled);
 }
@@ -116,9 +117,9 @@ fn a_hand_written_mornye_row_stands_where_it_was_written_and_the_legacy_list_dro
     );
 
     let legacy = settings.subsonic.effective_heart_download_sources();
-    assert_eq!(sources(&legacy), [Soulseek, Lidarr, YouTube]);
+    assert_eq!(sources(&legacy), [Soulseek, Lidarr, YouTube, Deezer]);
     let order = settings.heart_download_order();
-    assert_eq!(sources(&order), [Soulseek, Lidarr, Mornye, YouTube]);
+    assert_eq!(sources(&order), [Soulseek, Lidarr, Mornye, YouTube, Deezer]);
     assert_eq!(order[2], row(Mornye, true, false));
     let place = settings.mornye_heart_place();
     assert!(!place.stored && !place.reconciled);
@@ -167,7 +168,7 @@ fn a_placement_changed_outside_the_row_wins_and_keeps_the_rows_switches() {
     assert_eq!((place.song_enabled, place.album_enabled), (false, true));
     assert_eq!(
         sources(&moved_above.heart_download_order()),
-        [Mornye, Soulseek, YouTube, Lidarr]
+        [Mornye, Soulseek, YouTube, Lidarr, Deezer]
     );
 
     let mut asian = settings(Vec::new(), BeforeSoulseekForAsianScripts);
@@ -230,13 +231,16 @@ fn the_asian_scripts_flag_follows_the_placement_until_one_is_stored() {
 #[test]
 fn mornye_off_leaves_its_row_out_of_the_steps_in_use() {
     let off = settings(Vec::new(), AfterSoulseek);
-    assert_eq!(sources(&off.heart_steps_in_use()), [Soulseek, YouTube, Lidarr]);
-    assert_eq!(off.heart_download_order().len(), 4);
+    assert_eq!(
+        sources(&off.heart_steps_in_use()),
+        [Soulseek, YouTube, Lidarr, Deezer]
+    );
+    assert_eq!(off.heart_download_order().len(), 5);
 
     let on = on(settings(Vec::new(), AfterSoulseek));
     assert_eq!(
         sources(&on.heart_steps_in_use()),
-        [Soulseek, Mornye, YouTube, Lidarr]
+        [Soulseek, Mornye, YouTube, Lidarr, Deezer]
     );
 }
 
@@ -294,13 +298,13 @@ fn source_numbers_bind_in_declaration_order_and_four_is_mornye() {
         assert_eq!(BY_NUMBER[number], source);
     }
     // This fork: 3 stays Deezer, as it was before Mornye came, and Mornye is 4.
-    assert_eq!(bound("3"), HeartDownloadSource::Deezer);
+    assert_eq!(bound("3"), Deezer);
     assert_eq!(bound("4"), Mornye);
     assert_eq!(BY_NUMBER[4], Mornye);
     assert_eq!(bound("mornye"), Mornye);
     assert_eq!(
         HeartDownloadSource::ALL,
-        [Soulseek, Mornye, YouTube, Lidarr, HeartDownloadSource::Deezer]
+        [Soulseek, Mornye, YouTube, Lidarr, Deezer]
     );
 }
 
@@ -645,7 +649,7 @@ fn a_saved_mornye_row_reads_back_on_the_release_before_as_soulseek_with_its_own_
 }
 
 // T-R4r second case and T-R4s. Fails without the change because the posted list, Mornye row and
-// all, is written as posted.
+// all, is written as posted. Mornye posted by number is 4 here: this fork's Deezer keeps 3.
 #[test]
 fn the_saved_heart_list_never_names_mornye() {
     let dir = tempfile::tempdir().expect("a temp folder");
@@ -658,7 +662,7 @@ fn the_saved_heart_list_never_names_mornye() {
             {"Source":"Soulseek","SongEnabled":true,"AlbumEnabled":true},
             {"Source":"YouTube","SongEnabled":false,"AlbumEnabled":false},
             {"Source":"Lidarr","SongEnabled":false,"AlbumEnabled":false},
-            {"Source":3,"SongEnabled":true,"AlbumEnabled":true}]}}"#,
+            {"Source":4,"SongEnabled":true,"AlbumEnabled":true}]}}"#,
     );
 
     let text = std::fs::read_to_string(&path).expect("the settings file");
@@ -672,7 +676,7 @@ fn the_saved_heart_list_never_names_mornye() {
     assert_eq!(rows.len(), 3);
     for row in rows {
         assert!(!format!("{row:?}").contains("Mornye"), "{text}");
-        assert_ne!(row.get("Source"), Some(&Node::Number("3".into())), "{text}");
+        assert_ne!(row.get("Source"), Some(&Node::Number("4".into())), "{text}");
     }
     // Mornye moved to the bottom, below Soulseek: the placement in use again, so it left the file.
     let spotiflac = doc.get("Spotiflac").expect("the Spotiflac section");
