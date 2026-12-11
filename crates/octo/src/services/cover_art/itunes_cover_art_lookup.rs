@@ -151,7 +151,9 @@ const BARCODES_ASKED: usize = 6;
 
 /// What one ask for an album's id came to.
 enum Ask {
-    Found(u64),
+    /// The album's id, and whether that release is Apple's clean edition (the explicit one is
+    /// taken first whenever the answer lists both).
+    Found(u64, bool),
     /// Apple answered, and none of the albums it listed is the one.
     NoMatch,
     /// Apple did not answer, or the answer could not be read.
@@ -386,15 +388,23 @@ impl ITunesCoverArtLookup {
             dotnet::escape_data_string(&format!("{artist} {album}"))
         );
         let mut answered = false;
+        // A clean edition found, kept while the explicit one is looked for.
+        let mut clean = None;
         for url in by_code.into_iter().chain([by_name]) {
             match self.album_id_at(&url, artist, album).await {
-                Ask::Found(id) => return Ok(Some(id)),
+                Ask::Found(id, false) => return Ok(Some(id)),
+                Ask::Found(id, true) => {
+                    clean.get_or_insert(id);
+                }
                 Ask::NoMatch => answered = true,
                 Ask::Unanswered => {}
             }
         }
-        // Apple's search leaves out an explicit album with no clean edition. Another catalog's
-        // barcodes for the album find it by its lookup, which leaves nothing out.
+        // Apple's search leaves out an explicit album now and then: with no clean edition, and
+        // sometimes beside one (Gunna's "The Last Wun" lists only the clean release, whose page
+        // has none of the explicit one's animated art). Another catalog's barcodes for the album
+        // find it by its lookup, which leaves nothing out. Asked only when the album's own
+        // barcode did not already settle it.
         if codes.is_empty()
             && let Some(source) = self.barcodes.get()
         {
@@ -416,16 +426,21 @@ impl ITunesCoverArtLookup {
                         .join(",")
                 );
                 match self.album_id_at(&url, artist, album).await {
-                    Ask::Found(id) => {
-                        info!(
-                            "Apple's album id for '{artist} - {album}' came from another catalog's barcode"
-                        );
-                        return Ok(Some(id));
+                    Ask::Found(id, found_clean) => {
+                        if clean.is_none() || !found_clean {
+                            info!(
+                                "Apple's album id for '{artist} - {album}' came from another catalog's barcode"
+                            );
+                            return Ok(Some(id));
+                        }
                     }
                     Ask::NoMatch => answered = true,
                     Ask::Unanswered => {}
                 }
             }
+        }
+        if let Some(id) = clean {
+            return Ok(Some(id));
         }
         if answered {
             Ok(None)
@@ -464,8 +479,8 @@ impl ITunesCoverArtLookup {
                 .is_same()
             })
             .min_by_key(|c| c.clean);
-        match best.and_then(|found| found.id) {
-            Some(id) => Ask::Found(id),
+        match best.and_then(|found| Some((found.id?, found.clean))) {
+            Some((id, clean)) => Ask::Found(id, clean),
             None => Ask::NoMatch,
         }
     }

@@ -472,3 +472,48 @@ fn the_habits_remix_is_matched_under_last_fms_title() {
     );
     assert_eq!(matching_length(&rows, "Tove Lo", "Habits (Stay High)"), Some(209));
 }
+
+/// Apple's search can list only an album's clean edition, leaving the explicit one out (Gunna's
+/// "The Last Wun", whose animated art only the explicit release's page has). Another catalog's
+/// barcode finds the explicit release, which is taken over the clean hit; with no other catalog,
+/// or when its barcode finds only the clean release again, the clean hit stands.
+#[tokio::test]
+async fn a_clean_search_hit_gives_way_to_the_explicit_release_a_barcode_finds() {
+    struct Codes;
+    #[async_trait]
+    impl BarcodeSource for Codes {
+        async fn barcodes_for(&self, _artist: &str, _album: &str) -> Vec<String> {
+            vec!["075679606358".into()]
+        }
+    }
+    let server = MockServer::builder().start().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"results":[{"wrapperType":"collection","collectionId":1831834622,"artistName":"Gunna","collectionName":"The Last Wun","collectionExplicitness":"cleaned","artworkUrl100":"http://x/c/100x100bb.jpg"}]}"#,
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(path("/lookup"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"results":[{"wrapperType":"collection","collectionId":1831834622,"artistName":"Gunna","collectionName":"The Last Wun","collectionExplicitness":"cleaned","artworkUrl100":"http://x/c/100x100bb.jpg"},{"wrapperType":"collection","collectionId":1830597627,"artistName":"Gunna","collectionName":"The Last Wun","collectionExplicitness":"explicit","artworkUrl100":"http://x/e/100x100bb.jpg"}]}"#,
+        ))
+        .mount(&server)
+        .await;
+    let lookup = ITunesCoverArtLookup::with_base_url(None, &server.uri(), Clock::fixed(at(10, 0, 0)));
+    assert_eq!(
+        lookup
+            .album_collection_id("Gunna", "The Last Wun", None)
+            .await
+            .expect("answered"),
+        Some(1831834622),
+        "without another catalog the clean hit stands"
+    );
+    lookup.set_barcode_source(Arc::new(Codes));
+    assert_eq!(
+        lookup
+            .album_collection_id("Gunna", "The Last Wun", None)
+            .await
+            .expect("answered"),
+        Some(1830597627)
+    );
+}
