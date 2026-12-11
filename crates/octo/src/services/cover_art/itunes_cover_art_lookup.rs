@@ -64,7 +64,7 @@ static RELEASE_SUFFIX: LazyLock<Regex> =
 
 /// Song matching for album titles: no length tolerance, and a subtitle only one title carries
 /// ("Olympia" against "Olympia (Remixes)") is another album, not a lower confidence.
-fn album_titles() -> SongMatchOptions {
+pub(crate) fn album_titles() -> SongMatchOptions {
     SongMatchOptions {
         length_tolerance_seconds: None,
         extras_must_agree: true,
@@ -149,11 +149,39 @@ pub trait BarcodeSource: Send + Sync {
 /// How many of another catalog's barcodes one Apple lookup asks for.
 const BARCODES_ASKED: usize = 6;
 
+/// An album's editions found so far, each id once: explicit releases ahead of clean ones, in
+/// the order they were found otherwise.
+#[derive(Default)]
+struct Editions(Vec<(u64, bool)>);
+
+impl Editions {
+    fn add(&mut self, found: Vec<(u64, bool)>) {
+        for (id, clean) in found {
+            if !self.0.iter().any(|(kept, _)| *kept == id) {
+                self.0.push((id, clean));
+            }
+        }
+        self.0.sort_by_key(|(_, clean)| *clean);
+    }
+
+    fn has_explicit(&self) -> bool {
+        self.0.iter().any(|(_, clean)| !clean)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        self.0.iter().map(|(id, _)| *id).collect()
+    }
+}
+
 /// What one ask for an album's id came to.
 enum Ask {
-    /// The album's id, and whether that release is Apple's clean edition (the explicit one is
-    /// taken first whenever the answer lists both).
-    Found(u64, bool),
+    /// The album's ids in the answer's order, each with whether that release is Apple's clean
+    /// edition.
+    Found(Vec<(u64, bool)>),
     /// Apple answered, and none of the albums it listed is the one.
     NoMatch,
     /// Apple did not answer, or the answer could not be read.
@@ -355,57 +383,65 @@ impl ITunesCoverArtLookup {
         matched
     }
 
-    /// Apple's id for an album, which names its Apple Music page. The barcode's release when
-    /// one is given and Apple carries it, else what a search finds; either way the artist and
-    /// the title must be the same release, the explicit one ahead of a clean one. Asks go
-    /// through the shared Apple pacing; callers keep the answer. An error when Apple answered
-    /// none of the asks, so a caller does not keep that as "not on Apple".
+    /// Apple's id for an album, which names its Apple Music page: the first of
+    /// [`Self::album_collection_ids`].
     pub async fn album_collection_id(
         &self,
         artist: &str,
         album: &str,
         barcode: Option<&str>,
     ) -> anyhow::Result<Option<u64>> {
+        Ok(self
+            .album_collection_ids(artist, album, barcode)
+            .await?
+            .first()
+            .copied())
+    }
+
+    /// Apple's ids for an album's editions, the explicit release first, then a clean one: each
+    /// names its own Apple Music page, and a page can carry something the other edition's does
+    /// not (Gunna's "The Last Wun" has animated art on the explicit release only). The
+    /// barcode's releases when one is given and Apple carries it, else what a search finds;
+    /// either way the artist and the title must be the same release. Asks go through the
+    /// shared Apple pacing; callers keep the answer. An error when Apple answered none of the
+    /// asks, so a caller does not keep that as "not on Apple".
+    pub async fn album_collection_ids(
+        &self,
+        artist: &str,
+        album: &str,
+        barcode: Option<&str>,
+    ) -> anyhow::Result<Vec<u64>> {
         let (artist, album) = (artist.trim(), album.trim());
         if artist.is_empty() || album.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let codes = barcode_forms(barcode);
-        let by_code = (!codes.is_empty()).then(|| {
-            format!(
-                "{}/lookup?entity=album&upc={}",
-                self.base,
-                codes
-                    .iter()
-                    .map(|c| dotnet::escape_data_string(c))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        });
+        let by_code = (!codes.is_empty()).then(|| self.upc_lookup_url(&codes));
         let by_name = format!(
             "{}/search?term={}&entity=album&limit=15",
             self.base,
             dotnet::escape_data_string(&format!("{artist} {album}"))
         );
         let mut answered = false;
-        // A clean edition found, kept while the explicit one is looked for.
-        let mut clean = None;
+        let mut editions = Editions::default();
+        // The next ask is made only while no explicit release is found: a barcode's lookup
+        // lists the clean edition beside it, and so does a search that lists the explicit one.
         for url in by_code.into_iter().chain([by_name]) {
-            match self.album_id_at(&url, artist, album).await {
-                Ask::Found(id, false) => return Ok(Some(id)),
-                Ask::Found(id, true) => {
-                    clean.get_or_insert(id);
-                }
+            if editions.has_explicit() {
+                break;
+            }
+            match self.album_ids_at(&url, artist, album).await {
+                Ask::Found(found) => editions.add(found),
                 Ask::NoMatch => answered = true,
                 Ask::Unanswered => {}
             }
         }
         // Apple's search leaves out an explicit album now and then: with no clean edition, and
-        // sometimes beside one (Gunna's "The Last Wun" lists only the clean release, whose page
-        // has none of the explicit one's animated art). Another catalog's barcodes for the album
-        // find it by its lookup, which leaves nothing out. Asked only when the album's own
-        // barcode did not already settle it.
+        // sometimes beside one (Gunna's "The Last Wun" lists only the clean release). Another
+        // catalog's barcodes for the album find it by its lookup, which leaves nothing out.
+        // Asked only when the album's own barcode did not already settle it.
         if codes.is_empty()
+            && !editions.has_explicit()
             && let Some(source) = self.barcodes.get()
         {
             let codes: Vec<String> = source
@@ -416,41 +452,48 @@ impl ITunesCoverArtLookup {
                 .take(BARCODES_ASKED)
                 .collect();
             if !codes.is_empty() {
-                let url = format!(
-                    "{}/lookup?entity=album&upc={}",
-                    self.base,
-                    codes
-                        .iter()
-                        .map(|c| dotnet::escape_data_string(c))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                );
-                match self.album_id_at(&url, artist, album).await {
-                    Ask::Found(id, found_clean) => {
-                        if clean.is_none() || !found_clean {
+                match self
+                    .album_ids_at(&self.upc_lookup_url(&codes), artist, album)
+                    .await
+                {
+                    Ask::Found(found) => {
+                        if found.iter().any(|(_, clean)| !clean) {
                             info!(
                                 "Apple's album id for '{artist} - {album}' came from another catalog's barcode"
                             );
-                            return Ok(Some(id));
                         }
+                        editions.add(found);
                     }
                     Ask::NoMatch => answered = true,
                     Ask::Unanswered => {}
                 }
             }
         }
-        if let Some(id) = clean {
-            return Ok(Some(id));
-        }
-        if answered {
-            Ok(None)
+        if !editions.is_empty() {
+            Ok(editions.ids())
+        } else if answered {
+            Ok(Vec::new())
         } else {
             anyhow::bail!("Apple answered none of the album id asks")
         }
     }
 
-    /// The id of the album among the collections `url` lists, when one is the very album.
-    async fn album_id_at(&self, url: &str, artist: &str, album: &str) -> Ask {
+    /// Apple's lookup of the albums these barcodes name.
+    fn upc_lookup_url(&self, codes: &[String]) -> String {
+        format!(
+            "{}/lookup?entity=album&upc={}",
+            self.base,
+            codes
+                .iter()
+                .map(|c| dotnet::escape_data_string(c))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+
+    /// The ids of the very album among the collections `url` lists, with whether each is the
+    /// clean edition.
+    async fn album_ids_at(&self, url: &str, artist: &str, album: &str) -> Ask {
         let answer = match self.apple_get(url).await {
             Ok(Some(answer)) if answer.is_success() => answer,
             Ok(_) => return Ask::Unanswered,
@@ -465,9 +508,8 @@ impl ITunesCoverArtLookup {
         let Ok(collections) = collections_of(&doc) else {
             return Ask::Unanswered;
         };
-        let best = collections
+        let found: Vec<(u64, bool)> = collections
             .iter()
-            .filter(|c| c.id.is_some())
             .filter(|c| {
                 SongIdentity::same_text(
                     album,
@@ -478,10 +520,12 @@ impl ITunesCoverArtLookup {
                 )
                 .is_same()
             })
-            .min_by_key(|c| c.clean);
-        match best.and_then(|found| Some((found.id?, found.clean))) {
-            Some((id, clean)) => Ask::Found(id, clean),
-            None => Ask::NoMatch,
+            .filter_map(|c| Some((c.id?, c.clean)))
+            .collect();
+        if found.is_empty() {
+            Ask::NoMatch
+        } else {
+            Ask::Found(found)
         }
     }
 

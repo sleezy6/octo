@@ -3,6 +3,7 @@
 //! hides, and the genre backfill's run state, undo journal and worker. The genre normalizer, the
 //! Accept-Language header and Apple's answers in Deezer's shape are `octo_core::metadata`.
 
+pub mod deezer_barcodes;
 pub mod deezer_metadata_service;
 pub mod deezer_race;
 pub mod deezer_rate_limit_handler;

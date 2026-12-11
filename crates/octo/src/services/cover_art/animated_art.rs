@@ -2,8 +2,10 @@
 //! release (by barcode when one is known, else by a strict search on artist and title), and its
 //! Apple Music page names the loops Apple plays there: a square one where the cover sits and a
 //! tall one for a full-screen player, each an HLS playlist with a still frame and a background
-//! color. Every answer is kept in `animated-art.json`, "none" included, so an album costs Apple
-//! one page a month at most (a week while it has none).
+//! color. The explicit release's page is read first, a clean edition's only when it has none
+//! (each edition has its own page, and the loops are sometimes on one only). Every answer is
+//! kept in `animated-art.json`, "none" included, so an album costs Apple a page or two a month
+//! at most (a week while it has none).
 //!
 //! `direct` hands the apps Apple's own addresses, which play from Apple's video network.
 //! `relay` hands them `animated/{token}/...` on this server instead, where [`AnimatedArt`]
@@ -43,6 +45,8 @@ use crate::services::state_file;
 const FOUND_FOR_SECS: i64 = 30 * 24 * 60 * 60;
 /// How long "no animated art" is trusted: Apple adds them to older albums now and then.
 const NONE_FOR_SECS: i64 = 7 * 24 * 60 * 60;
+/// The most of an album's editions whose pages are read for its loops (explicit, then clean).
+const EDITIONS_READ: usize = 2;
 /// The most albums kept. Past it the oldest tenth goes in one pass.
 const MAX_ALBUMS: usize = 20_000;
 /// How often the kept answers are written, when any changed.
@@ -396,12 +400,12 @@ impl AnimatedArt {
         barcode: Option<&str>,
         lane: &LaneCell,
     ) -> ArtLookup {
-        let id = match self.itunes.album_collection_id(artist, album, barcode).await {
-            Ok(Some(id)) => id,
-            Ok(None) => {
+        let ids = match self.itunes.album_collection_ids(artist, album, barcode).await {
+            Ok(ids) if ids.is_empty() => {
                 self.remember(key, artist, album, LoopsKept::default());
                 return ArtLookup::None;
             }
+            Ok(ids) => ids,
             Err(e) => {
                 debug!("Animated art for '{artist} - {album}' not looked up: {e}");
                 return ArtLookup::Unavailable;
@@ -412,17 +416,26 @@ impl AnimatedArt {
             .detected_country_on(lane)
             .await
             .unwrap_or_else(|| "us".to_string());
-        let art = match self.pages.album_animated_art_on(&country, id, lane).await {
-            Ok(art) => LoopsKept::from(art),
-            Err(PageError::NoSuchPage) => LoopsKept::default(),
-            Err(e) => {
-                debug!(
-                    "Apple Music page of '{artist} - {album}' not read: {}",
-                    e.describe()
-                );
-                return ArtLookup::Unavailable;
+        // Each edition has its own page, and Apple puts the loops on one and not the other now
+        // and then: the explicit release's page is read first, a clean one's only when it has
+        // none.
+        let mut art = LoopsKept::default();
+        for id in ids.into_iter().take(EDITIONS_READ) {
+            match self.pages.album_animated_art_on(&country, id, lane).await {
+                Ok(found) => art = LoopsKept::from(found),
+                Err(PageError::NoSuchPage) => {}
+                Err(e) => {
+                    debug!(
+                        "Apple Music page of '{artist} - {album}' not read: {}",
+                        e.describe()
+                    );
+                    return ArtLookup::Unavailable;
+                }
             }
-        };
+            if art.square.is_some() || art.tall.is_some() {
+                break;
+            }
+        }
         if art.square.is_some() || art.tall.is_some() {
             info!("Animated art found for '{artist} - {album}'");
         }

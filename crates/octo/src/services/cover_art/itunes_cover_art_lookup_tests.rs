@@ -516,4 +516,12 @@ async fn a_clean_search_hit_gives_way_to_the_explicit_release_a_barcode_finds() 
             .expect("answered"),
         Some(1830597627)
     );
+    // Both editions, the explicit one first, for a caller that reads each one's page.
+    assert_eq!(
+        lookup
+            .album_collection_ids("Gunna", "The Last Wun", None)
+            .await
+            .expect("answered"),
+        vec![1830597627, 1831834622]
+    );
 }

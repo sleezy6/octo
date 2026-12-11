@@ -557,3 +557,58 @@ async fn a_request_joining_a_sweep_lookup_turns_it_urgent() {
     assert!(background.is_now(), "the running lookup reads interactively now");
     assert_eq!(covers.urgent.lock().len(), 1, "one lookup, one lane");
 }
+
+/// Each edition of an album has its own page, and Apple puts the loops on one only now and then.
+/// The explicit release's page is read first; a clean edition's only when it has none, and the
+/// loops found there are the album's. One with loops on the explicit page never reads the other.
+#[tokio::test]
+async fn a_clean_editions_page_is_read_when_the_explicit_one_has_no_loops() {
+    let apple = Apple::new().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"results":[
+                {"wrapperType":"collection","collectionId":22,"artistName":"Gunna","collectionName":"The Last Wun","collectionExplicitness":"cleaned","artworkUrl100":"https://a/100x100bb.jpg"},
+                {"wrapperType":"collection","collectionId":11,"artistName":"Gunna","collectionName":"The Last Wun","collectionExplicitness":"explicit","artworkUrl100":"https://a/100x100bb.jpg"}
+            ]}"#,
+        ))
+        .mount(&apple.itunes)
+        .await;
+    apple.page(11, album_page(false, false), Duration::ZERO).await;
+    apple.page(22, album_page(true, false), Duration::ZERO).await;
+    let covers = apple.covers("direct", None);
+
+    let ArtLookup::Found(cover) = covers
+        .find("Gunna", "The Last Wun", None, Duration::from_secs(5))
+        .await
+    else {
+        panic!("found on the clean edition's page");
+    };
+    assert!(cover.square.is_some() && cover.tall.is_none());
+    assert_eq!(
+        Apple::asked(&apple.music, "/us/album/11").await,
+        1,
+        "explicit first"
+    );
+    assert_eq!(Apple::asked(&apple.music, "/us/album/22").await, 1);
+
+    let apple = Apple::new().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"results":[
+                {"wrapperType":"collection","collectionId":22,"artistName":"Gunna","collectionName":"The Last Wun","collectionExplicitness":"cleaned","artworkUrl100":"https://a/100x100bb.jpg"},
+                {"wrapperType":"collection","collectionId":11,"artistName":"Gunna","collectionName":"The Last Wun","collectionExplicitness":"explicit","artworkUrl100":"https://a/100x100bb.jpg"}
+            ]}"#,
+        ))
+        .mount(&apple.itunes)
+        .await;
+    apple.page(11, album_page(true, true), Duration::ZERO).await;
+    apple.page(22, album_page(false, false), Duration::ZERO).await;
+    let covers = apple.covers("direct", None);
+    assert!(matches!(
+        covers
+            .find("Gunna", "The Last Wun", None, Duration::from_secs(5))
+            .await,
+        ArtLookup::Found(_)
+    ));
+    assert_eq!(Apple::asked(&apple.music, "/us/album/22").await, 0, "never read");
+}
