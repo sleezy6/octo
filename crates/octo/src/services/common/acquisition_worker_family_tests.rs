@@ -37,6 +37,9 @@ struct PlacingDownloads {
     walk: Mutex<Option<Arc<dyn FamilyPlacement>>>,
     /// The tracker the download tells where its file is, as the base download service does.
     tracked: Option<Tracked>,
+    /// The song is in the shared library already, so a member's download answers that file and
+    /// places nothing in the pool, as the base download service does.
+    owned: std::sync::atomic::AtomicBool,
 }
 
 /// What a download that tells the tracker needs: the tracker, the pool that links a file for the
@@ -121,6 +124,12 @@ impl IDownloadService for PlacingDownloads {
         self.places.lock().push(Some(place));
         let mut release = self.release.clone();
         let _ = release.wait_for(|released| *released).await;
+        if self.owned.load(Ordering::SeqCst) {
+            let path = format!("{}/Artist/Album/{external_id}.flac", self.shared_root);
+            write_file(&path, 10);
+            self.tell_imported(provider, external_id, &path).await;
+            return Ok(path);
+        }
         let path = format!("{}/Artist/Album/{external_id}.flac", self.pool_root);
         write_file(&path, 10);
         if let Some(tracked) = &self.tracked {
@@ -217,6 +226,7 @@ fn build(tracked: Option<bool>) -> Rig {
             pool: world.pool.clone(),
             wait_for_watch,
         }),
+        owned: std::sync::atomic::AtomicBool::new(false),
     });
     let mut worker = AcquisitionWorker::new(
         Arc::clone(&queue),
@@ -598,6 +608,38 @@ async fn members_who_cannot_see_the_shared_library_end_with_their_own_copies_of_
             "{user} has a copy of their own"
         );
     }
+    rig.stopping.cancel();
+}
+
+/// Only a member who cannot see the shared library asks for a song it already has. Navidrome shows
+/// the file at once, before the pool has made their copy, so their want goes back to open with
+/// nobody else's landing beside it. It ends once the pool gives them the copy.
+#[tokio::test]
+async fn a_member_alone_asking_for_a_song_in_a_library_they_cannot_see_ends_with_their_copy() {
+    let rig = tracked_rig(true);
+    rig.downloads.owned.store(true, Ordering::SeqCst);
+    sees_library_two_only(&rig, "alex", Preset::Member, 3);
+    let _navidrome = show_copies(&rig, true).await;
+    let heard = landings(&rig);
+    open_rows(&rig, &["alex"]);
+    let alex = for_member(&rig, "alex");
+    rig.release.send(true).expect("released");
+    alex.wait().await.expect("landed");
+
+    let link = format!("{}/alex/Artist/Album/1.flac", rig.world.members());
+    assert!(
+        std::fs::symlink_metadata(&link).is_ok(),
+        "alex has a copy of their own"
+    );
+    assert_eq!(
+        rig.tracker.state_of("test", "1"),
+        Some(AcquisitionState::Done),
+        "the row ended"
+    );
+    assert_eq!(
+        sorted(&heard),
+        [("alex".to_string(), Some("shared-1".to_string()))]
+    );
     rig.stopping.cancel();
 }
 

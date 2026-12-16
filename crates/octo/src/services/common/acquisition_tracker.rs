@@ -389,6 +389,10 @@ struct Entry {
     /// hearts the album.
     told: Option<Vec<String>>,
 
+    /// The library songs Navidrome showed this run's file as, whoever sees them: a want that went
+    /// back to open is looked at again in each, though no one else's want landed there.
+    shown_as: Vec<String>,
+
     /// The family pool has settled this run's file: a want that goes back to open when a watch
     /// ends is looked at again, whichever of the two came first.
     settled: bool,
@@ -2538,6 +2542,11 @@ impl AcquisitionTracker {
             };
             let library_id = library_id.filter(|l| !blank(l));
             let placed = path.map(str::to_string).or_else(|| entry.path.clone());
+            if let (Some(_), Some(id)) = (path, library_id)
+                && !entry.shown_as.iter().any(|known| known == id)
+            {
+                entry.shown_as.push(id.to_string());
+            }
             for want in &mut entry.wants {
                 let waiting = match path {
                     Some(path) => want.landing.iter().any(|known| known == path),
@@ -2667,7 +2676,7 @@ impl AcquisitionTracker {
             {
                 return;
             }
-            let mut libraries: Vec<String> = Vec::new();
+            let mut libraries = entry.shown_as.clone();
             for want in &entry.wants {
                 if let WantOutcome::Landed {
                     library_id: Some(id), ..
@@ -2905,6 +2914,7 @@ fn open<'a>(
         entry.events.clear();
         entry.path = None;
         entry.already_there = false;
+        entry.shown_as.clear();
         entry.held = false;
         entry.keep_anyway = false;
         entry.aside_line = None;
@@ -2943,6 +2953,7 @@ fn open<'a>(
                 logged_source: None,
                 path: None,
                 already_there: false,
+                shown_as: Vec::new(),
                 held: false,
                 keep_anyway: false,
                 done_line: None,
