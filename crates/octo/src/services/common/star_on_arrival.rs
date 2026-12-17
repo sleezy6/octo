@@ -232,6 +232,36 @@ impl StarOnArrival {
         );
     }
 
+    /// [`Self::hold_starred_song`] for a song starred before a restart, with a sign-in made now:
+    /// a member's from their hidden password, or the admin's Octo signs its own calls with when
+    /// that is `who`. False when Octo has neither.
+    pub fn hold_again(&self, provider: &str, external_id: &str, song_id: &str, who: &str) -> bool {
+        let who = who.trim();
+        let credential = self
+            .members
+            .get()
+            .and_then(|members| members.fresh(who))
+            .or_else(|| {
+                let (user, token, salt) = self.navidrome.as_ref()?.identity.get_scan_auth()?;
+                if !eq_ignore_case(&user, who) {
+                    return None;
+                }
+                let values = [
+                    ("u".to_string(), user),
+                    ("t".to_string(), token),
+                    ("s".to_string(), salt),
+                    ("v".to_string(), "1.16.1".to_string()),
+                    ("c".to_string(), "octo".to_string()),
+                ];
+                SubsonicCredential::from(values.iter().map(|(k, v)| (k, v)))
+            });
+        let Some(credential) = credential else {
+            return false;
+        };
+        self.hold_starred_song(provider, external_id, song_id, &credential, Some(who));
+        true
+    }
+
     /// The name a hold is filed under: `who`, or for an API key that names nobody, part of the
     /// fingerprint of the sign-in as it is held.
     pub fn holder_name(credential: &SubsonicCredential, who: Option<&str>) -> String {

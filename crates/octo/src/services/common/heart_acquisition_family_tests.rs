@@ -13,6 +13,7 @@ use serde_json::json;
 
 use super::*;
 use crate::services::common::album_heart_store::{AlbumHeart, AlbumHeartStore};
+use crate::services::common::song_heart_store::{SavedSongHeart, SongHeartStore};
 use crate::services::common::test_fakes::{FakeDownloads, FakeLidarr, FakeMetadata, until};
 use crate::services::common::{AcquisitionPlace, AcquisitionRequest};
 use crate::services::family::library_index::ScopeResolver;
@@ -1905,4 +1906,171 @@ async fn a_song_an_album_heart_waited_on_is_run_by_the_hearts_start_alone() {
         "song 2 is queued once"
     );
     until(|| held.holds.get(&outage.key()).is_none()).await;
+}
+
+/// What a restart would read now: each saved song heart's person and song.
+fn saved_songs(path: &std::path::Path) -> Vec<(String, String)> {
+    SongHeartStore::new(Some(path.to_path_buf()))
+        .records()
+        .into_iter()
+        .map(|heart| (heart.user, heart.external_id))
+        .collect()
+}
+
+/// `coordinator` with the song hearts saved at `path`.
+fn with_song_hearts(held: Held, path: &std::path::Path) -> Held {
+    held.coordinator
+        .use_song_hearts(Arc::new(SongHeartStore::new(Some(path.to_path_buf()))));
+    held
+}
+
+fn song_world() -> World {
+    let world = World::new(None);
+    configure(&world, &[HeartDownloadSource::YouTube], false);
+    world
+}
+
+/// A song in the catalog that nobody has.
+fn list_song(held: &Held, id: &str) {
+    held.chain.metadata.songs.lock().insert(
+        ("test".into(), id.into()),
+        Song {
+            title: format!("Song {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration: Some(200),
+            ..Default::default()
+        },
+    );
+}
+
+/// Files where a song heart of `user` was saved before a restart.
+fn saved_before(path: &std::path::Path, user: &str, id: &str) {
+    SongHeartStore::new(Some(path.to_path_buf())).add(SavedSongHeart {
+        user: user.into(),
+        provider: "test".into(),
+        external_id: id.into(),
+        song_id: format!("star-{id}"),
+        ..Default::default()
+    });
+}
+
+/// Alex hearts a song that is still queued when Octo restarts. The next start runs it, once, into
+/// Alex's own library in the members' phase, with a row of theirs, and its landing ends the record.
+#[tokio::test]
+async fn a_hearted_song_still_queued_at_a_restart_downloads_again_once() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("song-hearts.json");
+    let alex = vec![("alex".to_string(), "2".to_string())];
+    {
+        let held = with_song_hearts(held_chain(song_world()), &path);
+        list_song(&held, "2");
+        let saved = held
+            .coordinator
+            .save_song_heart("test", "2", "star-2", "alex", false);
+        let mut run = held.coordinator.book_run("test", "2", ["alex"]).expect("a run");
+        run.saved = saved;
+        held.coordinator.queue_heart(
+            "test",
+            "2",
+            Some("alex"),
+            AcquisitionTarget::Member("alex".into()),
+            Some(run),
+        );
+        handed_out(&held.chain.queue).await;
+        held.coordinator.start_album_hearts(StartPhase::Members);
+        assert!(
+            next_queued(&held.chain.queue).await.is_none(),
+            "a heart made in this process is not started twice"
+        );
+        assert_eq!(saved_songs(&path), alex, "on disk while it downloads");
+    }
+
+    let held = with_song_hearts(held_chain(song_world()), &path);
+    list_song(&held, "2");
+    held.coordinator.start_album_hearts(StartPhase::Owners);
+    assert!(
+        next_queued(&held.chain.queue).await.is_none(),
+        "not before the members' places are ready"
+    );
+    held.coordinator.start_album_hearts(StartPhase::Members);
+    held.coordinator.start_album_hearts(StartPhase::Members);
+    let request = handed_out(&held.chain.queue).await;
+    assert_eq!(request.external_id, "2");
+    assert_eq!(request.pool_destination(), Some(vec!["alex".to_string()]));
+    assert!(next_queued(&held.chain.queue).await.is_none(), "once");
+    let rows = held.tracker.for_user("alex");
+    assert!(rows.iter().any(|row| row.key == "test:2"), "alex sees it");
+    assert_eq!(saved_songs(&path), alex);
+
+    let file = format!("{}/alex/Artist/Album/2.flac", held.chain.world.members());
+    write_file(&file, 10);
+    land(&request, &file);
+    until(|| saved_songs(&path).is_empty()).await;
+}
+
+/// A song every source failed had its answer: no restart asks for it again.
+#[tokio::test]
+async fn a_hearted_song_every_source_failed_leaves_nothing_on_disk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("song-hearts.json");
+    saved_before(&path, "alex", "2");
+    let held = with_song_hearts(held_chain(song_world()), &path);
+    list_song(&held, "2");
+    held.coordinator.start_album_hearts(StartPhase::Members);
+    let request = handed_out(&held.chain.queue).await;
+    request.completion.try_set_error(anyhow::anyhow!("nobody has it"));
+    until(|| saved_songs(&path).is_empty()).await;
+}
+
+/// A failure that comes while Octo stops is no answer: the heart stays for the next start.
+#[tokio::test]
+async fn a_hearted_song_cut_short_by_the_stop_stays_on_disk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("song-hearts.json");
+    saved_before(&path, "alex", "2");
+    let held = with_song_hearts(held_chain(song_world()), &path);
+    list_song(&held, "2");
+    held.coordinator.start_album_hearts(StartPhase::Members);
+    let request = handed_out(&held.chain.queue).await;
+    let stop = CancellationToken::new();
+    held.tracker.use_stop(stop.clone());
+    stop.cancel();
+    request.completion.try_set_error(anyhow::anyhow!("stopped"));
+    until(|| held.coordinator.chains.lock().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(saved_songs(&path), [("alex".to_string(), "2".to_string())]);
+}
+
+/// A heart taken back while its download runs, one of a member who left, and one a hold already
+/// keeps are not started by the next start; someone else's heart of the same song is.
+#[tokio::test]
+async fn a_song_heart_taken_back_or_held_is_not_started_after_a_restart() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("song-hearts.json");
+    for (user, id) in [("alex", "2"), ("sam", "2"), ("sam", "3"), ("alex", "4")] {
+        saved_before(&path, user, id);
+    }
+    let held = with_song_hearts(held_chain(song_world()), &path);
+    let songs = vec![("test".to_string(), "2".to_string())];
+    let arrival = held.coordinator.arrive_unstar(&songs);
+    assert!(held.coordinator.take_back_wanted(&songs, "alex", &arrival));
+    held.coordinator.take_back_songs(&songs, &[], "alex", &arrival);
+    let pair = |user: &str, id: &str| (user.to_string(), id.to_string());
+    assert_eq!(
+        saved_songs(&path),
+        [pair("sam", "2"), pair("sam", "3"), pair("alex", "4")]
+    );
+    held.coordinator.forget_member_hearts("sam");
+    assert_eq!(saved_songs(&path), [pair("alex", "4")]);
+
+    held.holds.hold(hold_of(
+        HeldKind::Track,
+        "4",
+        Some(WaitingFor::AcoustId),
+        &["alex"],
+    ));
+    held.coordinator.start_album_hearts(StartPhase::Members);
+    assert!(next_queued(&held.chain.queue).await.is_none());
+    assert!(saved_songs(&path).is_empty(), "the hold keeps it now");
 }

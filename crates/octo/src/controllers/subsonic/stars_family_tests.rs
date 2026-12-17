@@ -210,6 +210,22 @@ async fn member_heart_downloads_into_their_own_library() {
     assert_eq!(request.external_id, fixture.song);
     assert_eq!(request.pool_destination(), Some(vec!["alex".to_string()]));
     assert!(fixture.state.family_saved.list("alex").is_empty());
+    // On disk until it lands, so a restart downloads it again; an un-heart takes it off.
+    let saved = || {
+        fixture
+            .state
+            .heart_acquisition_coordinator
+            .has_song_heart_named("alex")
+    };
+    assert!(saved(), "the star saved the heart");
+    fixture
+        .call(
+            &format!("id={}", fixture.song),
+            Some(caller("alex", Preset::Member)),
+            true,
+        )
+        .await;
+    assert!(!saved(), "the un-heart took it off");
 }
 
 #[tokio::test]

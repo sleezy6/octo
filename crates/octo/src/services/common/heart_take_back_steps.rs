@@ -229,8 +229,9 @@ impl HeartAcquisitionCoordinator {
                 return false;
             };
             let book = self.book.lock();
-            (book.lists(&pair) || book.starred_after(&pair, arrival.n))
-                && self.plain_take_back(provider, external_id, name)
+            self.has_song_heart(provider, external_id, name)
+                || ((book.lists(&pair) || book.starred_after(&pair, arrival.n))
+                    && self.plain_take_back(provider, external_id, name))
         })
     }
 
@@ -290,6 +291,10 @@ impl HeartAcquisitionCoordinator {
                 taken.skipped.push(pair.0.clone());
                 taken.reached.push(pair.0);
                 continue;
+            }
+            // Their heart ends, whatever else still fetches the song: no restart brings it back.
+            if !book.starred_after(&pair, arrival.n) {
+                self.forget_song_heart(provider, external_id, who);
             }
             if plain && book.lists(&pair) {
                 self.ensure_cleaner();

@@ -1653,6 +1653,8 @@ impl Acquisition {
         // The album hearts a restart interrupted start again (the owners' with the resumer, the
         // members' once Family's places are ready), and their albums are known to the registry.
         heart_acquisition_coordinator.use_album_hearts(stores.album_hearts.clone());
+        // So do the single songs hearted but not finished.
+        heart_acquisition_coordinator.use_song_hearts(stores.song_hearts.clone());
         let song_finder = Arc::new(SongFinder::new(SongFinderServices {
             settings: Some(settings.clone()),
             upgrade_queue: Some(upgrade_queue.clone()),
@@ -1978,6 +1980,8 @@ struct Stores {
     soulseek_holds: Arc<SoulseekHoldStore>,
     /// Each person's album hearts whose chain has not run every source, `album-hearts.json`.
     album_hearts: Arc<crate::services::common::album_heart_store::AlbumHeartStore>,
+    /// Each person's song hearts whose chain has not ended, `song-hearts.json`.
+    song_hearts: Arc<crate::services::common::song_heart_store::SongHeartStore>,
     /// Mornye's check episodes and the songs it refused while paused, `mornye-check.json`.
     mornye_check: Arc<MornyeCheckStore>,
     you_tube_resolver: Arc<YouTubeResolver>,
@@ -2144,6 +2148,9 @@ impl Stores {
             soulseek_holds,
             album_hearts: Arc::new(crate::services::common::album_heart_store::AlbumHeartStore::new(
                 Some(config_dir.join("album-hearts.json")),
+            )),
+            song_hearts: Arc::new(crate::services::common::song_heart_store::SongHeartStore::new(
+                Some(config_dir.join("song-hearts.json")),
             )),
             mornye_check: Arc::new(MornyeCheckStore::new(Some(config_dir.join("mornye-check.json")))),
             you_tube_resolver,

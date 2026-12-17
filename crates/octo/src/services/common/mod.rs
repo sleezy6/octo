@@ -24,6 +24,7 @@ pub mod recent_placements;
 pub mod replace_anyway;
 pub mod shown_names;
 pub mod song_finder;
+pub mod song_heart_store;
 pub mod soulseek_hold_resumer;
 pub mod soulseek_hold_store;
 pub mod star_on_arrival;

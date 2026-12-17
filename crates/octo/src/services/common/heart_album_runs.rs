@@ -333,9 +333,10 @@ impl HeartAcquisitionCoordinator {
             .is_some_and(|store| store.any_of_album(provider, album_external_id))
     }
 
-    /// A family member is gone: their saved album hearts go with them, and the places they left
+    /// A family member is gone: their saved album and song hearts go with them, and the places they left
     /// in holds stay.
     pub fn forget_member_hearts(&self, user: &str) {
+        self.forget_member_song_hearts(user);
         if let Some(store) = self.hearts() {
             for heart in store.of_person(user) {
                 self.hearts_parked.lock().remove(&heart.number);

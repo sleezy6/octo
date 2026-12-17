@@ -599,7 +599,10 @@ async fn star_outside_song(
     .await;
     // The waiting favorite, the lifted Delete and the row are made together with the heart's
     // run, so an unstar sees all of them or none of them.
+    let mut saved = None;
     let section = coordinator.star_section(&provider, &external_id, who, arrived, || {
+        // On disk before the download is queued, so a restart starts it again.
+        saved = coordinator.save_song_heart(&provider, &external_id, item_id, who, credential.is_some());
         // Held before the download is queued, so one that finishes at once still finds it. The
         // starred id is kept with it, so the caller's starred lists show the song meanwhile.
         if let Some(credential) = &credential {
@@ -630,10 +633,13 @@ async fn star_outside_song(
         &coordinator.heart_book().seams.after_star_section,
     )
     .await;
-    let Some(run) = section else {
+    let Some(mut run) = section else {
         info!("{who}'s heart on {item_id} arrived before an unstar that took it back; nothing is queued");
         return None;
     };
+    if let Some(run) = &mut run {
+        run.saved = saved;
+    }
     Some(SongHeart {
         provider,
         external_id,

@@ -650,6 +650,13 @@ pub struct HeartAcquisitionCoordinator {
     // its chain has run every source, so a restart starts it again.
     album_hearts: OnceLock<Arc<AlbumHeartStore>>,
 
+    // The saved song hearts: each person's heart of a song stays on disk from the star until its
+    // chain ended with an answer, so a restart starts it again.
+    song_hearts: OnceLock<Arc<crate::services::common::song_heart_store::SongHeartStore>>,
+
+    // The numbers of the saved song hearts whose chain this process already started.
+    song_hearts_started: Mutex<HashSet<u64>>,
+
     // The numbers of the saved hearts a start already ran in this process, so asking again
     // starts nothing twice.
     hearts_started: Mutex<HashSet<u64>>,
@@ -867,6 +874,8 @@ impl HeartAcquisitionCoordinator {
             book: HeartBook::new(),
             refused_outage: Mutex::new(HashSet::new()),
             album_hearts: OnceLock::new(),
+            song_hearts: OnceLock::new(),
+            song_hearts_started: Mutex::default(),
             hearts_started: Mutex::new(HashSet::new()),
             hearts_parked: Mutex::new(HashSet::new()),
             lidarr_followed: Mutex::new(HashSet::new()),
@@ -917,12 +926,13 @@ impl HeartAcquisitionCoordinator {
         self.album_hearts.get()
     }
 
-    /// Starts the saved album hearts of `phase`, each once in this process: owners and the people
+    /// Starts the saved song hearts of `phase`, then its album hearts, each once in this process: owners and the people
     /// whose music goes to the shared library first, family members once their places are ready.
     /// A heart whose album a hold waits on is left to that hold, which wakes it, and so is one
     /// Lidarr follows; a person who may not have their music fetched now is left to the change
     /// that lets them.
     pub(crate) fn start_album_hearts(self: &Arc<Self>, phase: StartPhase) {
+        self.start_song_hearts(phase);
         let Some(store) = self.hearts().cloned() else {
             return;
         };
@@ -1265,9 +1275,10 @@ impl HeartAcquisitionCoordinator {
         // Fire and forget: a chain that stops on an error is left as it stands, and one that
         // panics ends its row ([`Self::chain_died`]).
         self.spawn_chain(rows, Vec::new(), async move {
+            let saved = run.as_ref().and_then(|run| run.saved);
             let _run = run;
-            let _ = coordinator
-                .acquire_track_for(
+            let outcome = coordinator
+                .acquire_track_outcome(
                     &provider,
                     &external_id,
                     requested_by.as_deref(),
@@ -1276,6 +1287,7 @@ impl HeartAcquisitionCoordinator {
                     AcquisitionOrigin::Heart,
                 )
                 .await;
+            coordinator.song_chain_ended(saved, &outcome);
         });
     }
 
@@ -2167,6 +2179,7 @@ impl HeartAcquisitionCoordinator {
                             AcquisitionOrigin::Heart,
                         )
                         .await;
+                    self.song_chain_ended(run.as_ref().and_then(|run| run.saved), &outcome);
                     drop(run);
                     (song_provider, external_id, outcome)
                 }
@@ -3124,6 +3137,9 @@ impl HeartAcquisitionCoordinator {
                     self.hearts_started.lock().insert(heart.number);
                 }
             }
+        }
+        if !user.is_empty() {
+            self.start_song_hearts_of(user);
         }
         let Some(holds) = self.extras.holds.clone() else {
             return;
@@ -8028,6 +8044,9 @@ fn to_direct_source(source: HeartDownloadSource) -> DownloadSource {
 
 #[path = "heart_album_runs.rs"]
 mod album_runs;
+
+#[path = "heart_song_saves.rs"]
+mod song_saves;
 
 pub(crate) use album_runs::AlbumRun;
 

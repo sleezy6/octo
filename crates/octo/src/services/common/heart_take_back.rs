@@ -202,6 +202,7 @@ impl HeartBook {
         HeartRun {
             book: Arc::clone(self),
             id,
+            saved: None,
         }
     }
 
@@ -227,6 +228,8 @@ impl HeartBook {
 pub(crate) struct HeartRun {
     book: Arc<HeartBook>,
     id: u64,
+    /// The saved song heart the run's chain ends, when it was saved.
+    pub(crate) saved: Option<u64>,
 }
 
 impl Drop for HeartRun {

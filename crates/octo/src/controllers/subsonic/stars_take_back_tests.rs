@@ -959,11 +959,19 @@ async fn nothing_to_take_back(rig: &Rig, case: usize) -> Seen {
     rig.seen(&reply, &[&tune]).await
 }
 
-/// An unstar with nothing of the caller's to take back asks Navidrome nothing today would not.
+/// An unstar with nothing of the caller's to take back asks Navidrome nothing today would not. In the
+/// request bob joined, alice's saved heart is hers to take back, so her sign-in is checked, once,
+/// before it goes; nothing else about that request changes.
 #[tokio::test]
 async fn an_unstar_with_nothing_to_take_back_adds_no_navidrome_calls() {
     for case in 0..4 {
-        let seen = nothing_to_take_back(&Rig::new().await, case).await;
+        let mut seen = nothing_to_take_back(&Rig::new().await, case).await;
+        if case == 2 {
+            let before = seen.calls.len();
+            seen.calls
+                .retain(|call| !(call.starts_with("GET /rest/ping?u=alice&") && call.contains("&s=fresh&")));
+            assert_eq!(before - seen.calls.len(), 1, "one sign-in check");
+        }
         let today = nothing_to_take_back(&Rig::today().await, case).await;
         assert_eq!(seen, today, "case {case}");
     }
