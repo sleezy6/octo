@@ -2,6 +2,12 @@
 //! per request, the name the take-back acts as, what it leaves to the blocks that ran before it,
 //! and stars that race an unstar.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -44,7 +50,7 @@ use crate::services::subsonic::CredentialVerdict;
 /// A client that is not one of Octo's own apps: its hearts wait as favorites.
 const OTHER: &str = "Symfonium";
 
-/// Octo's own apps: their hearts hold no favorite.
+/// Octo's own apps: their hearts hold a favorite only while StarDownloadsForRequester is on.
 const OCTO: &str = StarOnArrival::OCTO_APP_CLIENT;
 
 /// The API keys the stand-in knows, with the owner its tokenInfo names (None: nobody).
@@ -176,7 +182,7 @@ struct Seen {
 /// The app over the stand-in, with hearts going down a YouTube-only song chain (so a chain queues
 /// its request at once and waits on it) and the handler's Lidarr follows read from `lidarr`.
 struct Rig {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     stand: Stand,
@@ -192,6 +198,13 @@ impl Rig {
     /// The same with the take-back switched off: today's unstar.
     async fn today() -> Rig {
         Rig::build(true, false).await
+    }
+
+    /// Switches off StarDownloadsForRequester so Octo app `+` requests hold no waiting favorite.
+    fn without_download_favorites(&self) {
+        let mut settings = (*self.state.settings.current()).clone();
+        settings.subsonic.star_downloads_for_requester = false;
+        self.state.settings.set(settings);
     }
 
     /// With Family on: the owner winters, alex a member who downloads into their own library, sam a
@@ -235,6 +248,7 @@ impl Rig {
         state
             .settings
             .set_raw("Library:DownloadPath", Some(&directory.path().to_string_lossy()));
+        state.music_folder.set_for_tests(directory.path());
         state
             .heart_acquisition_coordinator
             .heart_book()
@@ -355,9 +369,9 @@ impl Rig {
             .expect("a request");
         request.extensions_mut().insert(caller);
         let response = if unstarring {
-            unstar_handler(State(self.state.clone()), request).await
+            unstar_handler(State((*self.state).clone()), request).await
         } else {
-            star_handler(State(self.state.clone()), request)
+            star_handler(State((*self.state).clone()), request)
                 .await
                 .expect("answered")
         };
@@ -492,6 +506,9 @@ impl Rig {
                     files: vec![file.to_string_lossy().into_owned()],
                     lidarr: Vec::new(),
                     users: vec![user.into()],
+                    origins: Vec::new(),
+                    hold_refusals: 0,
+                    mornye_refused: false,
                 })),
             "the request was still open"
         );
@@ -889,11 +906,19 @@ async fn a_good_token_without_a_version_is_accepted_as_today() {
     assert!(seen.answer.contains(r#""status":"ok""#), "{}", seen.answer);
     assert_eq!(seen.answer, today.answer);
     assert_eq!((seen.favorites, today.favorites), (0, 0));
-    assert!(subject.marked(&tune, "alice").is_some(), "the take-back acted");
+    subject.book().wait_cleaned(1).await;
+    assert!(
+        !subject
+            .state
+            .track_acquisition_queue
+            .is_in_flight(&tune.provider, &tune.external_id),
+        "the take-back acted"
+    );
 }
 
-/// An Octo app's heart whose download runs, and an unstar `unstar` of it.
+/// An Octo app's heart whose download runs (with no waiting favorite), and an unstar `unstar` of it.
 async fn chain_only_unstar(rig: &Rig, unstar: &str) -> (Seen, Tune) {
+    rig.without_download_favorites();
     let tune = rig.tune("Teardrop");
     rig.star(&sign_in("alice", OCTO, "star"), &tune.param()).await;
     rig.queued(&tune).await;
@@ -924,6 +949,7 @@ async fn a_forged_unstar_of_a_running_heart_adds_one_ping_and_decides_nothing() 
 /// The unstars with nothing of the caller's to take back: a song nobody runs; a song only bob runs;
 /// alice's request bob joined; and alice's API key in a stated form body on a song only bob runs.
 async fn nothing_to_take_back(rig: &Rig, case: usize) -> Seen {
+    rig.without_download_favorites();
     let tune = rig.tune("Teardrop");
     let fresh = sign_in("alice", OCTO, "fresh");
     let reply = match case {
@@ -1110,11 +1136,12 @@ async fn a_re_heart_before_the_take_back_keeps_the_favorite_hold_and_follow() {
     );
 }
 
-/// From an Octo app there is no waiting favorite, so only the re-heart keeps the outside id from
-/// being relayed.
+/// From an Octo app with download favorites off there is no waiting favorite, so only the re-heart
+/// keeps the outside id from being relayed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_heart_from_the_octo_app_before_the_take_back_is_not_relayed() {
     let rig = Rig::new().await;
+    rig.without_download_favorites();
     let tune = rig.tune("Teardrop");
     rig.file_record(&tune, &["alice"], Some("alice"));
 
@@ -1128,23 +1155,32 @@ async fn a_re_heart_from_the_octo_app_before_the_take_back_is_not_relayed() {
     assert!(rig.holds_for(&tune, "alice"));
 }
 
-/// A held record alice shares with bob, her favorite and a follow, re-hearted while her unstar waits.
-async fn shared_re_heart(rig: &Rig, paused: bool) -> Seen {
+/// A shared held record re-hearted by alice while her unstar waits preserves her favorite,
+/// her Lidarr follow, and her place on the shared hold alongside bob's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_hold_re_hearted_before_the_take_back_preserves_her_favorite_hold_and_follow() {
+    let rig = Rig::new().await;
     let tune = rig.tune("Teardrop");
     rig.hold_favorite(&tune, "alice");
     rig.file_record(&tune, &["alice", "bob"], Some("alice"));
     rig.follow(&tune);
-    let reply = re_heart_before_the_take_back(rig, &tune, OTHER, paused).await;
-    rig.seen(&reply, &[&tune]).await
-}
 
-/// A shared held record is left to today's removal even when a re-heart lands before the
-/// take-back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shared_hold_re_hearted_before_the_take_back_is_left_as_today() {
-    let seen = shared_re_heart(&Rig::new().await, true).await;
-    let today = shared_re_heart(&Rig::today().await, false).await;
-    assert_eq!(seen, today);
+    let reply = re_heart_before_the_take_back(&rig, &tune, OTHER, true).await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(rig.holds_for(&tune, "alice"), "her shared hold stays");
+    assert!(rig.holds_for(&tune, "bob"), "bob's shared hold stays");
+    assert!(
+        rig.state
+            .star_on_arrival
+            .holds_song(&tune.provider, &tune.external_id),
+        "her waiting favorite stays"
+    );
+    assert!(rig.lidarr.unhearted.lock().is_empty(), "her follow stays");
+    assert!(
+        rig.ids_sent_to("unstar").await.is_empty(),
+        "the outside id is not relayed"
+    );
 }
 
 /// A heart that comes back after the unstar while the take-back acts ends the take-back's wait: the
@@ -1557,6 +1593,7 @@ async fn two_songs_in_one_unstar_are_each_handled_by_their_own_case() {
 /// naming alice: bob's key in a body the serve context cannot read, or a key Navidrome names
 /// nobody for, sent in the query beside a held record of alice's.
 async fn header_named_unstar(rig: &Rig, nameless: bool) -> (Seen, Tune) {
+    rig.without_download_favorites();
     let tune = rig.tune("Teardrop");
     rig.star(&sign_in("alice", OCTO, "star"), &tune.param()).await;
     rig.queued(&tune).await;

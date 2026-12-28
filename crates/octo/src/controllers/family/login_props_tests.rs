@@ -82,7 +82,7 @@ async fn only_real_sign_ins(f: &Fam) {
         .and(path("/rest/ping"))
         .and(OnlyRealSignIns)
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#,
+            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#,
             "application/json",
         ))
         .with_priority(1)
@@ -1849,7 +1849,7 @@ async fn with_family_off_the_new_routes_answer_family_off_and_make_nothing() {
 // ------------------------------------------------------------------------------------------
 
 fn family_pages() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/wwwroot/family")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wwwroot/family")
 }
 
 fn page_source(name: &str) -> String {
@@ -1931,6 +1931,9 @@ fn the_sign_in_page_hands_over_through_intent_and_octo_links() {
     let run = |browser: &str, fragment: &str| -> Value {
         let out = std::process::Command::new("node")
             .arg(&harness)
+            .arg(family.join("..").join("i18n").join("i18n.js"))
+            .arg(family.join("signin.html"))
+            .arg(family.join("..").join("apps.js"))
             .arg(family.join("common.js"))
             .arg(family.join("signin.js"))
             .arg(browser)
@@ -2001,13 +2004,15 @@ fn the_sign_in_page_hands_over_through_intent_and_octo_links() {
     assert!(partial["text"].as_str().expect("text").contains("not complete"));
 }
 
-/// A stand-in browser for `signin.js`: just enough of the page to run it, recording every
-/// network call, navigation, address change, link and text.
+/// A stand-in browser for `signin.js`: just enough of the page to run it after its words loader
+/// (the page's own `<html>` attributes, the catalogs read from disk), recording every network
+/// call, navigation, address change, link and text.
 const SIGN_IN_HARNESS: &str = r#"
 'use strict';
 const fs = require('fs');
+const path = require('path');
 const vm = require('vm');
-const [common, signin, browser, fragment] = process.argv.slice(2);
+const [loader, page, apps, common, signin, browser, fragment] = process.argv.slice(2);
 const network = [], navigated = [], replaced = [], links = [];
 function node(tag) {
   const n = {
@@ -2034,9 +2039,17 @@ function find(root, test) {
   for (const c of root.children) { if (test(c)) return c; const f = find(c, test); if (f) return f; }
   return null;
 }
+function pageRoot() {
+  const html = node('html');
+  const tag = /<html([^>]*)>/.exec(fs.readFileSync(page, 'utf8'))[1];
+  for (const [, name, value] of tag.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) html.attributes[name] = value === undefined ? '' : value;
+  return html;
+}
 const ids = {};
 const document = {
+  documentElement: pageRoot(),
   body: node('body'),
+  querySelector: () => null,
   createElement: node, createElementNS: (_, tag) => node(tag),
   createTextNode: (t) => { const n = node('#text'); n._text = String(t); return n; },
   getElementById: (id) => (ids[id] = ids[id] || node('div')),
@@ -2058,6 +2071,10 @@ const navigator = {
 };
 function fetch(url, options) {
   network.push(String(url) + ' ' + JSON.stringify(options || {}));
+  if (String(url).startsWith('/i18n/')) {
+    const file = path.join(path.dirname(path.dirname(loader)), String(url));
+    return Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(fs.readFileSync(file, 'utf8')) });
+  }
   return Promise.resolve({ ok: false, status: 404, text: async () => '' });
 }
 function XMLHttpRequest() { this.open = (m, u) => network.push(String(u)); this.send = () => {}; this.setRequestHeader = () => {}; }
@@ -2072,6 +2089,8 @@ const context = vm.createContext(Object.assign(window, {
   decodeURIComponent, MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
   requestAnimationFrame: () => 0,
 }));
+vm.runInContext(fs.readFileSync(loader, 'utf8'), context, { filename: loader });
+vm.runInContext(fs.readFileSync(apps, 'utf8'), context, { filename: apps });
 vm.runInContext(fs.readFileSync(common, 'utf8'), context, { filename: common });
 vm.runInContext(fs.readFileSync(signin, 'utf8'), context, { filename: signin });
 setTimeout(() => {

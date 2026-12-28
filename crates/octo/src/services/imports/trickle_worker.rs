@@ -9,7 +9,6 @@ use futures::future::BoxFuture;
 use octo_core::common::Clock;
 use octo_core::common::acquisition_tracker::user_safe;
 use octo_core::common::dotnet::{eq_ignore_case, to_lower_invariant};
-use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use octo_core::settings::{HeartDownloadSource, SettingsStore};
 use octo_core::soulseek::soulseek_link::SoulseekLinkState;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
@@ -19,15 +18,20 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::TrickleJob;
+use super::import_facts::{DetailFacts, DetailKind};
 use super::import_models::import_track_states;
 use super::trickle_queue::TrickleQueue;
 use crate::services::common::acquisition_tracker::{
     AcquisitionEnd, AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, key_of,
 };
 use crate::services::common::{HeartAcquisitionCoordinator, TrackAcquisitionQueue};
+use crate::services::family::FamilyPool;
+use crate::services::gate::Target;
 use crate::services::library::LibraryOwnership;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
 use crate::services::spotiflac::SpotiflacClient;
+use octo_core::family::facts::FactKind;
 
 /// A song the trickle may not fetch for this person now (a family member whose library is full,
 /// or who only saves songs), with the words they read. The job is skipped rather than failed.
@@ -35,8 +39,29 @@ use crate::services::spotiflac::SpotiflacClient;
 #[error("{0}")]
 pub struct TrickleHeld(pub String);
 
+/// Why a trickle job could not start yet and was put back to check later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckLaterReason {
+    MusicBrainz,
+    Deezer,
+    LibraryUnread,
+    #[default]
+    Other,
+}
+
+impl CheckLaterReason {
+    pub fn is_music_db(self) -> bool {
+        matches!(self, Self::MusicBrainz | Self::Deezer)
+    }
+}
+
+/// How many MusicBrainz or Deezer unanswered waits an import song tolerates before falling back
+/// to name-based matching instead of stalling the queue indefinitely.
+pub const MAX_IMPORT_MB_WAITS: u32 = 3;
+
 /// A job whose song could not be checked yet (the music database did not answer, or the
-/// library could not be read): put back with these words, to be checked again on a later turn.
+/// library could not be read): put back to be checked again on a later turn. `detail` is the
+/// wait in English, for the log and for a wait with no words of its own.
 #[derive(Debug, thiserror::Error)]
 #[error("{detail}")]
 pub struct TrickleCheckLater {
@@ -44,15 +69,27 @@ pub struct TrickleCheckLater {
     /// Whether it gives its turn back, so the next song may start at once: when only songs like
     /// it wait, not when every song would wait the same way.
     pub turn_back: bool,
+    pub reason: CheckLaterReason,
 }
 
-/// What a job says while its song is checked against the music database.
-const CHECKING: &str = "Checking against the music database";
+impl TrickleCheckLater {
+    /// What the song says while it waits: the wait's own words when it gives the usual ones for
+    /// its reason, else its English kept as a hold.
+    pub fn kind(&self) -> DetailKind {
+        match self.reason {
+            CheckLaterReason::MusicBrainz if self.detail == WAITING_FOR_ANSWER => {
+                DetailKind::WaitingForAnswer
+            }
+            CheckLaterReason::LibraryUnread if self.detail == DetailKind::ReadingLibrary.english() => {
+                DetailKind::ReadingLibrary
+            }
+            _ => DetailKind::WaitingHold(self.detail.clone()),
+        }
+    }
+}
 
-/// What a job says while the library cannot be read for its last look.
-const READING_LIBRARY: &str = "Waiting to read your library";
-
-/// What a job says while MusicBrainz, which has to check its song, is not answering.
+/// What a job's wait for MusicBrainz reads as in the log, as [`DetailKind::WaitingForAnswer`]
+/// says it in English.
 pub(crate) const WAITING_FOR_ANSWER: &str = "Waiting for MusicBrainz to answer";
 
 /// What the trickle is doing, in a word the dashboard and the apps know, and when it starts its
@@ -66,6 +103,9 @@ pub struct TrickleStatus {
 
 /// The trickle's words for [`TrickleStatus::state`]. A contract with the dashboard and the apps.
 pub mod trickle_states {
+    use octo_core::i18n::words::Words;
+    use octo_core::key;
+
     /// Nothing queued.
     pub const IDLE: &str = "idle";
     /// Working, or waiting for its next turn.
@@ -85,23 +125,30 @@ pub mod trickle_states {
     pub const WAITING_FOR_MORNYE: &str = "waitingForMornye";
     /// MusicBrainz is not answering and every waiting song has an ISRC it has to check.
     pub const WAITING_FOR_MUSIC_DATABASE: &str = "waitingForMusicDatabase";
+    /// Downloads are parked waiting for the music folder to come back.
+    pub const WAITING_FOR_MUSIC_FOLDER: &str = "waitingForMusicFolder";
+    /// Outside music is Stream only or Off: this server saves nothing it finds online, so the
+    /// trickle waits.
+    pub const SAVES_OFF: &str = "savesOff";
 
     /// The trickle's state in the words a person reads, the dashboard and the apps alike.
     /// Running reads "Fetching" while a song downloads.
-    pub fn label(state: &str, downloading: bool) -> &'static str {
-        match state {
-            IDLE => "Nothing to fetch",
-            RUNNING if downloading => "Fetching",
-            RUNNING => "Waiting for the next turn",
-            PAUSED => "Paused",
-            OFF => "Off",
-            YIELDING => "Waiting for other downloads",
-            WAITING_FOR_SOULSEEK => "Waiting for Soulseek",
-            WAITING_FOR_MORNYE_CHECK => "Waiting for Mornye's check",
-            WAITING_FOR_MORNYE => "Waiting for Mornye",
-            WAITING_FOR_MUSIC_DATABASE => "Waiting for MusicBrainz",
-            _ => "Working on it",
-        }
+    pub fn label(state: &str, downloading: bool) -> Words {
+        Words::new(match state {
+            IDLE => key!("imports.trickle.idle"),
+            RUNNING if downloading => key!("imports.trickle.fetching"),
+            RUNNING => key!("imports.trickle.next_turn"),
+            PAUSED => key!("imports.trickle.paused"),
+            OFF => key!("imports.trickle.off"),
+            YIELDING => key!("imports.trickle.yielding"),
+            WAITING_FOR_SOULSEEK => key!("imports.trickle.waiting_for_soulseek"),
+            WAITING_FOR_MORNYE_CHECK => key!("imports.trickle.waiting_for_mornye_check"),
+            WAITING_FOR_MORNYE => key!("imports.trickle.waiting_for_mornye"),
+            WAITING_FOR_MUSIC_DATABASE => key!("imports.trickle.waiting_for_music_database"),
+            WAITING_FOR_MUSIC_FOLDER => key!("imports.trickle.waiting_for_music_folder"),
+            SAVES_OFF => return crate::services::outside_music::saves_off_waiting(),
+            _ => key!("imports.trickle.working"),
+        })
     }
 }
 
@@ -206,6 +253,9 @@ pub type FinishedListener = Arc<dyn Fn(&TrickleJob) + Send + Sync>;
 /// The places, in the jobs it is given, of the queued songs that wait for MusicBrainz to answer.
 pub type HeldSeam = Arc<dyn Fn(Vec<TrickleJob>) -> BoxFuture<'static, HashSet<usize>> + Send + Sync>;
 pub type HeldListener = Arc<dyn Fn(&str) + Send + Sync>;
+/// Handed a song whose person was removed while it was fetched, once it ended, to let go of what
+/// it left.
+pub type AbandonedListener = Arc<dyn Fn(TrickleJob) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Seams, so the pace and the outcomes can be tested without downloading anything.
 #[derive(Clone)]
@@ -213,6 +263,7 @@ pub struct TrickleSeams {
     pub owned: OwnedSeam,
     pub start: StartSeam,
     pub row: RowSeam,
+    pub music_folder_parked: BusySeam,
     pub people_downloading: BusySeam,
     pub soulseek_out: SoulseekOutSeam,
     /// Mornye is the step's only source and it is not answering or cannot download.
@@ -233,6 +284,7 @@ impl Default for TrickleSeams {
                 Box::pin(async { Err(anyhow::anyhow!("Downloads are not set up on this server.")) })
             }),
             row: Arc::new(|_, _| None),
+            music_folder_parked: Arc::new(|| false),
             people_downloading: Arc::new(|| false),
             soulseek_out: Arc::new(|| Box::pin(async { false })),
             mornye_down: Arc::new(|| Box::pin(async { false })),
@@ -265,6 +317,7 @@ pub struct TrickleWorker {
     /// The queued songs held for MusicBrainz at the latest tick, by owner and key.
     held: Mutex<HashSet<String>>,
     held_listeners: Mutex<Vec<HeldListener>>,
+    abandoned: Mutex<Vec<AbandonedListener>>,
 }
 
 /// The services the real trickle fetches with.
@@ -299,6 +352,7 @@ impl TrickleWorker {
             finished: Mutex::new(Vec::new()),
             held: Mutex::new(HashSet::new()),
             held_listeners: Mutex::new(Vec::new()),
+            abandoned: Mutex::new(Vec::new()),
         })
     }
 
@@ -330,15 +384,17 @@ impl TrickleWorker {
         let row_tracker = tracker.clone();
         let out_settings = settings.clone();
         let held_matcher = matcher.clone();
+        let parked_downloads = downloads.clone();
         let seams = TrickleSeams {
             owned: Arc::new(move |job| {
                 let (owned, matcher, queue) = (owned.clone(), matcher.clone(), look_queue.clone());
                 Box::pin(async move {
+                    let catalog_seconds = job.as_track().catalog_seconds();
                     let by_name = owned
                         .find(
                             Some(&job.artist),
                             Some(&job.title),
-                            job.seconds,
+                            catalog_seconds,
                             job.album.as_deref(),
                         )
                         .await
@@ -348,7 +404,7 @@ impl TrickleWorker {
                             matcher.has_pending_isrcs(std::slice::from_ref(&job.as_track()))
                         })
                     {
-                        queue.say_while_running(&job.owner, &job.key, CHECKING);
+                        queue.say_while_running(&job.owner, &job.key, DetailKind::Checking);
                     }
                     last_look(by_name, matcher.as_deref(), &job).await
                 })
@@ -364,21 +420,39 @@ impl TrickleWorker {
                     // A family member's songs go to their own library; one whose library is full
                     // (or who only saves songs) gets nothing until that changes.
                     let target = hearts.import_target(&job.owner).map_err(TrickleHeld)?;
+                    let video_pick = if job.video_id.is_some() {
+                        SoulseekRouting::VIDEO_IMPORTED
+                    } else {
+                        0
+                    };
+                    let listed = job
+                        .video_length_only
+                        .then_some(job.seconds)
+                        .flatten()
+                        .filter(|s| *s > 0);
+                    let catalog_seconds = job.as_track().catalog_seconds();
                     let external_id = ids.register(SoulseekRouting {
                         kind: RoutingKind::Song,
+                        you_tube_id: job.video_id.clone(),
+                        video_pick,
                         artist: Some(job.artist.clone()),
                         title: Some(job.title.clone()),
                         album: job.album.clone(),
-                        duration: job.seconds,
+                        duration: catalog_seconds,
+                        stream_seconds: listed,
+                        stream_seconds_from: listed.map(|_| octo_core::soulseek::SecondsFrom::Listed),
                         isrc: job.isrc.clone(),
                         ..Default::default()
                     });
-                    // The import's source row names the track's length.
-                    ids.remember_catalog(
-                        &external_id,
-                        job.seconds,
-                        octo_core::soulseek::catalog_length::CatalogSource::Import,
-                    );
+                    // Only record catalog length when the source row carries a true track length,
+                    // not a YouTube video's upload length (which may include intros or skits).
+                    if !job.video_length_only {
+                        ids.remember_catalog(
+                            &external_id,
+                            job.seconds,
+                            octo_core::soulseek::catalog_length::CatalogSource::Import,
+                        );
+                    }
                     let provider = SoulseekMetadataService::PROVIDER_NAME;
                     let key = key_of(provider, &external_id);
                     queue.update(&job.owner, &job.key, |j| j.acquisition_key = Some(key.clone()));
@@ -393,18 +467,31 @@ impl TrickleWorker {
                         Some(&job.title),
                         job.album.as_deref(),
                     );
+                    let allow_catalog_fallback = job.music_db_waits >= MAX_IMPORT_MB_WAITS
+                        || queue.consecutive_music_db_waits() >= MAX_IMPORT_MB_WAITS;
+                    if allow_catalog_fallback {
+                        queue.say_while_running(&job.owner, &job.key, DetailKind::SearchingByName);
+                    }
                     // An import whose identity MusicBrainz could not answer comes back as
                     // TrickleCheckLater, and is put back for its next turn.
-                    hearts
-                        .acquire_track_for(
+                    if let Err(err) = hearts
+                        .acquire_track_for_import(
                             provider,
                             &external_id,
                             Some(&job.owner),
-                            None,
                             &target,
-                            AcquisitionOrigin::Import,
+                            allow_catalog_fallback,
                         )
-                        .await?;
+                        .await
+                    {
+                        if err.downcast_ref::<TrickleCheckLater>().is_some() {
+                            tracker.leave_row(provider, &external_id, &job.owner);
+                        }
+                        return Err(err);
+                    }
+                    if !allow_catalog_fallback {
+                        queue.reset_consecutive_music_db_waits();
+                    }
                     Ok(key)
                 })
             }),
@@ -414,6 +501,11 @@ impl TrickleWorker {
                     .for_user(owner)
                     .into_iter()
                     .find(|row| key_of(&row.provider, &row.external_id) == key)
+            }),
+            music_folder_parked: Arc::new(move || {
+                parked_downloads
+                    .gate_parts()
+                    .is_some_and(|parts| parts.gate.parked(Target::MusicRoot) > 0)
             }),
             people_downloading: Arc::new(move || !downloads.is_idle()),
             soulseek_out: Arc::new(move || {
@@ -476,6 +568,32 @@ impl TrickleWorker {
         self.held_listeners.lock().push(listener);
     }
 
+    /// A song whose person was removed while it was fetched ended: handed the job, so what it
+    /// left can be let go of.
+    pub fn on_abandoned(&self, listener: AbandonedListener) {
+        self.abandoned.lock().push(listener);
+    }
+
+    /// Ends an abandoned song without a trace: it leaves the queue with no row, the finished
+    /// listeners are not told, and each abandoned listener is handed it. False for a song that was
+    /// not abandoned, which ends as usual.
+    fn dropped_if_abandoned(&self, owner: &str, key: &str) -> bool {
+        let Some(job) = self.queue.drop_abandoned(owner, key) else {
+            return false;
+        };
+        info!(
+            "Trickle: '{} - {}' for {} ended after they were removed; nothing of it is kept",
+            job.artist, job.title, job.owner
+        );
+        let listeners = self.abandoned.lock().clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            for listener in listeners {
+                let _detached = runtime.spawn(listener(job.clone()));
+            }
+        }
+        true
+    }
+
     /// What the trickle is doing for this person.
     pub fn status_for(&self, owner: &str) -> TrickleStatus {
         let per_hour = self.settings.current().imports.effective_songs_per_hour();
@@ -522,10 +640,18 @@ impl TrickleWorker {
                     per_hour,
                 };
             }
+            if outside_saves(&self.settings.current()).is_err() {
+                return TrickleStatus {
+                    state: trickle_states::SAVES_OFF,
+                    next_utc: None,
+                    per_hour,
+                };
+            }
             let waiting = *self.waiting_for.lock();
             if matches!(
                 waiting,
-                trickle_states::YIELDING
+                trickle_states::WAITING_FOR_MUSIC_FOLDER
+                    | trickle_states::YIELDING
                     | trickle_states::WAITING_FOR_SOULSEEK
                     | trickle_states::WAITING_FOR_MORNYE
                     | trickle_states::WAITING_FOR_MORNYE_CHECK
@@ -552,6 +678,10 @@ impl TrickleWorker {
         let next = match self.queue.last_start_utc() {
             None => now,
             Some(last) => last + TimeDelta::microseconds((3600.0 / f64::from(per_hour) * 1_000_000.0) as i64),
+        };
+        let next = match self.queue.next_after_utc() {
+            Some(after) if after > next => after,
+            _ => next,
         };
         Some(if next < now { now } else { next })
     }
@@ -582,7 +712,14 @@ impl TrickleWorker {
         if per_hour == 0 {
             return false;
         }
+        if outside_saves(&self.settings.current()).is_err() {
+            return false;
+        }
         if self.next_start(per_hour).is_some_and(|next| next > self.now()) {
+            return false;
+        }
+        if (seams.music_folder_parked)() {
+            *self.waiting_for.lock() = trickle_states::WAITING_FOR_MUSIC_FOLDER;
             return false;
         }
         if (seams.people_downloading)() {
@@ -611,6 +748,9 @@ impl TrickleWorker {
                 !held.contains(&id) && !passed.contains(&id)
             }) else {
                 *self.waiting_for.lock() = trickle_states::IDLE;
+                if held.is_empty() && passed.is_empty() {
+                    self.queue.reset_consecutive_music_db_waits();
+                }
                 return false;
             };
             let id = held_id(&job.owner, &job.key);
@@ -618,7 +758,7 @@ impl TrickleWorker {
                 break job;
             }
             self.queue
-                .put_back(&job.owner, &job.key, WAITING_FOR_ANSWER, true);
+                .put_back(&job.owner, &job.key, DetailKind::WaitingForAnswer, true);
             passed.insert(id);
         };
         *self.current.lock() = Some((job.owner.clone(), job.key.clone()));
@@ -647,9 +787,11 @@ impl TrickleWorker {
         let mut held = HashSet::new();
         let seen: HashSet<String> = queued.iter().map(|job| held_id(&job.owner, &job.key)).collect();
         let mut owners: Vec<String> = Vec::new();
-        let mut words: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut words: Vec<(String, String, Option<DetailKind>)> = Vec::new();
         for (at, job) in queued.iter().enumerate() {
-            let says = job.detail.as_deref() == Some(WAITING_FOR_ANSWER);
+            let detail = job.detail.as_ref();
+            let says = detail.and_then(DetailFacts::kind) == Some(&DetailKind::WaitingForAnswer);
+            let said = detail.is_some_and(|detail| detail.english() == WAITING_FOR_ANSWER);
             if places.contains(&at) {
                 held.insert(held_id(&job.owner, &job.key));
                 if !owners.iter().any(|owner| eq_ignore_case(owner, &job.owner)) {
@@ -659,10 +801,10 @@ impl TrickleWorker {
                     words.push((
                         job.owner.clone(),
                         job.key.clone(),
-                        Some(WAITING_FOR_ANSWER.to_string()),
+                        Some(DetailKind::WaitingForAnswer),
                     ));
                 }
-            } else if says {
+            } else if said {
                 words.push((job.owner.clone(), job.key.clone(), None));
             }
         }
@@ -693,7 +835,7 @@ impl TrickleWorker {
                 self.finish(
                     &job,
                     import_track_states::DONE,
-                    Some("Already in your library"),
+                    Some(DetailKind::AlreadyInLibrary),
                     owned.0,
                 );
                 return Ok(());
@@ -711,9 +853,27 @@ impl TrickleWorker {
         }
         .await;
         if let Err(e) = outcome {
+            if self.dropped_if_abandoned(&job.owner, &job.key) {
+                *self.current.lock() = None;
+                return;
+            }
             if let Some(later) = e.downcast_ref::<TrickleCheckLater>() {
-                self.queue
-                    .put_back(&job.owner, &job.key, &later.detail, later.turn_back);
+                if later.reason.is_music_db() {
+                    self.queue.put_back_music_db(
+                        &job.owner,
+                        &job.key,
+                        later.kind(),
+                        later.turn_back,
+                        TrickleQueue::MUSIC_DB_BACKOFF,
+                    );
+                } else {
+                    self.queue
+                        .put_back(&job.owner, &job.key, later.kind(), later.turn_back);
+                }
+                info!(
+                    "Trickle: '{} - {}' for {} waits ({}); back in the queue.",
+                    job.artist, job.title, job.owner, later.detail
+                );
                 *self.current.lock() = None;
                 return;
             }
@@ -722,7 +882,12 @@ impl TrickleWorker {
                     "Trickle for '{} - {}' ({}) skipped: {held}",
                     job.artist, job.title, job.owner
                 );
-                self.finish(&job, import_track_states::SKIPPED, Some(&held.0), None);
+                self.finish(
+                    &job,
+                    import_track_states::SKIPPED,
+                    Some(DetailKind::Held(held.0.clone())),
+                    None,
+                );
                 *self.current.lock() = None;
                 return;
             }
@@ -731,7 +896,12 @@ impl TrickleWorker {
                 job.artist, job.title, job.owner
             );
             let detail = user_safe(Some(&e.to_string())).unwrap_or_else(|| "Could not get it.".to_string());
-            self.finish(&job, import_track_states::NOT_FOUND, Some(&detail), None);
+            self.finish(
+                &job,
+                import_track_states::NOT_FOUND,
+                Some(DetailKind::Other(detail)),
+                None,
+            );
         }
         *self.current.lock() = None;
     }
@@ -789,24 +959,23 @@ impl TrickleWorker {
         match row.as_ref().map(|r| r.state) {
             Some(AcquisitionState::Done) => {
                 let row = row.as_ref().expect("a row");
-                let detail = match &row.source {
-                    Some(source) => format!("Fetched from {source}"),
-                    None => "Fetched".to_string(),
+                let detail = DetailKind::Fetched {
+                    source: row.source.clone(),
                 };
                 self.finish(
                     &job,
                     import_track_states::DONE,
-                    Some(&detail),
+                    Some(detail),
                     row.library_id.clone(),
                 );
             }
             Some(AcquisitionState::Failed) => {
                 let row = row.as_ref().expect("a row");
-                let detail = row
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "No download source could get this song.".to_string());
-                self.finish(&job, import_track_states::NOT_FOUND, Some(&detail), None);
+                let detail = match row.error.clone().filter(|error| !error.trim().is_empty()) {
+                    Some(error) => DetailKind::Other(error),
+                    None => DetailKind::NoSource,
+                };
+                self.finish(&job, import_track_states::NOT_FOUND, Some(detail), None);
             }
             None => {
                 // No row: it aged out of the tracker, or never opened. The library check at the
@@ -816,13 +985,13 @@ impl TrickleWorker {
                     self.finish(
                         &job,
                         import_track_states::NOT_FOUND,
-                        Some("Octo lost track of this download three times."),
+                        Some(DetailKind::LostTrack),
                         None,
                     );
-                } else {
+                } else if !self.dropped_if_abandoned(owner, track_key) {
                     self.queue.update(owner, track_key, |j| {
                         j.state = import_track_states::QUEUED.to_string();
-                        j.detail = Some("Checking again".to_string());
+                        j.detail = Some(DetailKind::CheckingAgain.into());
                     });
                 }
             }
@@ -831,7 +1000,7 @@ impl TrickleWorker {
                     self.finish(
                         &job,
                         import_track_states::NOT_FOUND,
-                        Some("Still not in the library after 12 hours."),
+                        Some(DetailKind::GaveUp),
                         None,
                     );
                 }
@@ -839,18 +1008,19 @@ impl TrickleWorker {
         }
     }
 
-    fn finish(&self, job: &TrickleJob, state: &str, detail: Option<&str>, library_id: Option<String>) {
+    fn finish(&self, job: &TrickleJob, state: &str, detail: Option<DetailKind>, library_id: Option<String>) {
+        if self.dropped_if_abandoned(&job.owner, &job.key) {
+            return;
+        }
+        let said = detail.as_ref().map(FactKind::english).unwrap_or_default();
         self.queue.update(&job.owner, &job.key, |j| {
             j.state = state.to_string();
-            j.detail = detail.map(str::to_string);
+            j.detail = detail.clone().map(DetailFacts::from);
             j.library_id = library_id;
         });
         info!(
-            "Trickle: '{} - {}' for {}: {state} ({})",
-            job.artist,
-            job.title,
-            job.owner,
-            detail.unwrap_or("")
+            "Trickle: '{} - {}' for {}: {state} ({said})",
+            job.artist, job.title, job.owner,
         );
         if let Some(finished) = self.queue.get(&job.owner, &job.key) {
             let listeners = self.finished.lock().clone();
@@ -902,14 +1072,41 @@ async fn last_look(
         super::import_matcher::IsrcOwnership::Unanswered => Err(TrickleCheckLater {
             detail: WAITING_FOR_ANSWER.to_string(),
             turn_back: true,
+            reason: CheckLaterReason::MusicBrainz,
         }
         .into()),
         super::import_matcher::IsrcOwnership::LibraryUnread => Err(TrickleCheckLater {
-            detail: READING_LIBRARY.to_string(),
+            detail: DetailKind::ReadingLibrary.english(),
             turn_back: false,
+            reason: CheckLaterReason::LibraryUnread,
         }
         .into()),
     }
+}
+
+/// The abandoned listener over the family pool. The pool file the abandoned song's download
+/// became, when it is its person's or nobody's, is let go of as [`FamilyPool::let_go`] lets go of
+/// a download that landed for someone who no longer wants it: their link goes, the file goes to
+/// Octo's trash once nobody else has it, and the album and artist folders left empty go with it.
+/// A song that put nothing in the pool (it was in the library already, it failed, or it went to
+/// the shared library) leaves nothing to let go of.
+pub fn let_go_in(pool: Arc<FamilyPool>) -> AbandonedListener {
+    Arc::new(move |job: TrickleJob| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            let Some(file) = job
+                .acquisition_key
+                .as_deref()
+                .and_then(|download| pool.store().find_by_outside_id(download))
+                .filter(|file| {
+                    file.refs.is_empty() || file.refs.iter().any(|name| eq_ignore_case(name, &job.owner))
+                })
+            else {
+                return;
+            };
+            pool.let_go(&file.path, &job.owner).await;
+        })
+    })
 }
 
 /// A job's name among the held songs: its owner, ignoring case, and its key.

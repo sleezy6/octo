@@ -4,12 +4,16 @@ use std::io::{Cursor, Read};
 
 use octo_core::common::dotnet::{self, is_blank, to_lower_invariant};
 use octo_core::common::song_identity::SongIdentity;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use serde_json::Value;
 
 use super::ImportTrack;
 use super::import_keys::{ImportKeys, str_of};
 use super::text_list;
 use crate::controllers::admin::json_body::stj_parse_error;
+use crate::services::user_data::utc::stored_utc;
 
 /// A list a file held: its name and songs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,15 +34,47 @@ pub enum FileRead {
 /// Why a file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileReadError {
-    /// Octo's own words, shown as they are.
+    /// Octo's own words, in the reader's language.
     #[error("{0}")]
-    Format(String),
+    Format(FileProblem),
     /// The JSON parser's words.
     #[error("{0}")]
     Json(String),
     /// The zip reader's words.
     #[error("{0}")]
     InvalidData(String),
+}
+
+/// What is wrong with a file Octo reads, in Octo's own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileProblem {
+    TooManySongs,
+    ZipTooManyFiles,
+    ZipTooLarge,
+    NoColumns,
+    NoSongs,
+}
+
+impl FileProblem {
+    pub fn words(self) -> Words {
+        match self {
+            FileProblem::TooManySongs => {
+                Words::new(key!("imports.file.too_many_songs")).arg("limit", ImportFileReader::MAX_SONGS)
+            }
+            FileProblem::ZipTooManyFiles => Words::new(key!("imports.file.zip_too_many_files"))
+                .arg("limit", ImportFileReader::MAX_ZIP_ENTRIES),
+            FileProblem::ZipTooLarge => Words::new(key!("imports.file.zip_too_large"))
+                .arg("megabytes", ImportFileReader::MAX_UNZIPPED_BYTES / (1024 * 1024)),
+            FileProblem::NoColumns => Words::new(key!("imports.file.no_columns")),
+            FileProblem::NoSongs => Words::new(key!("imports.file.no_songs")),
+        }
+    }
+}
+
+impl std::fmt::Display for FileProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words().render(Lang::En))
+    }
 }
 
 /// Lists from files other tools write, such as an export of a Spotify playlist or library:
@@ -65,7 +101,9 @@ impl ImportFileReader {
     /// What a zip's files may come to once unpacked, all together.
     pub const MAX_UNZIPPED_BYTES: u64 = 256 * 1024 * 1024;
 
-    pub const TOO_MANY_SONGS: &str = "It holds more than 50,000 songs. Split it into smaller files.";
+    /// The name Octo reads the liked songs of Spotify's data export under; the list is kept
+    /// under it and shown by a name in its owner's language.
+    pub const SPOTIFY_LIKES: &str = "Liked Songs";
 
     /// The lists in a file, a plain list read Artist - Title.
     pub fn read(file_name: &str, content: &[u8]) -> Result<Vec<FileList>, FileReadError> {
@@ -82,7 +120,7 @@ impl ImportFileReader {
         if let FileRead::Lists(lists) = &read
             && song_count(lists) > Self::MAX_SONGS
         {
-            return Err(FileReadError::Format(Self::TOO_MANY_SONGS.to_string()));
+            return Err(FileReadError::Format(FileProblem::TooManySongs));
         }
         Ok(read)
     }
@@ -228,10 +266,7 @@ fn is_csv_header(line: &str) -> bool {
 fn read_zip(content: &[u8]) -> Result<Vec<FileList>, FileReadError> {
     let mut zip = zip::ZipArchive::new(Cursor::new(content)).map_err(zip_error)?;
     if zip.len() > ImportFileReader::MAX_ZIP_ENTRIES {
-        return Err(FileReadError::Format(format!(
-            "The zip holds more than {} files, more than any export Octo reads.",
-            ImportFileReader::MAX_ZIP_ENTRIES
-        )));
+        return Err(FileReadError::Format(FileProblem::ZipTooManyFiles));
     }
     let mut entries: Vec<(String, usize, u64)> = Vec::new();
     for index in 0..zip.len() {
@@ -267,10 +302,7 @@ fn read_zip(content: &[u8]) -> Result<Vec<FileList>, FileReadError> {
             }
             budget += read as u64;
             if budget > ImportFileReader::MAX_UNZIPPED_BYTES {
-                return Err(FileReadError::Format(format!(
-                    "The zip unpacks to more than {} MB, more than any export Octo reads.",
-                    ImportFileReader::MAX_UNZIPPED_BYTES / (1024 * 1024)
-                )));
+                return Err(FileReadError::Format(FileProblem::ZipTooLarge));
             }
             bytes.extend_from_slice(&buffer[..read]);
         }
@@ -279,9 +311,7 @@ fn read_zip(content: &[u8]) -> Result<Vec<FileList>, FileReadError> {
             FileRead::Text(read) => text_list::to_file_lists(read, text_list::Orientation::ArtistTitle),
         });
         if song_count(&lists) > ImportFileReader::MAX_SONGS {
-            return Err(FileReadError::Format(
-                ImportFileReader::TOO_MANY_SONGS.to_string(),
-            ));
+            return Err(FileReadError::Format(FileProblem::TooManySongs));
         }
     }
     Ok(lists)
@@ -330,7 +360,7 @@ pub(crate) fn read_json(name: &str, text: &str) -> Result<Vec<FileList>, FileRea
             .collect();
         if !tracks.is_empty() {
             lists.push(FileList {
-                name: "Liked Songs".to_string(),
+                name: ImportFileReader::SPOTIFY_LIKES.to_string(),
                 tracks,
             });
         }
@@ -409,6 +439,7 @@ const SPOTIFY_COLUMNS: &[&str] = &[
     "spotify track id",
 ];
 const PLAYLIST_COLUMNS: &[&str] = &["playlist name", "playlist"];
+const ADDED_COLUMNS: &[&str] = &["added at", "added_at", "added date", "addeddate", "date added"];
 
 pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileReadError> {
     // One row past the most a file may hold is enough to know it holds too many.
@@ -417,9 +448,7 @@ pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileRead
         return Ok(Vec::new());
     }
     if rows.len() > ImportFileReader::MAX_SONGS + 1 {
-        return Err(FileReadError::Format(
-            ImportFileReader::TOO_MANY_SONGS.to_string(),
-        ));
+        return Err(FileReadError::Format(FileProblem::TooManySongs));
     }
     let header: Vec<String> = rows[0]
         .iter()
@@ -428,16 +457,14 @@ pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileRead
     let column =
         |names: &[&str]| -> Option<usize> { names.iter().find_map(|n| header.iter().position(|h| h == n)) };
     let (Some(title), Some(artist)) = (column(TITLE_COLUMNS), column(ARTIST_COLUMNS)) else {
-        return Err(FileReadError::Format(
-            "The file needs a title column and an artist column, named in its first row, or a plain list with one Artist - Title per line."
-                .to_string(),
-        ));
+        return Err(FileReadError::Format(FileProblem::NoColumns));
     };
     let album = column(ALBUM_COLUMNS);
     let length = column(LENGTH_COLUMNS);
     let isrc = column(ISRC_COLUMNS);
     let spotify = column(SPOTIFY_COLUMNS);
     let playlist = column(PLAYLIST_COLUMNS);
+    let added = column(ADDED_COLUMNS);
     let length_in_ms = length.is_some_and(|l| header[l].contains("ms"));
 
     fn cell(row: &[String], index: Option<usize>) -> Option<String> {
@@ -456,7 +483,7 @@ pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileRead
         {
             (title_text, artist_text) = (Some(t.to_string()), Some(a.to_string()));
         }
-        let Some(found) = track(
+        let Some(mut found) = track(
             title_text.as_deref(),
             artist_text.as_deref(),
             cell(row, album).as_deref(),
@@ -466,6 +493,7 @@ pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileRead
         ) else {
             continue;
         };
+        found.added_utc = cell(row, added).and_then(|added| stored_utc(&added));
         let list = cell(row, playlist).unwrap_or_else(|| name.to_string());
         match order.iter_mut().find(|(n, _)| *n == list) {
             Some((_, tracks)) => tracks.push(found),
@@ -561,6 +589,9 @@ pub(super) fn track(
         seconds,
         isrc: isrc.and_then(SongIdentity::normalize_isrc),
         library_id: None,
+        video_id: None,
+        video_length_only: false,
+        added_utc: None,
     })
 }
 

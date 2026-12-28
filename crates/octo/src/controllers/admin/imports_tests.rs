@@ -28,7 +28,7 @@ async fn navidrome() -> MockServer {
         .await;
     Mock::given(path_regex("/rest/ping(\\.view)?$"))
         .respond_with(json(
-            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#,
+            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#,
         ))
         .mount(&server)
         .await;
@@ -63,7 +63,7 @@ async fn navidrome() -> MockServer {
 
 struct Rig {
     _navidrome: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -92,7 +92,7 @@ async fn rig_with(family: bool) -> Rig {
     );
     Rig {
         _navidrome: server,
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
     }
 }
@@ -194,7 +194,14 @@ async fn the_dashboard_and_subsonic_import_actions_toggle_the_same_streaming_sna
     assert_eq!(detail["list"]["keepPlaylist"], false);
     assert_eq!(detail["list"]["getMissing"], false);
     assert!(rig.state.imports.streaming_lists("bob").is_empty());
-    assert_eq!(rig.state.imports.overview("alice").trickle.queued, 0);
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        0
+    );
 
     let off = get(
         &rig.app,
@@ -221,7 +228,10 @@ async fn the_dashboard_shows_the_signed_in_persons_lists_and_adds_a_file() {
         .await;
     assert_eq!(upload.status, StatusCode::OK, "{}", upload.text());
     let added = upload.json();
-    assert_eq!(added["message"], "Added Gym, 2 songs.");
+    assert_eq!(
+        added["message"],
+        "Added Gym, 2 songs. 1 on this server · 1 plays from the web."
+    );
     let list_id = added["listId"].as_str().expect("an id").to_string();
 
     let auth = [("X-Octo-Browse-Token", token.as_str()), ("X-Octo-Admin", "1")];
@@ -508,8 +518,13 @@ async fn the_apps_get_the_export_services() {
     let services = envelope["importServices"]["services"]
         .as_array()
         .expect("services");
-    assert_eq!(services.len(), 10);
+    assert_eq!(services.len(), 11);
     assert_eq!(services[0]["id"], "spotify");
+    assert_eq!(services[10]["id"], "yandex-music");
+    assert_eq!(
+        services[10]["exportUrl"],
+        "https://www.tunemymusic.com/transfer/yandex-music-to-file"
+    );
     assert_eq!(
         services[4]["exportUrl"],
         "https://www.tunemymusic.com/transfer/tidal-to-file"
@@ -542,7 +557,10 @@ async fn an_app_pastes_a_list_and_reads_it_back() {
     .json();
     let answer = &pasted["subsonic-response"]["importAction"];
     assert_eq!(answer["ok"], true, "{pasted}");
-    assert_eq!(answer["message"], "Added Gym, 2 songs.");
+    assert_eq!(
+        answer["message"],
+        "Added Gym, 2 songs. 1 on this server · 1 plays from the web."
+    );
     let lists = get(&rig.app, &format!("/rest/getImports?{AUTH}")).await.json();
     let list = &lists["subsonic-response"]["imports"]["lists"][0];
     assert_eq!(list["name"], "Gym");
@@ -561,7 +579,7 @@ async fn an_app_pastes_a_list_and_reads_it_back() {
         .json();
     assert_eq!(
         unnamed["subsonic-response"]["importAction"]["message"],
-        "Added Pasted list, 1 songs."
+        "Added Pasted list, 1 song."
     );
 
     let empty = get(&rig.app, &format!("/rest/importText?{AUTH}&text=%23%20nothing"))
@@ -595,7 +613,10 @@ async fn an_app_uploads_a_file_as_a_multipart_form() {
     let reply = csv.json();
     let answer = &reply["subsonic-response"]["importAction"];
     assert_eq!(answer["ok"], true, "{answer}");
-    assert_eq!(answer["message"], "Added Gym, 2 songs.");
+    assert_eq!(
+        answer["message"],
+        "Added Gym, 2 songs. 1 on this server · 1 plays from the web."
+    );
     assert_eq!(answer["count"], 2);
 
     // A part with no file name takes the name parameter.
@@ -611,7 +632,7 @@ async fn an_app_uploads_a_file_as_a_multipart_form() {
         .json();
     assert_eq!(
         txt["subsonic-response"]["importAction"]["message"],
-        "Added Mine, 1 songs."
+        "Added Mine, 1 song."
     );
 
     let unreadable = rig
@@ -646,7 +667,14 @@ async fn an_app_uploads_a_file_as_a_multipart_form() {
         .json();
     assert_eq!(wrong["subsonic-response"]["error"]["code"], 40);
     // Nothing was added for a refused caller.
-    assert_eq!(rig.state.imports.overview("alice").lists.len(), 2);
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .lists
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -663,7 +691,10 @@ async fn the_dashboard_pastes_a_list_and_lists_the_export_services() {
     )
     .await;
     assert_eq!(pasted.status, StatusCode::OK, "{}", pasted.text());
-    assert_eq!(pasted.json()["message"], "Added Road trip, 2 songs.");
+    assert_eq!(
+        pasted.json()["message"],
+        "Added Road trip, 2 songs. 1 on this server · 1 plays from the web."
+    );
 
     let empty = send(
         &rig.app,
@@ -679,7 +710,7 @@ async fn the_dashboard_pastes_a_list_and_lists_the_export_services() {
     let services = send(&rig.app, Method::GET, "/api/admin/imports/services", &auth, None).await;
     assert_eq!(services.status, StatusCode::OK);
     let services = services.json();
-    assert_eq!(services["services"].as_array().expect("services").len(), 10);
+    assert_eq!(services["services"].as_array().expect("services").len(), 11);
     assert!(services.get("spotifyConnect").is_none(), "{services}");
 
     for (verb, uri) in [
@@ -693,7 +724,7 @@ async fn the_dashboard_pastes_a_list_and_lists_the_export_services() {
 }
 
 #[tokio::test]
-async fn the_apps_are_told_imports_are_at_versions_one_and_two() {
+async fn the_apps_are_told_imports_are_at_versions_one_to_three() {
     let rig = rig().await;
     let doc = get(
         &rig.app,
@@ -708,7 +739,7 @@ async fn the_apps_are_told_imports_are_at_versions_one_and_two() {
         .find(|e| e["name"] == "octoImports")
         .cloned()
         .expect("octoImports");
-    assert_eq!(imports["versions"], serde_json::json!([1, 2]));
+    assert_eq!(imports["versions"], serde_json::json!([1, 2, 3]));
 }
 
 // ---- Importing for someone else (for=<Navidrome username>) ------------------------------------
@@ -725,7 +756,7 @@ impl Rig {
     fn list_names(&self, user: &str) -> Vec<String> {
         self.state
             .imports
-            .overview(user)
+            .overview(user, octo_core::i18n::Lang::En)
             .lists
             .iter()
             .map(|list| list.name.clone())
@@ -833,7 +864,7 @@ async fn for_another_user_makes_the_list_its_playlist_and_its_downloads_theirs()
     )
     .await;
     assert_eq!(playlist.status, StatusCode::OK, "{}", playlist.text());
-    let kept = rig.state.imports.overview("Bob");
+    let kept = rig.state.imports.overview("Bob", octo_core::i18n::Lang::En);
     assert_eq!(kept.lists[0].playlist_id.as_deref(), Some("pl-1"));
     assert_eq!(kept.lists[0].playlist_note, None, "the playlist is Bob's");
 
@@ -846,8 +877,22 @@ async fn for_another_user_makes_the_list_its_playlist_and_its_downloads_theirs()
     )
     .await;
     assert_eq!(fetch.status, StatusCode::OK, "{}", fetch.text());
-    assert_eq!(rig.state.imports.overview("Bob").trickle.queued, 1);
-    assert_eq!(rig.state.imports.overview("alice").trickle.queued, 0);
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("Bob", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        1
+    );
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        0
+    );
     // Bob is no Family member, so his songs go to the shared library, as his own import's do.
     assert_eq!(
         rig.state.heart_acquisition_coordinator.import_target("Bob"),
@@ -898,7 +943,14 @@ async fn a_name_navidrome_does_not_know_is_refused() {
     }
     assert!(rig.list_names("alice").is_empty());
     assert!(rig.list_names("nobody").is_empty());
-    assert_eq!(rig.state.imports.overview("alice").trickle.state, "idle");
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .trickle
+            .state,
+        "idle"
+    );
 }
 
 #[tokio::test]
@@ -1026,6 +1078,98 @@ async fn the_lists_and_their_songs_follow_for() {
     assert_eq!(rig.list_names("alice"), ["Mine"]);
 }
 
+/// [`rig`] in Octo mode: the settings still name the fake Navidrome, and three accounts exist.
+async fn rig_octo() -> Rig {
+    let server = navidrome().await;
+    let state = AppState::for_tests_with(
+        AppSettings {
+            server: octo_core::settings::ServerSettings {
+                mode: octo_core::settings::ServerMode::Octo,
+                ..Default::default()
+            },
+            subsonic: SubsonicSettings {
+                url: Some(server.uri()),
+                admin_username: Some("admin".into()),
+                admin_password: Some("synthetic".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        TestServices::default(),
+    );
+    state.settings.fix_startup_mode();
+    for (name, admin) in [("alice", true), ("bob", false), ("carl", false)] {
+        state
+            .accounts
+            .create_user(crate::services::accounts::CreateUserInput {
+                username: name.to_string(),
+                password: "ImportPass123".to_string(),
+                display_name: name.to_uppercase(),
+                email: format!("{name}@example.com"),
+                is_admin: admin,
+                roles: crate::services::accounts::UserRoles::default(),
+                library_ids: vec![1],
+            })
+            .await
+            .expect("an account");
+    }
+    Rig {
+        _navidrome: server,
+        app: app((*state).clone()),
+        state,
+    }
+}
+
+#[tokio::test]
+async fn octo_mode_imports_list_people_from_accounts_and_ask_no_navidrome() {
+    let rig = rig_octo().await;
+    let asked = rig
+        ._navidrome
+        .received_requests()
+        .await
+        .map_or(0, |all| all.len());
+    let token = rig.sign_in("alice");
+    let auth = Rig::auth(&token);
+
+    let people = send(&rig.app, Method::GET, "/api/admin/imports/people", &auth, None).await;
+    assert_eq!(people.status, StatusCode::OK, "{}", people.text());
+    let listed = people.json();
+    let names: Vec<&str> = listed["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .map(|user| user["username"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["alice", "bob", "carl"]);
+    assert_eq!(people.json()["problem"], serde_json::Value::Null);
+
+    let for_bob = send(&rig.app, Method::GET, "/api/admin/imports?for=bob", &auth, None).await;
+    assert_eq!(for_bob.status, StatusCode::OK, "{}", for_bob.text());
+    assert_eq!(for_bob.json()["user"], "bob");
+    let nobody = send(
+        &rig.app,
+        Method::GET,
+        "/api/admin/imports?for=nobody",
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(nobody.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        nobody.json()["error"],
+        "There is no user named nobody on this server."
+    );
+
+    assert_eq!(
+        rig._navidrome
+            .received_requests()
+            .await
+            .map_or(0, |all| all.len()),
+        asked,
+        "Navidrome was not asked"
+    );
+}
+
 /// A Family member who adds songs at once.
 fn family_member(name: &str) -> crate::services::family::Member {
     crate::services::family::Member {
@@ -1070,8 +1214,22 @@ async fn a_family_members_import_goes_to_their_own_library() {
     )
     .await;
     assert_eq!(fetch.status, StatusCode::OK, "{}", fetch.text());
-    assert_eq!(rig.state.imports.overview("alex").trickle.queued, 1);
-    assert_eq!(rig.state.imports.overview("admin").trickle.queued, 0);
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alex", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        1
+    );
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("admin", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        0
+    );
     // The trickle fetches each job into its owner's import target: Alex's own library.
     assert_eq!(
         rig.state.heart_acquisition_coordinator.import_target("alex"),
@@ -1146,7 +1304,8 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         TestServices::default(),
     );
     let settings = state.settings.clone();
-    Arc::get_mut(&mut state.inner)
+    state
+        .services_mut()
         .expect("nothing else holds a fresh test state")
         .acoust_id = Arc::new(AcoustIdClient::with_built_in_key(
         Arc::new(AcoustIdRateLimitHandler::new(
@@ -1155,7 +1314,7 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         settings,
         Some("octo-key"),
     ));
-    let app = app(state.clone());
+    let app = app((*state).clone());
     let token = state.browse_sessions.create("alice");
     let auth = [("X-Octo-Browse-Token", token.as_str()), ("X-Octo-Admin", "1")];
 
@@ -1178,4 +1337,150 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         .await
         .json();
     assert!(page["overview"].get("acoustIdKey").is_none(), "{page}");
+}
+
+#[tokio::test]
+async fn auto_refresh_toggles_only_for_public_link_lists() {
+    let rig = rig().await;
+    let token = rig.sign_in("alice");
+    let auth = Rig::auth(&token);
+
+    let pasted = send(
+        &rig.app,
+        Method::POST,
+        "/api/admin/imports/text",
+        &auth,
+        Some(TWO_SONGS),
+    )
+    .await
+    .json();
+    let manual_id = pasted["listId"].as_str().unwrap();
+    let refused = send(
+        &rig.app,
+        Method::POST,
+        &format!("/api/admin/imports/lists/{manual_id}/auto-refresh"),
+        &auth,
+        Some(r#"{"on":true}"#),
+    )
+    .await
+    .json();
+    assert_eq!(refused["ok"], false);
+
+    rig.state
+        .imports
+        .store()
+        .save(crate::services::imports::ImportList {
+            id: "link-playlist-sp1".into(),
+            owner: "alice".into(),
+            name: "Daily Mix".into(),
+            source: crate::services::imports::import_models::import_sources::LINK.into(),
+            source_ref: Some("https://open.spotify.com/playlist/sp1".into()),
+            ..Default::default()
+        });
+    let on = send(
+        &rig.app,
+        Method::POST,
+        "/api/admin/imports/lists/link-playlist-sp1/auto-refresh",
+        &auth,
+        Some(r#"{"on":true}"#),
+    )
+    .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.text());
+    assert_eq!(on.json()["ok"], true);
+    let detail = send(
+        &rig.app,
+        Method::GET,
+        "/api/admin/imports/lists/link-playlist-sp1",
+        &auth,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(detail["list"]["autoRefresh"], true);
+
+    let off = get(
+        &rig.app,
+        "/rest/importAction.view?u=alice&t=good&s=salt&v=1.16.1&c=test&action=autoRefresh&id=link-playlist-sp1&on=false",
+    )
+    .await
+    .json();
+    assert_eq!(off["subsonic-response"]["importAction"]["ok"], true);
+    assert!(
+        !rig.state
+            .imports
+            .store()
+            .get("alice", "link-playlist-sp1")
+            .unwrap()
+            .auto_refresh
+    );
+}
+
+/// Fails without the change: the apps had no `streamAll` or `fetchAll`, `getImports` had no
+/// totals, and answers named no lists and no wait.
+#[tokio::test]
+async fn the_apps_stream_and_keep_every_list_in_one_call() {
+    let rig = rig().await;
+    let action = |rest: &str| format!("/rest/importAction?{AUTH}&{rest}");
+    let pasted = get(
+        &rig.app,
+        &format!(
+            "/rest/importText?{AUTH}&name=Gym&text=Massive%20Attack%20-%20Teardrop%0ANobody%20-%20Nothing"
+        ),
+    )
+    .await
+    .json();
+    let answer = &pasted["subsonic-response"]["importAction"];
+    let id = answer["listId"].as_str().expect("an id").to_string();
+    assert_eq!(answer["listIds"], serde_json::json!([id]));
+    let off = get(&rig.app, &action(&format!("action=stream&id={id}&on=false")))
+        .await
+        .json();
+    assert_eq!(
+        off["subsonic-response"]["importAction"]["message"],
+        "Songs not on this server no longer play from this list."
+    );
+
+    let streamed = get(&rig.app, &action("action=streamAll")).await.json();
+    let streamed = &streamed["subsonic-response"]["importAction"];
+    assert_eq!(streamed["ok"], true, "{streamed}");
+    assert_eq!(streamed["count"], 1);
+    assert_eq!(streamed["listIds"], serde_json::json!([id]));
+    let again = get(&rig.app, &action("action=streamAll")).await.json();
+    assert_eq!(
+        again["subsonic-response"]["importAction"]["message"],
+        "Every list already plays from the web."
+    );
+
+    let kept = get(&rig.app, &action("action=fetchAll")).await.json();
+    let kept = &kept["subsonic-response"]["importAction"];
+    assert_eq!(kept["ok"], true, "{kept}");
+    assert_eq!(kept["message"], "Octo will keep 1 song here, up to 20 an hour.");
+    assert_eq!(kept["count"], 1);
+    assert_eq!(kept["etaHours"], 1);
+    let page = get(&rig.app, &format!("/rest/getImports?{AUTH}")).await.json();
+    let totals = &page["subsonic-response"]["imports"]["totals"];
+    assert_eq!(
+        (
+            totals["onServer"].as_u64(),
+            totals["saving"].as_u64(),
+            totals["playsFromWeb"].as_u64(),
+            totals["waiting"].as_u64()
+        ),
+        (Some(1), Some(1), Some(0), Some(0)),
+        "{totals}"
+    );
+    assert_eq!(totals["etaHoursLeft"], 1);
+    assert_eq!(
+        (totals["keepable"].as_u64(), totals["noCopy"].as_u64()),
+        (Some(0), Some(0)),
+        "{totals}"
+    );
+    assert_eq!(totals["destination"], "shared");
+    assert!(totals["roomFor"].is_null(), "{totals}");
+
+    let stopped = get(&rig.app, &action("action=fetchAll&on=false")).await.json();
+    assert_eq!(
+        stopped["subsonic-response"]["importAction"]["message"],
+        "Stopped. 1 waiting song was taken back."
+    );
 }

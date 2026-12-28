@@ -14,14 +14,16 @@
 //! // ... the genre plan and the cover chain, awaited ...
 //! write_song(&mut file, &song, &genres, filed_elsewhere);
 //! if let Some((bytes, mime)) = embed { embed_cover(&mut file, bytes, &mime); }
-//! file.save()?;
+//! file.save_to_handle(&mut staged)?;
 //! ```
 
 use std::path::Path;
 
+use super::committer::TagCommitter;
 use octo_core::fingerprint::VerificationResult;
 use octo_core::models::domain::Song;
 
+use octo_core::common::CatalogNames;
 use octo_core::common::layout::song_year;
 use octo_core::common::song_identity::SongIdentity;
 
@@ -31,7 +33,7 @@ use super::credit_names;
 use super::field_names::{self, FieldName};
 use super::release_fact_tags;
 use super::tag_file::{TagError, TagFile, TagPicture};
-use super::tag_writer_extras::{self as extras, TagFields};
+use super::tag_writer_extras::{self as extras, SortName, TagFields};
 
 /// What the genre step decided for the genre frame: the genre plan's action, or, with the
 /// feature off, the song's own genre (`Write` of that one genre) or nothing (`Keep`).
@@ -43,6 +45,19 @@ pub enum GenreWrite {
     Write(Vec<String>),
     /// Remove every genre: destructive, so the caller logs it.
     Clear,
+}
+
+/// The names a song filed in its own language is sorted by, which the library server also searches:
+/// the catalog's title and album ("Party Animal" for 派對動物), and the artists in Latin letters.
+fn write_sort_names(file: &mut TagFile, names: &CatalogNames) {
+    for (sort, name) in [
+        (SortName::TITLE, &names.title),
+        (SortName::ALBUM, &names.album),
+        (SortName::ARTIST, &names.artist_sort),
+        (SortName::ALBUM_ARTIST, &names.album_artist_sort),
+    ] {
+        extras::set_sort_name(file, sort, name);
+    }
 }
 
 /// The tag body of a download: the Song's fields onto the open file, in a fixed order (a new
@@ -92,6 +107,9 @@ pub fn write_song(file: &mut TagFile, song: &Song, genres: &GenreWrite, filed_el
     // The file's own other names for what was just written would be second values the library
     // server reads beside it, and split the album from tracks that lack them.
     credit_names::tidy_written(file, &credits, written);
+    if let Some(names) = &song.catalog_names {
+        write_sort_names(file, names);
+    }
 
     // Only write the track number when we actually have one, and only pair the total with it
     //: avoids a bogus "0/11" when Deezer's search result carried the album total but not this
@@ -276,18 +294,32 @@ pub fn front_cover(file: &TagFile) -> Option<TagPicture> {
 
 /// The album gain rewrite of one file: the album gain and peak, in place, so the library
 /// server keeps the file's id.
-pub fn write_album_gain(path: &Path, gain_db: f64, peak: f64) -> Result<(), TagError> {
-    let mut file = TagFile::open(path)?;
-    extras::set_replay_gain(&mut file, None, None, Some(gain_db), Some(peak));
-    file.save()
+pub fn write_album_gain(
+    tags: &dyn TagCommitter,
+    path: &Path,
+    gain_db: f64,
+    peak: f64,
+) -> Result<(), TagError> {
+    tags.commit(path, &mut |file| {
+        extras::set_replay_gain(file, None, None, Some(gain_db), Some(peak));
+        Ok(())
+    })
 }
 
 /// The album-level rewrite of one placed file, in place so the library server keeps the file's
 /// id: the tag body written again from the song, its genres and cover kept, with every
 /// album-level field the song leaves empty taken off, so each track of an album ends with
 /// exactly the same ones.
-pub fn write_album_facts(path: &Path, song: &Song) -> Result<(), TagError> {
-    let mut file = TagFile::open(path)?;
+pub fn write_album_facts(tags: &dyn TagCommitter, path: &Path, song: &Song) -> Result<(), TagError> {
+    tags.commit(path, &mut |file| {
+        album_facts_onto(file, song);
+        Ok(())
+    })
+}
+
+/// The album-level rewrite of [`write_album_facts`], on opened tags.
+fn album_facts_onto(file: &mut TagFile, song: &Song) {
+    let file = &mut *file;
     let blank = |value: &Option<String>| is_null_or_white_space(value.as_deref());
     for (field, value) in [
         (TagFields::LABEL, &song.label),
@@ -298,22 +330,22 @@ pub fn write_album_facts(path: &Path, song: &Song) -> Result<(), TagError> {
         (TagFields::RELEASE_COUNTRY, &song.release_country),
     ] {
         if blank(value) {
-            extras::set_or_clear_text(&mut file, field, None);
+            extras::set_or_clear_text(file, field, None);
         }
     }
     let album_is_release =
         !blank(&song.music_brainz_release_group_id) && VerificationResult::album_is_from_release(song);
     if !album_is_release {
-        extras::set_or_clear_text(&mut file, TagFields::RELEASE_GROUP_ID, None);
+        extras::set_or_clear_text(file, TagFields::RELEASE_GROUP_ID, None);
     }
     if !album_is_release || song.music_brainz_album_artist_ids.is_empty() {
-        extras::set_or_clear_text(&mut file, TagFields::ALBUM_ARTIST_ID, None);
+        extras::set_or_clear_text(file, TagFields::ALBUM_ARTIST_ID, None);
     }
     if !album_is_release || blank(&song.music_brainz_release_track_id) {
-        extras::set_or_clear_text(&mut file, TagFields::RELEASE_TRACK_ID, None);
+        extras::set_or_clear_text(file, TagFields::RELEASE_TRACK_ID, None);
     }
     if blank(&song.original_date) {
-        extras::clear_original_date(&mut file);
+        extras::clear_original_date(file);
     }
     if song_year(song).is_none() {
         file.set_year(0);
@@ -324,8 +356,7 @@ pub fn write_album_facts(path: &Path, song: &Song) -> Result<(), TagError> {
     if song.total_discs.is_none() {
         file.set_disc_count(0);
     }
-    write_song(&mut file, song, &GenreWrite::Keep, false);
-    file.save()
+    write_song(file, song, &GenreWrite::Keep, false);
 }
 
 /// The lyrics in the song's own tags, or an error when the file cannot be read as audio.
@@ -334,10 +365,11 @@ pub fn read_lyrics(path: &Path) -> Result<Option<String>, TagError> {
 }
 
 /// Writes the lyrics into the song's own tags and saves: None or empty removes them.
-pub fn write_lyrics(path: &Path, lyrics: Option<&str>) -> Result<(), TagError> {
-    let mut file = TagFile::open(path)?;
-    file.set_lyrics(lyrics);
-    file.save()
+pub fn write_lyrics(tags: &dyn TagCommitter, path: &Path, lyrics: Option<&str>) -> Result<(), TagError> {
+    tags.commit(path, &mut |file| {
+        file.set_lyrics(lyrics);
+        Ok(())
+    })
 }
 
 /// The branches of the tag body the fixture scenarios do not reach. The tests of the whole
@@ -353,7 +385,7 @@ mod tests {
         let path = write(dir, "song.flac", &flac());
         let mut file = TagFile::open(&path).expect("opens");
         extras::set_compilation(&mut file, true);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path
     }
 
@@ -380,7 +412,7 @@ mod tests {
             };
             let mut file = TagFile::open(&path).expect("opens");
             write_song(&mut file, &song, &GenreWrite::Keep, false);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
             assert_eq!(
                 extras::is_compilation(&TagFile::open(&path).expect("opens")),
                 expected,
@@ -401,7 +433,7 @@ mod tests {
                 // The peer's own year, which the song's must replace.
                 let mut file = TagFile::open(&path).expect("opens");
                 file.set_year(1999);
-                file.save().expect("saved");
+                file.save_fixture().expect("saved");
                 let song = Song {
                     title: "All The Stars".into(),
                     year,
@@ -410,7 +442,7 @@ mod tests {
                 };
                 let mut file = TagFile::open(&path).expect("opens");
                 write_song(&mut file, &song, &GenreWrite::Keep, false);
-                file.save().expect("saved");
+                file.save_fixture().expect("saved");
                 assert_eq!(
                     TagFile::open(&path).expect("opens").year(),
                     expected,
@@ -438,7 +470,7 @@ mod tests {
         };
         let mut file = TagFile::open(&path).expect("opens");
         write_song(&mut file, &song, &GenreWrite::Clear, false);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
 
         let mut file = TagFile::open(&path).expect("opens");
         assert_eq!(file.music_brainz_release_group_id(), None);
@@ -472,7 +504,7 @@ mod tests {
         };
         let mut file = TagFile::open(&path).expect("opens");
         write_song(&mut file, &edition, &GenreWrite::Write(vec!["Pop".into()]), false);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
 
         let album = Song {
             track: Some(5),
@@ -488,7 +520,7 @@ mod tests {
             music_brainz_album_artist_ids: Vec::new(),
             ..edition
         };
-        write_album_facts(&path, &album).expect("rewritten");
+        write_album_facts(&crate::tags::FixtureCommitter, &path, &album).expect("rewritten");
 
         let file = TagFile::open(&path).expect("opens");
         assert_eq!((file.track(), file.track_count(), file.year()), (5, 13, 2020));
@@ -511,7 +543,7 @@ mod tests {
     fn the_album_gain_is_written_in_place_and_a_cover_is_the_front_cover() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = write(dir.path(), "song.flac", &flac());
-        write_album_gain(&path, -7.25, 0.5).expect("written");
+        write_album_gain(&crate::tags::FixtureCommitter, &path, -7.25, 0.5).expect("written");
         let mut file = TagFile::open(&path).expect("opens");
         assert_eq!(
             extras::read_text(&file, TagFields::ALBUM_GAIN).as_deref(),
@@ -524,7 +556,7 @@ mod tests {
         assert_eq!(front_cover(&file), None);
 
         embed_cover(&mut file, vec![0xFF, 0xD8, 0xFF, 0xD9], "image/jpeg");
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         let cover = front_cover(&TagFile::open(&path).expect("opens")).expect("a cover");
         assert_eq!(
             cover,

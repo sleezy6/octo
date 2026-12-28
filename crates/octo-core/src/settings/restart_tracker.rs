@@ -19,12 +19,13 @@ pub struct RestartTracker {
 impl RestartTracker {
     /// Keys whose consumers capture the value when they are constructed. Keep in step with the
     /// dashboard's data-restart markers, which name the same settings as "Section.Key".
-    pub const KEYS: [&'static str; 21] = [
-        "Library:DownloadPath", // BaseDownloadService, LocalLibraryService, PlaylistSyncService
-        "YouTube:ShimUrl",      // YouTubeResolver
-        "YouTube:Enabled",      // YouTubeResolver and YouTubeMusicClient, captured with the address
-        "Subsonic:Url",         // live in most places; a restart is still the safe advice
-        "Subsonic:LibraryPath", //
+    pub const KEYS: [&'static str; 23] = [
+        "Server:Mode",                    // Operating mode (Navidrome vs Octo) is decided at startup
+        "Library:DownloadPath",           // BaseDownloadService, LocalLibraryService, PlaylistSyncService
+        "YouTube:ShimUrl",                // YouTubeResolver
+        "YouTube:Enabled",                // YouTubeResolver and YouTubeMusicClient, captured with the address
+        "Subsonic:Url",                   // live in most places; a restart is still the safe advice
+        "Subsonic:LibraryPath",           //
         "Subsonic:WaitForLosslessOnPlay", // SubsonicResponseBuilder, deliberately
         // Where outside songs play from and what their rows declare, read together at startup
         // (AppSettings::deezer_stream). A new ARL alone plays at once; it is listed because the
@@ -41,6 +42,7 @@ impl RestartTracker {
         "Soulseek:DownloadTimeoutSeconds",
         "Soulseek:MinFileSizeBytes",
         "Soulseek:PreferredExtension",
+        "Soulseek:PreferHigherResolution",
         "LibraryActions:Enabled", // the playlist worker decides once, at start
         "LibraryActions:PlaylistsEnabled",
         "LibraryActions:PollIntervalSeconds",

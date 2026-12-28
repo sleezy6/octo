@@ -219,6 +219,25 @@ fn held_file(dir: &tempfile::TempDir, name: &str) -> String {
     path.to_string_lossy().to_string()
 }
 
+/// Runs `server` as an Octo that then stops: on a runtime of its own, shut down before this
+/// returns, so nothing it started (a keep it began carrying out, a stamp of a held file) writes
+/// its holds file after the restart.
+fn before_a_restart(server: impl FnOnce() + Send) {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                runtime.block_on(async move { server() });
+                drop(runtime);
+            })
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    });
+}
+
 fn users(record: &HeldAcquisition) -> Vec<String> {
     record.holders.iter().map(|holder| holder.user.clone()).collect()
 }
@@ -301,6 +320,9 @@ fn share_goes_then_lands(rig: &Rig, music: &std::path::Path) -> (Taken, Cancella
                 files: request.place().held_files.clone(),
                 lidarr: Vec::new(),
                 users: Vec::new(),
+                origins: Vec::new(),
+                hold_refusals: 0,
+                mornye_refused: false,
             }
             .into());
         }
@@ -536,7 +558,7 @@ async fn a_restart_between_the_call_and_the_keep_finishes_the_keep() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let file = dir.path().join("soulseek-holds.json");
     let night = held_file(&dir, "night");
-    {
+    before_a_restart(|| {
         let before = rig_over(
             Arc::new(SoulseekHoldStore::new(Some(&file))),
             Arc::new(AcquisitionTracker::new(None, Clock::system())),
@@ -545,7 +567,6 @@ async fn a_restart_between_the_call_and_the_keep_finishes_the_keep() {
             .holds
             .hold(song_hold("help", WaitingFor::AcoustIdOff, &["brandon"]));
         before.holds.hold(album_track("night", &night, &["brandon"]));
-        // Nothing carries a keep out before the restart.
         assert_eq!(
             before.coordinator.keep_anyway("soulseek:help", "brandon"),
             KeepAnyway::Keeping
@@ -554,7 +575,7 @@ async fn a_restart_between_the_call_and_the_keep_finishes_the_keep() {
             before.coordinator.keep_anyway("soulseek:help-album", "brandon"),
             KeepAnyway::Keeping
         );
-    }
+    });
     let saved = SoulseekHoldStore::new(Some(&file));
     let asked: Vec<Vec<String>> = saved
         .snapshot()
@@ -623,6 +644,9 @@ async fn a_busy_shim_holds_the_keep_with_its_line_until_its_round_keeps_it() {
                 files: Vec::new(),
                 lidarr: Vec::new(),
                 users: vec!["brandon".into()],
+                origins: Vec::new(),
+                hold_refusals: 0,
+                mornye_refused: false,
             }
             .into());
         }
@@ -1133,5 +1157,91 @@ async fn an_imports_hold_held_again_for_its_folder_waits_and_runs_again_once_bac
     let taken = taken.lock().clone();
     assert_eq!(taken.len(), 2, "run once more, once the share was back");
     assert_eq!(taken[1].place().held_files, [held]);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn keep_heard_audio_preserves_hold_and_shows_honest_storage_error_instead_of_heard_gone() {
+    use crate::services::common::base_download_service::placement::{
+        STORAGE_FULL_MESSAGE, StorageWriteError,
+    };
+    use crate::services::gate::gated_fs::OsErrno;
+
+    let rig = memory_rig();
+    let record = rig
+        .holds
+        .hold(song_hold("help", WaitingFor::AcoustIdOff, &["brandon"]));
+    rig.coordinator.hold_row_for(&record);
+    let key = record.key();
+
+    let (taken, stop) = work(&rig, |_request| {
+        Err(anyhow::Error::new(StorageWriteError {
+            user_message: STORAGE_FULL_MESSAGE,
+            errno: Some(OsErrno::NoSpc),
+            detail: "enospc".into(),
+        }))
+    });
+
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help", "brandon"),
+        KeepAnyway::Keeping
+    );
+    until(|| !taken.lock().is_empty()).await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+
+    let kept = rig
+        .holds
+        .get(&key)
+        .expect("hold must be preserved on storage failure");
+    assert!(
+        kept.keep_requested.is_empty(),
+        "failed keep attempt clears keep_requested so user can retry"
+    );
+    assert_eq!(kept.holders.len(), 1);
+    assert!(rig.tracker.is_held("soulseek", "help"));
+    assert_eq!(
+        rig.tracker.note_of("soulseek", "help").as_deref(),
+        Some(STORAGE_FULL_MESSAGE)
+    );
+    assert_ne!(
+        rig.tracker.note_of("soulseek", "help").as_deref(),
+        Some(HEARD_GONE)
+    );
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn keep_held_file_preserves_hold_and_shows_honest_storage_error() {
+    use crate::services::common::base_download_service::placement::{
+        STORAGE_PERMISSION_MESSAGE, StorageWriteError,
+    };
+    use crate::services::gate::gated_fs::OsErrno;
+
+    let rig = memory_rig();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let held = held_file(&dir, "help");
+    let key = help_holding(&rig, &held).key();
+
+    let (taken, stop) = work(&rig, |_request| {
+        Err(anyhow::Error::new(StorageWriteError {
+            user_message: STORAGE_PERMISSION_MESSAGE,
+            errno: Some(OsErrno::Acces),
+            detail: "eacces".into(),
+        }))
+    });
+
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help", "brandon"),
+        KeepAnyway::Keeping
+    );
+    until(|| !taken.lock().is_empty()).await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+
+    let kept = rig.holds.get(&key).expect("hold preserved");
+    assert!(kept.keep_requested.is_empty());
+    assert_eq!(
+        rig.tracker.note_of("soulseek", "help").as_deref(),
+        Some(STORAGE_PERMISSION_MESSAGE)
+    );
     stop.cancel();
 }

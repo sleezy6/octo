@@ -1,5 +1,8 @@
 //! What happened, in domain terms, for the notification sinks.
 
+use crate::family::failure::FailureFacts;
+use crate::i18n::Lang;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NotificationEventType {
     DownloadStarted,
@@ -24,6 +27,8 @@ pub enum NotificationEventType {
     FamilyRequestFailed,
     /// A device was seen for the first time: a member's new device, or a new app of the owner.
     FamilyDeviceNew,
+    /// A member left the family on their own, from an app or the Family page.
+    FamilyMemberLeft,
     /// Mornye could not pass its check for a gateway: once per stretch of it failing. `detail`
     /// carries the words.
     MornyeCheck,
@@ -84,6 +89,12 @@ pub struct NotificationEvent {
 
     /// An approver's note to the member.
     pub family_note: Option<String>,
+
+    /// Why a family request failed, rendered in `lang`.
+    pub failure: Option<FailureFacts>,
+
+    /// The language a family event's words are in: the language its reader last used.
+    pub lang: Lang,
 }
 
 impl NotificationEvent {
@@ -110,6 +121,8 @@ impl NotificationEvent {
             requested_by: None,
             family_member: None,
             family_note: None,
+            failure: None,
+            lang: Lang::En,
         }
     }
 }

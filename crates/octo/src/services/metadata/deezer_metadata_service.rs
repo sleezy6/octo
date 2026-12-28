@@ -236,6 +236,8 @@ struct Inner {
     isrc_source: std::sync::OnceLock<Arc<dyn IsrcSource>>,
     in_flight_counts: InFlight<Option<i32>>,
     in_flight_albums: InFlight<AlbumLookup>,
+    /// Artists' whole album lists on their way (`deezer_metadata_service_complete.rs`).
+    whole_lists: InFlight<Vec<AlbumHit>>,
 
     /// Calls running, by lane and address: a caller asking for what another is already
     /// asking joins it instead of spending a second request of the budget.
@@ -295,6 +297,7 @@ impl DeezerMetadataService {
                 isrc_source: std::sync::OnceLock::new(),
                 in_flight_counts: InFlight::new(),
                 in_flight_albums: InFlight::new(),
+                whole_lists: InFlight::new(),
                 in_flight_calls: InFlight::new(),
                 in_flight_charts: InFlight::new(),
                 gateway,
@@ -393,6 +396,7 @@ impl DeezerMetadataService {
         let mut switches = reach.switches();
         let inner = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             while switches.changed().await.is_ok() {
                 let Some(inner) = inner.upgrade() else {
                     return;
@@ -1258,8 +1262,24 @@ impl DeezerMetadataService {
             }
         }
 
+        self.put(
+            generation,
+            total_key(deezer_artist_id),
+            Cached::Number(total),
+            POSITIVE_TTL,
+        );
+        if partial {
+            self.put(
+                generation,
+                short_key(deezer_artist_id, pages),
+                Cached::Number(None),
+                PARTIAL_TTL,
+            );
+        }
+
         // Said out loud, because a page that stops short otherwise looks like a whole career.
-        if let Some(all) = total
+        if pages > 1
+            && let Some(all) = total
             && all >= 0
             && all as usize > listed
         {
@@ -2094,18 +2114,37 @@ impl DeezerMetadataService {
         response
     }
 
+    /// One page of the catalog (`track/<id>`, `album/<id>`) as it reads in `language`, whatever
+    /// Tag language says: the names it has for that very track or album there. Not cached here.
+    pub async fn page_in(&self, path: &str, language: &str) -> DeezerAsked<Value> {
+        let url = format!("{}/{path}", self.base());
+        let response = self
+            .fetch_json_in(&url, AskFor::lane(false), true, Some(language))
+            .await;
+        self.note_answer(response.transient);
+        response.asked()
+    }
+
     async fn fetch_json_once(&self, url: &str, purpose: AskFor, after_permit: bool) -> DeezerResponse {
         // Genre names in album payloads localize to the caller's IP country
         // unless this header pins them. Read per request, so a settings
         // change reaches the next lookup without a restart.
         let language = accept_language_header::header_value(&self.inner.settings.current().metadata);
+        self.fetch_json_in(url, purpose, after_permit, language.as_deref())
+            .await
+    }
+
+    async fn fetch_json_in(
+        &self,
+        url: &str,
+        purpose: AskFor,
+        after_permit: bool,
+        language: Option<&str>,
+    ) -> DeezerResponse {
         let asked = if after_permit {
-            self.inner
-                .http
-                .get_after_permit_for(url, purpose, language.as_deref())
-                .await
+            self.inner.http.get_after_permit_for(url, purpose, language).await
         } else {
-            self.inner.http.get_for(url, purpose, language.as_deref()).await
+            self.inner.http.get_for(url, purpose, language).await
         };
         let answer = match asked {
             Ok(answer) => answer,
@@ -3148,6 +3187,11 @@ pub use charts::CHART_LIMIT;
 // The searches a person waits on, raced against Apple's catalog when Deezer goes quiet.
 #[path = "deezer_metadata_service_race.rs"]
 mod race;
+// An artist's whole album list, put together behind their page.
+#[path = "deezer_metadata_service_complete.rs"]
+mod complete;
+pub use complete::WholeList;
+use complete::{short_key, total_key};
 
 #[cfg(test)]
 #[path = "deezer_metadata_service_tests.rs"]

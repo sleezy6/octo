@@ -414,6 +414,7 @@ impl AcoustIdLink {
             path: Mutex::new(None),
             unwritable: AtomicBool::new(false),
             saved: AtomicBool::new(true),
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             generation: watch::channel(0).0,
             clock,
         }
@@ -479,6 +480,11 @@ impl AcoustIdLink {
     }
 
     /// Moves on every applied change.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings or lookup broadcast"
+    )]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.generation.subscribe()
     }
@@ -661,7 +667,7 @@ impl AcoustIdLink {
 
 /// Where the link is kept: `acoustid-link.json` in the config folder.
 pub fn link_file(config_dir: &Path) -> PathBuf {
-    config_dir.join("acoustid-link.json")
+    crate::services::config_folder::at(config_dir, "acoustid-link.json")
 }
 
 /// What the dashboard's AcoustID account row is drawn from.

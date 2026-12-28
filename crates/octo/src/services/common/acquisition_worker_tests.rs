@@ -1,6 +1,12 @@
 //! Parallel downloads, the worker part: the worker runs several requests only once slskd has
 //! proven it files each download in its own folder, and never more than the width.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
@@ -48,7 +54,7 @@ impl IDownloadService for HeldDownloads {
         _: bool,
         _: bool,
         _: Option<DownloadSource>,
-        _: &CancellationToken,
+        ct: &CancellationToken,
         _: Option<Vec<String>>,
         _: bool,
         _: Option<Arc<ReplacementHandoff>>,
@@ -57,9 +63,12 @@ impl IDownloadService for HeldDownloads {
         let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         let mut release = self.release.clone();
-        let _ = release.wait_for(|released| *released).await;
+        let outcome = tokio::select! {
+            _ = ct.cancelled() => Err(crate::services::common::OperationCanceled.into()),
+            _ = release.wait_for(|released| *released) => Ok("/music/x.flac".to_string()),
+        };
         self.inside.fetch_sub(1, Ordering::SeqCst);
-        Ok("/music/x.flac".to_string())
+        outcome
     }
 
     async fn download_album_with_source(
@@ -104,6 +113,7 @@ struct Running {
     release: watch::Sender<bool>,
     stopping: CancellationToken,
     worker: tokio::task::JoinHandle<anyhow::Result<()>>,
+    settings: Arc<SettingsStore>,
 }
 
 fn start_worker(width: i32) -> Running {
@@ -130,7 +140,7 @@ fn start_worker(width: i32) -> Running {
         Arc::new(ExternalIdRegistry::in_memory()),
         Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
         Some(concurrency),
-        settings,
+        Arc::clone(&settings),
     ));
     let stopping = CancellationToken::new();
     let worker = tokio::spawn(worker.run(stopping.clone()));
@@ -140,6 +150,7 @@ fn start_worker(width: i32) -> Running {
         release,
         stopping,
         worker,
+        settings,
     }
 }
 
@@ -167,7 +178,10 @@ async fn run(width: i32, requests: usize) {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(running.downloads.started.load(Ordering::SeqCst), width);
     running.release.send_replace(true);
-    let all = futures::future::join_all(done.iter().map(|completion| completion.wait()));
+    let all = futures::future::join_all(
+        done.iter()
+            .map(|completion| completion.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())),
+    );
     for outcome in tokio::time::timeout(Duration::from_secs(10), all)
         .await
         .expect("every request finishes")
@@ -322,9 +336,12 @@ async fn a_star_mornyes_check_kept_sends_no_failure_push_of_its_own() {
     let running = tokio::spawn(worker.run(stopping.clone()));
     for id in ["kept", "missing"] {
         let done = queue.enqueue("soulseek", id, true, false, true, None, true, None, false, None);
-        let outcome = tokio::time::timeout(Duration::from_secs(10), done.wait())
-            .await
-            .expect("the request finishes");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            done.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+        )
+        .await
+        .expect("the request finishes");
         assert!(outcome.is_err());
     }
     until({
@@ -373,9 +390,12 @@ async fn a_finished_download_ends_its_rounds_before_it_completes() {
     let completion = queue.enqueue(
         "soulseek", "song-1", true, false, true, None, true, None, false, None,
     );
-    let outcome = tokio::time::timeout(Duration::from_secs(10), completion.wait())
-        .await
-        .expect("the request finishes");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        completion.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+    )
+    .await
+    .expect("the request finishes");
     assert!(outcome.is_ok(), "{outcome:?}");
     assert_eq!(*ended.lock(), ["soulseek:song-1"]);
     drop(release);
@@ -419,4 +439,106 @@ async fn a_failed_downloads_push_names_who_asked_only_while_show_who_asked_is_on
     settings.set(off);
     let unnamed = worker.failed_event(&request, &failure).expect("a push");
     assert_eq!(unnamed.requested_by, None);
+}
+
+#[tokio::test]
+async fn the_worker_takes_nothing_while_saves_are_off_and_runs_both_after() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let running = start_worker(1);
+    set_outside_music(&running.settings, OutsideMusic::StreamOnly);
+    running.release.send_replace(true);
+    let queued: Vec<_> = ["song-0", "song-1"]
+        .iter()
+        .map(|id| {
+            running
+                .queue
+                .enqueue("soulseek", id, true, false, true, None, true, None, false, None)
+        })
+        .collect();
+
+    until(|| counted::waited() == 1).await;
+    assert_eq!(running.downloads.started.load(Ordering::SeqCst), 0);
+    assert!(
+        running.queue.is_in_flight("soulseek", "song-0"),
+        "still queued, row honest"
+    );
+
+    set_outside_music(&running.settings, OutsideMusic::StreamAndSave);
+    for completion in &queued {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            completion.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+        )
+        .await
+        .expect("in time")
+        .expect("the request succeeded");
+    }
+    assert_eq!(running.downloads.started.load(Ordering::SeqCst), 2);
+    running.stopping.cancel();
+}
+
+#[tokio::test]
+async fn cancelling_an_active_acquisition_aborts_its_worker_and_releases_the_slot() {
+    let running = start_worker(1);
+    let first = running.queue.enqueue(
+        "soulseek",
+        "stuck-1",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+    let second = running.queue.enqueue(
+        "soulseek",
+        "next-2",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+
+    // Wait until the first request is actively running inside the worker.
+    until(|| running.downloads.inside.load(Ordering::SeqCst) == 1).await;
+
+    // Cancel the running song; its cancellation token aborts the active execution and frees the slot.
+    let detached = running.queue.cancel_song("soulseek", "stuck-1");
+    drop(detached);
+
+    let first_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        first.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+    )
+    .await
+    .expect("cancelled waiter settles promptly")
+    .expect_err("cancelled request resolves with QueueCancelled");
+    assert!(
+        first_err
+            .downcast_ref::<crate::services::common::QueueCancelled>()
+            .is_some(),
+        "got {first_err:?}"
+    );
+    assert!(!running.queue.is_in_flight("soulseek", "stuck-1"));
+
+    // The next queued song now enters the freed slot and succeeds once released.
+    until(|| running.downloads.started.load(Ordering::SeqCst) == 2).await;
+    running.release.send_replace(true);
+    let second_ok = tokio::time::timeout(
+        Duration::from_secs(5),
+        second.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+    )
+    .await
+    .expect("second completes")
+    .expect("second succeeds");
+    assert_eq!(second_ok, "/music/x.flac");
+    running.stopping.cancel();
 }

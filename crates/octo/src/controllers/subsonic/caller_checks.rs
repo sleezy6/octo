@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::Request;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use octo_subsonic::SubsonicCredential;
@@ -16,12 +16,13 @@ use octo_subsonic::xml::XElement;
 use super::media_convert::OutsideAsk;
 use crate::app::AppState;
 use crate::http::error::AppError;
+use crate::middleware::language::RequestLanguage;
 use crate::services::common::StarOnArrival;
 use crate::services::prefetch::convert_rules::OwnAsk;
 use crate::services::subsonic::{CredentialVerdict, IncomingRequest, RelayError, SubsonicProxyService};
 
 /// The largest request body accepted, in bytes.
-pub(crate) const MAX_REQUEST_BODY: usize = 30_000_000;
+pub(crate) const MAX_REQUEST_BODY: usize = crate::http::rest_body::REST_BODY_LIMIT;
 
 /// One Subsonic request as an action reads it: the client's request (for the proxy, which
 /// forwards repeated keys and headers as they came), its parameters, and the request-scoped
@@ -37,6 +38,8 @@ pub(crate) struct SubsonicCall {
     /// The address the request came from as Octo worked it out (the person behind the trusted
     /// proxies, else the peer): the one the player keys use.
     pub address: Option<std::net::IpAddr>,
+    /// The language the client asked in (`X-Octo-Language`), as the language layer read it.
+    pub language: RequestLanguage,
 }
 
 impl SubsonicCall {
@@ -45,9 +48,7 @@ impl SubsonicCall {
     #[allow(clippy::result_large_err)] // the error is the answer itself, sent at once
     pub async fn read(state: &AppState, req: Request) -> Result<SubsonicCall, Response> {
         let (parts, body) = req.into_parts();
-        let body = axum::body::to_bytes(body, MAX_REQUEST_BODY)
-            .await
-            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+        let body = crate::http::rest_body::read_rest_body(state, &parts, body, MAX_REQUEST_BODY).await?;
         Ok(Self::from_parts(state, &parts, body))
     }
 
@@ -68,6 +69,7 @@ impl SubsonicCall {
             own_ask: parts.extensions.get::<OwnAsk>().cloned(),
             outside: OnceLock::new(),
             address,
+            language: RequestLanguage::of(&parts.extensions),
         }
     }
 
@@ -174,8 +176,39 @@ pub(crate) fn is_successful_subsonic_response(body: &[u8], format: &str) -> bool
     XElement::parse(&text).is_ok_and(|root| root.attribute("status") == Some("ok"))
 }
 
-/// `None` when Navidrome accepts the caller's credentials, or the error to send (always JSON).
+/// `None` when the caller's credentials are accepted, or the error to send (always JSON).
 pub(crate) async fn check_caller(state: &AppState, call: &SubsonicCall) -> Option<Response> {
+    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
+        let bearer = crate::services::accounts::extract_bearer_header(call.headers());
+        let ip = call
+            .address
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        return match state
+            .accounts
+            .authenticate_params(&call.parameters, bearer.as_deref(), ip)
+            .await
+        {
+            crate::services::accounts::AccountAuthOutcome::Accepted(_) => None,
+            crate::services::accounts::AccountAuthOutcome::MultipleAuthMechanisms => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 43, "Multiple authentication mechanisms provided")
+                    .into_response(),
+            ),
+            crate::services::accounts::AccountAuthOutcome::RateLimited(wait) => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 0, &super::accounts::too_many_passwords(wait))
+                    .into_response(),
+            ),
+            _ => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 40, "Wrong username or password")
+                    .into_response(),
+            ),
+        };
+    }
     let mut auth = call.parameters.clone();
     auth.insert("f".into(), "json".into());
     let Some(check) = call.proxy.relay_safe("rest/ping", &auth).await else {
@@ -375,12 +408,12 @@ pub(crate) fn requester_for(username: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `FavoriteCredential`: the sign-in to favorite a hearted outside song or album with, or
-/// `None`. Held for every heart from another app, not only while downloads are favorited: a
-/// song that turns out to be in the library already is always that person's favorite. Octo's
-/// own apps send star for Add, which asks for a copy and not a favorite.
-pub(crate) fn favorite_credential(call: &SubsonicCall) -> Option<SubsonicCredential> {
-    if StarOnArrival::is_octo_app(call.param_opt("c")) {
+/// `FavoriteCredential`: the sign-in to favorite a hearted or added outside song or album with,
+/// or `None`. Held for every heart from another app (even while downloads are not favorited, since
+/// a song already in the library is always that person's favorite), and for Octo's own apps (`+`)
+/// while `StarDownloadsForRequester` is on.
+pub(crate) fn favorite_credential(state: &AppState, call: &SubsonicCall) -> Option<SubsonicCredential> {
+    if StarOnArrival::is_octo_app(call.param_opt("c")) && !state.star_on_arrival.favorites_downloads() {
         return None;
     }
     SubsonicCredential::from(&call.parameters)

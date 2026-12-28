@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Extension;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::Response;
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use http_body_util::BodyExt;
 use octo_core::common::Clock;
 use octo_core::settings::{
-    AppSettings, DownloadSource, HeartDownloadSource, LidarrSettings, SettingsStore, SoulseekSettings,
-    SubsonicSettings,
+    AppSettings, DownloadSource, HeartDownloadSource, LidarrSettings, ServerMode, SettingsStore,
+    SoulseekSettings, SubsonicSettings,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -21,12 +22,14 @@ use serde_json::{Value, json};
 use super::contract_fixtures::assert_matches_fixture;
 use super::system::{
     ACOUST_ID_CONNECT_AFTER, ACOUST_ID_CONNECT_BEFORE, ACOUST_ID_OTHER_APP, BUILT_IN_KEY_REFUSED, FolderRow,
-    LAST_FM_REFUSED, LASTFM_KEY_WORDS, LastFmFinding, LidarrFinding, NO_APP_KEY, OLD_SHIM, ProbeMiss,
-    SONG_CHECKS_OFF, SOULSEEK_TURNED_OFF, SOULSEEK_TURNED_ON, SUBMISSION_KEY_REFUSED, ServiceProbe, SetupRow,
-    SetupState, SonicFinding, download_source_row, get_status, heart_source_entries, last_fm_row,
+    LAST_FM_REFUSED, LASTFM_KEY_WORDS, LastFmFinding, LidarrFinding, NO_APP_KEY, OLD_SHIM,
+    OWN_LIBRARY_DAMAGED, OWN_LIBRARY_FIRST_LOOK, OWN_LIBRARY_FOLDER_CHANGED, OWN_LIBRARY_FOLDER_SILENT,
+    OWN_LIBRARY_HELD, OWN_LIBRARY_OPENING, OWN_LIBRARY_TAKEN_OVER, ProbeMiss, SONG_CHECKS_OFF,
+    SOULSEEK_TURNED_OFF, SOULSEEK_TURNED_ON, SUBMISSION_KEY_REFUSED, ServiceProbe, SetupRow, SetupState,
+    SonicFinding, download_source_row, get_status, heart_source_entries, last_fm_row,
     library_folder_setup_row, library_status, lidarr_row, lidarr_set_up, music_server_row, navidrome_row,
-    notifications_row, probe_mornye, radio_row, setup_answer, shim_row, slskd_row, song_check_row, sonic_row,
-    soulseek_restart_pending,
+    notifications_row, other_server_row, own_library_row, probe_mornye, radio_row, setup_answer, shim_row,
+    slskd_row, song_check_row, sonic_row, soulseek_restart_pending,
 };
 use crate::app::{AppState, TestServices};
 use crate::middleware::admin_sign_in_gate::Caller;
@@ -36,6 +39,12 @@ use crate::services::admin::{AdminCaller, AdminCallerKind};
 use crate::services::common::test_fakes::OffLink;
 use crate::services::fingerprint::acoust_id_link::{Clock as AccountClock, LinkView};
 use crate::services::fingerprint::{AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter};
+use crate::services::gate::test_kit::TestGate;
+use crate::services::own_library::kinds::{PassKind, PassPhase};
+use crate::services::own_library::seam_types::CallKind;
+use crate::services::own_library::state::{
+    Breaker, Counts, LibraryState, Mounted, PassEnd, PassNow, StoreState,
+};
 use crate::services::soulseek::soulseek_client::{SoulseekBuilt, SoulseekClient};
 use crate::services::soulseek::soulseek_link::{
     ISoulseekLink, SoulseekLink, SoulseekLinkState, SoulseekServerReading,
@@ -109,7 +118,12 @@ fn shared_port() -> DeployFacts {
 /// A test state over `settings`, the YouTube downloader at `closed`, an AcoustID client with Octo's
 /// own key asking `closed` and reading the time from `clock`, a library folder that takes files,
 /// and these install facts.
-fn state_at(settings: AppSettings, closed: &str, clock: AccountClock, facts: DeployFacts) -> AppState {
+fn state_at(
+    settings: AppSettings,
+    closed: &str,
+    clock: AccountClock,
+    facts: DeployFacts,
+) -> octo_gate_ticket::Guarded<AppState> {
     let mut state = AppState::for_tests_with(
         settings,
         TestServices {
@@ -127,7 +141,9 @@ fn state_at(settings: AppSettings, closed: &str, clock: AccountClock, facts: Dep
     )
     .with_clock(clock);
     {
-        let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds a fresh test state");
+        let inner = state
+            .services_mut()
+            .expect("nothing else holds a fresh test state");
         inner.acoust_id = Arc::new(acoust_id);
         inner.library_folder_check = Arc::new(LibraryFolderCheck::new().with_probe(|_| true));
     }
@@ -136,7 +152,7 @@ fn state_at(settings: AppSettings, closed: &str, clock: AccountClock, facts: Dep
 }
 
 /// [`state_at`] before the date, on a shared port.
-fn ready(settings: AppSettings, closed: &str) -> AppState {
+fn ready(settings: AppSettings, closed: &str) -> octo_gate_ticket::Guarded<AppState> {
     state_at(settings, closed, at(before_the_date()), shared_port())
 }
 
@@ -155,7 +171,19 @@ async fn json_of(response: Response) -> Value {
 
 /// The status answer for `caller`.
 async fn status_as(state: &AppState, caller: Caller) -> Value {
-    json_of(get_status(State(state.clone()), caller).await).await
+    let unlocked = TestGate::mint_unlocked_with(state.gate_locks.clone());
+    json_of(
+        get_status(
+            State(state.clone()),
+            caller,
+            None,
+            None,
+            HeaderMap::new(),
+            unlocked,
+        )
+        .await,
+    )
+    .await
 }
 
 /// The admin status answer without the crash badge, which depends on the crash store.
@@ -283,6 +311,10 @@ fn every_card() -> Vec<ServiceProbe> {
         lidarr_row(LidarrFinding::NoChoices),
         lidarr_row(LidarrFinding::NoAnswer),
         lidarr_row(LidarrFinding::Indexers("Waiting for Lidarr's indexers".into())),
+        lidarr_row(LidarrFinding::StuckFavorites(
+            "'Artist - Album' landed in Lidarr, but Octo hasn't starred it yet: Octo can't see Lidarr's imported files in its music folder; check that both mount the same folder"
+                .into(),
+        )),
         lidarr_row(LidarrFinding::Answers),
         shim_row(SHIM, Ok(reqwest::StatusCode::OK), true),
         shim_row(SHIM, Ok(reqwest::StatusCode::OK), false),
@@ -357,7 +389,7 @@ fn every_card_reads_as_its_cause() {
         ("ok", "Connected.", None),
         (
             "warn",
-            "Not logged in to the Soulseek network. Check SLSKD_SOULSEEK_USERNAME and SLSKD_SOULSEEK_PASSWORD in .env.",
+            "Not signed in to the Soulseek network, so hearts can't download from it. Your Soulseek username and password go in the .env file beside docker-compose.yml (SLSKD_SOULSEEK_USERNAME and SLSKD_SOULSEEK_PASSWORD). Then restart Octo.",
             fix("soulseek"),
         ),
         ("ok", "Connected.", None),
@@ -380,6 +412,11 @@ fn every_card_reads_as_its_cause() {
             fix("lidarr"),
         ),
         ("warn", "Waiting for Lidarr's indexers", fix("lidarr")),
+        (
+            "warn",
+            "'Artist - Album' landed in Lidarr, but Octo hasn't starred it yet: Octo can't see Lidarr's imported files in its music folder; check that both mount the same folder",
+            fix("lidarr"),
+        ),
         ("ok", "Connected.", None),
         ("warn", OLD_SHIM, fix("downloads/download-sources")),
         ("ok", "Connected.", None),
@@ -446,10 +483,11 @@ fn every_card_reads_as_its_cause() {
     assert_eq!(json!(cards[12])["pendingRestart"], true);
     assert!(json!(cards[0]).get("pendingRestart").is_none());
     // A refused Last.fm key keeps `ok`: radio and search go on without it.
-    assert_eq!(json!(cards[35])["ok"], true);
-    assert_eq!(json!(cards[35])["warning"], true);
+    assert_eq!(json!(cards[36])["ok"], true);
+    assert_eq!(json!(cards[36])["warning"], true);
     // The indexers card still marks its warning as one about the indexers.
     assert_eq!(json!(cards[18])["indexers"], true);
+    assert_eq!(json!(cards[19])["warning"], true);
     // Lidarr is set up only with both an address and a key, neither blank.
     let lidarr = |base_url: Option<&str>, api_key: Option<&str>| LidarrSettings {
         base_url: base_url.map(str::to_string),
@@ -710,6 +748,33 @@ fn the_download_source_row_names_who_answers() {
         open,
         None,
     );
+    // Up but not signed in to the Soulseek network: it answers, yet a heart cannot download.
+    let signed_out = json!({"slskd": {"ok": true, "state": "warn", "blocksDownloads": true}});
+    assert_row(
+        download_source_row(&[Soulseek], &signed_out),
+        "bad",
+        true,
+        "Soulseek is switched on but isn't signed in to the Soulseek network, so hearts can't download from it.",
+        fix,
+        None,
+    );
+    assert_row(
+        download_source_row(&[Soulseek, Mornye], &signed_out),
+        "bad",
+        true,
+        "Soulseek is switched on but isn't signed in to the Soulseek network, so hearts can't download from it. Mornye is switched on but isn't answering.",
+        fix,
+        None,
+    );
+    let with_mornye = json!({"slskd": {"ok": true, "blocksDownloads": true}, "mornye": {"ok": true}});
+    assert_row(
+        download_source_row(&[Soulseek, Mornye], &with_mornye),
+        "ok",
+        true,
+        "Hearting a song in your app downloads it. Mornye is answering.",
+        open,
+        None,
+    );
     // `ok`, never `state`: a Soulseek card that warns for a restart still answers.
     assert_row(
         download_source_row(&[Soulseek], &json!({"slskd": {"ok": true, "state": "warn"}})),
@@ -737,6 +802,14 @@ fn the_music_server_row_reads_its_card() {
         ("subsonic", "Open"),
         None,
     );
+    assert_row(
+        music_server_row(&services(other_server_row("http://plexsonic:3127"))),
+        "warn",
+        true,
+        "Connected to http://plexsonic:3127. Music can still play, but it doesn't say it's Navidrome, so its accounts can't open this dashboard.",
+        ("subsonic", "Fix"),
+        None,
+    );
     let down = navidrome_row(NAVIDROME, Some(Err(ProbeMiss::NoAnswer)));
     let words = down.detail.clone();
     assert_row(
@@ -746,6 +819,255 @@ fn the_music_server_row_reads_its_card() {
         &words,
         ("subsonic", "Fix"),
         None,
+    );
+}
+
+/// Octo's own library with its database open and its music folder proven, holding `songs` songs.
+fn own_library(songs: u64) -> LibraryState {
+    LibraryState {
+        enabled: true,
+        store: StoreState::Open,
+        mounted: Mounted::Proven,
+        counts: Counts {
+            present: songs,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A pass of `kind` in `phase`, with these files listed, to read and read.
+fn pass(kind: PassKind, phase: PassPhase, listed: u64, to_read: u64, read: u64) -> PassNow {
+    PassNow {
+        lib: 1,
+        pass: 2,
+        kind,
+        phase,
+        started_ms: 1_000,
+        listed,
+        to_read,
+        read,
+    }
+}
+
+/// The music server row for [`own_library`] with 4,200 songs, changed by `change`.
+fn own_library_changed(change: impl FnOnce(&mut LibraryState)) -> SetupRow {
+    let mut library = own_library(4_200);
+    change(&mut library);
+    own_library_row(&library, 0)
+}
+
+/// A whole pass that ended proven.
+fn ended() -> PassEnd {
+    PassEnd {
+        lib: 1,
+        pass: 1,
+        kind: PassKind::Whole,
+        ended_ms: 900,
+        proven: true,
+    }
+}
+
+/// In Octo mode the music server row reads Octo's own library: how many songs it serves, its first
+/// index with its progress, a later scan, and each state that needs a hand, whose button opens
+/// Octo's own library on the Status page. No word of it is about Navidrome.
+// Fails without the change because Octo mode's row read the Navidrome card: "Music server" with
+// the card's "Octo built-in library (3 songs, 0 albums)" and a button to the Music server page.
+#[test]
+fn the_octo_mode_music_server_row_reads_octos_own_library() {
+    let scan = ("libscan", "Open");
+    let card = |label| ("status/own-library", label);
+    let mut texts = Vec::new();
+    let mut check = |row: SetupRow, state: &str, text: &str, fix: (&str, &str)| {
+        assert_eq!(row.id, "musicServer");
+        assert_eq!(row.title, "Your music library");
+        texts.push(row.text.clone());
+        assert_row(row, state, true, text, fix, None);
+    };
+
+    check(
+        own_library_row(&own_library(0), 0),
+        "ok",
+        "Octo serves your library to your apps itself, over OpenSubsonic. Your music folder has no songs yet.",
+        scan,
+    );
+    check(
+        own_library_row(&own_library(1), 0),
+        "ok",
+        "Octo serves your 1 song to your apps itself, over OpenSubsonic.",
+        scan,
+    );
+    check(
+        own_library_row(&own_library(4_200), 0),
+        "ok",
+        "Octo serves your 4,200 songs to your apps itself, over OpenSubsonic.",
+        scan,
+    );
+    check(
+        own_library_row(&own_library(4_200), 180),
+        "ok",
+        "Octo serves your 4,380 songs to your apps itself, over OpenSubsonic.",
+        scan,
+    );
+
+    let first = |now: PassNow| {
+        let mut library = own_library(0);
+        library.mounted = Mounted::Unknown;
+        library.pass = Some(now);
+        own_library_row(&library, 0)
+    };
+    check(
+        first(pass(PassKind::Whole, PassPhase::Listing, 512, 0, 0)),
+        "ok",
+        "Octo is indexing your music folder for the first time: 512 files found so far.",
+        scan,
+    );
+    check(
+        first(pass(PassKind::Whole, PassPhase::Listing, 1, 0, 0)),
+        "ok",
+        "Octo is indexing your music folder for the first time: 1 file found so far.",
+        scan,
+    );
+    check(
+        first(pass(PassKind::Whole, PassPhase::Reading, 4_000, 4_000, 1_200)),
+        "ok",
+        "Octo is indexing your music folder for the first time: 1,200 of 4,000 files read.",
+        scan,
+    );
+    let changes = "Octo serves your 4,200 songs to your apps itself, over OpenSubsonic. It's checking your music folder for changes now.";
+    check(
+        own_library_changed(|library| {
+            library.last_pass = Some(ended());
+            library.pass = Some(pass(PassKind::Whole, PassPhase::Reading, 4_200, 4_200, 10));
+        }),
+        "ok",
+        changes,
+        scan,
+    );
+    check(
+        own_library_changed(|library| {
+            library.pass = Some(pass(PassKind::Watcher, PassPhase::Reading, 3, 3, 1));
+        }),
+        "ok",
+        changes,
+        scan,
+    );
+
+    check(
+        own_library_changed(|library| library.store = StoreState::Corrupt),
+        "bad",
+        OWN_LIBRARY_DAMAGED,
+        card("Fix"),
+    );
+    check(
+        own_library_changed(|library| library.store = StoreState::Fenced),
+        "bad",
+        OWN_LIBRARY_TAKEN_OVER,
+        card("Fix"),
+    );
+    check(
+        own_library_changed(|library| library.store = StoreState::Held),
+        "bad",
+        OWN_LIBRARY_HELD,
+        card("Fix"),
+    );
+    check(
+        own_library_changed(|library| library.store = StoreState::Closed),
+        "pending",
+        OWN_LIBRARY_OPENING,
+        card("Open"),
+    );
+    check(
+        own_library_changed(|library| library.breaker = Breaker::Open { kind: CallKind::List }),
+        "warn",
+        OWN_LIBRARY_FOLDER_SILENT,
+        card("Fix"),
+    );
+    check(
+        own_library_changed(|library| library.mounted = Mounted::Unproven),
+        "warn",
+        OWN_LIBRARY_FOLDER_CHANGED,
+        card("Fix"),
+    );
+    check(
+        own_library_changed(|library| library.mounted = Mounted::Unknown),
+        "pending",
+        OWN_LIBRARY_FIRST_LOOK,
+        scan,
+    );
+
+    for text in &texts {
+        assert!(!text.contains("Navidrome"), "{text}");
+        assert!(!says_a_banned_word(text), "{text}");
+    }
+}
+
+/// An Octo mode status: the music server row is Octo's own library with its song count, and no
+/// row tells the owner to fix a Navidrome connection, even with an old Navidrome address saved.
+// Fails without the change because Octo mode's music server row was the Navidrome card's, titled
+// "Music server" with a button to the Music server page.
+#[tokio::test]
+async fn an_octo_mode_status_lists_octos_own_library_and_no_navidrome_step() {
+    let closed = closed();
+    let mut typed = settings(&closed, true);
+    typed.server.mode = ServerMode::Octo;
+    typed.subsonic.auto_detect_download_path = true;
+    let state = ready(typed, &closed);
+    state
+        .own_library
+        .state()
+        .update(|library| *library = own_library(3));
+    let body = admin_status(&state).await;
+    assert_eq!(body["startupMode"], "octo");
+    let row = setup_row(&body, "musicServer");
+    assert_eq!(row["title"], "Your music library");
+    assert_eq!(row["state"], "ok");
+    assert_eq!(
+        row["text"],
+        "Octo serves your 3 songs to your apps itself, over OpenSubsonic."
+    );
+    assert_eq!(row["fix"], json!({"tab": "libscan", "label": "Open"}));
+    assert_ne!(
+        setup_row(&body, "libraryFolder")["state"],
+        "pending",
+        "no Navidrome is asked for the folder"
+    );
+    for row in body["setup"]["rows"].as_array().expect("the rows") {
+        let text = row["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("Navidrome"), "{row}");
+        assert_ne!(row["fix"]["tab"], "subsonic", "{row}");
+    }
+}
+
+/// A Navidrome mode status keeps the Navidrome card's music server row, whatever Octo's own
+/// library holds.
+// Fails without the change only if the mode switch reads the wrong mode: this pins release/next's
+// Navidrome mode row.
+#[tokio::test]
+async fn a_navidrome_mode_status_keeps_the_navidrome_music_server_row() {
+    let closed = closed();
+    let state = ready(settings(&closed, true), &closed);
+    state
+        .own_library
+        .state()
+        .update(|library| *library = own_library(3));
+    let body = admin_status(&state).await;
+    assert_eq!(body["startupMode"], "navidrome");
+    assert_eq!(
+        setup_row(&body, "musicServer"),
+        &json!({
+            "id": "musicServer",
+            "title": "Music server",
+            "state": "bad",
+            "required": true,
+            "text": format!("Octo can't reach Navidrome at {closed}. Check the address on Music server."),
+            "fix": {"tab": "subsonic", "label": "Fix"},
+            "action": null,
+        })
+    );
+    assert_eq!(
+        setup_row(&body, "musicServer")["text"],
+        body["services"]["navidrome"]["detail"]
     );
 }
 
@@ -879,6 +1201,24 @@ fn the_summary_counts_the_rows_that_count() {
         ]),
         json!({"required": 3, "done": 1, "missing": 2, "checking": 0,
             "text": "2 steps left before hearts work."})
+    );
+    assert_eq!(
+        summary(vec![
+            row(true, SetupState::Warn),
+            row(true, SetupState::Ok),
+            row(true, SetupState::Ok),
+        ]),
+        json!({"required": 3, "done": 3, "missing": 0, "checking": 0,
+            "text": "1 step needs attention."})
+    );
+    assert_eq!(
+        summary(vec![
+            row(true, SetupState::Warn),
+            row(true, SetupState::Warn),
+            row(false, SetupState::Ok),
+        ]),
+        json!({"required": 2, "done": 2, "missing": 0, "checking": 0,
+            "text": "2 steps need attention."})
     );
 }
 
@@ -1151,7 +1491,8 @@ async fn the_library_folder_is_probed_once_per_ten_minutes_and_always_by_its_pag
     let probes = Arc::new(AtomicUsize::new(0));
     let now = Arc::new(Mutex::new(before_the_date()));
     let (counter, reading) = (probes.clone(), now.clone());
-    Arc::get_mut(&mut state.inner)
+    state
+        .services_mut()
         .expect("nothing else holds a fresh test state")
         .library_folder_check = Arc::new(
         LibraryFolderCheck::new()
@@ -1172,7 +1513,8 @@ async fn the_library_folder_is_probed_once_per_ten_minutes_and_always_by_its_pag
     admin_status(&state).await;
     assert_eq!(probed(), 2, "ten minutes on, the next read probes");
     for asked in [3, 4] {
-        let page = library_status(State(state.clone())).await;
+        let unlocked = TestGate::mint_unlocked_with(state.gate_locks.clone());
+        let page = library_status(State((*state).clone()), unlocked).await;
         assert!(page.status().is_success());
         assert_eq!(probed(), asked, "the Library folder page always asks");
     }
@@ -1331,4 +1673,87 @@ async fn the_soulseek_link_answers_what_it_was_built_with() {
             address_set: true
         }
     );
+}
+
+#[tokio::test]
+async fn non_navidrome_with_ready_folder_and_source_still_warns() {
+    let plexsonic = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/rest/ping"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "subsonic-response": {
+                "status": "failed",
+                "version": "1.16.1",
+                "type": "Plexsonic",
+                "serverVersion": "0.1.20",
+                "error": { "code": 10, "message": "missing" }
+            }
+        })))
+        .mount(&plexsonic)
+        .await;
+    let mornye = wiremock::MockServer::start().await;
+    for (verb, path, body) in [
+        (
+            "GET",
+            "/api/v1/info",
+            json!({"name": "Mornye", "version": "1.0.5", "api_version": "v1", "multiuser": false, "authenticated": true}),
+        ),
+        (
+            "GET",
+            "/api/v1/extensions",
+            json!({"providers": [{"provider": "ext:example-ext", "installed": true}]}),
+        ),
+        (
+            "POST",
+            "/api/get_signed_sessions",
+            json!({"result": {"sessions": [
+                {"key": "gateway-v2-abc-6836abb49bb0e8c9", "kind": "gateway", "label": "Example",
+                 "extensions": ["example-ext"], "state": "active", "auth_paused_s": 0.0}]}}),
+        ),
+        (
+            "POST",
+            "/api/get_download_services",
+            json!({"result": {"services": [
+                {"id": "ext:example-ext", "label": "Example", "extensions": ["example-ext"]}]}}),
+        ),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::method(verb))
+            .and(wiremock::matchers::path(path))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(&mornye)
+            .await;
+    }
+
+    let closed = closed();
+    let mut typed = settings(&closed, false);
+    typed.subsonic.url = Some(plexsonic.uri());
+    typed.subsonic.heart_download_sources = vec![octo_core::settings::HeartDownloadStep {
+        source: HeartDownloadSource::Mornye,
+        enabled: Some(true),
+        song_enabled: Some(true),
+        album_enabled: Some(true),
+    }];
+    typed.spotiflac.url = mornye.uri();
+    typed.spotiflac.enabled = true;
+    typed.soulseek.enabled = false;
+    typed.soulseek.base_url = None;
+    let state = ready(typed, &closed);
+    state.mornye_row.set_wait(std::time::Duration::from_secs(30));
+
+    let body = admin_status(&state).await;
+    assert_eq!(body["services"]["navidrome"]["ok"], true);
+    assert_eq!(body["services"]["navidrome"]["warning"], true);
+    assert_eq!(body["services"]["navidrome"]["state"], "warn");
+    assert_eq!(
+        body["services"]["navidrome"]["fix"],
+        json!({ "tab": "subsonic", "label": "Fix" })
+    );
+    assert_eq!(body["musicBackend"]["kind"], "subsonic");
+    assert_eq!(body["musicBackend"]["name"], "Music Server");
+    assert_eq!(body["musicBackend"]["warning"], true);
+    assert_eq!(body["musicBackend"]["connected"], true);
+    assert_eq!(setup_row(&body, "musicServer")["state"], "warn");
+    assert_eq!(setup_row(&body, "libraryFolder")["state"], "ok");
+    assert_eq!(setup_row(&body, "downloadSource")["state"], "ok");
+    assert_eq!(body["setup"]["summary"]["missing"], 0);
+    assert_eq!(body["setup"]["summary"]["text"], "1 step needs attention.");
 }

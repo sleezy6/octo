@@ -22,7 +22,7 @@ use wiremock::{MockServer, Request as MockRequest, ResponseTemplate};
 
 use crate::app::{AppInner, AppState};
 use crate::http::pipeline::{App, build_with};
-use crate::services::i_download_service::{AudioStream, DirectStreamInfo, IDownloadService};
+use crate::services::i_download_service::{AudioStream, DirectStream, DirectStreamInfo, IDownloadService};
 use crate::services::library::ReplacementHandoff;
 use crate::services::local::i_local_library_service::{ParsedExternalId, ParsedSongId};
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
@@ -97,20 +97,20 @@ pub(crate) fn answer_waits_unproven(state: &AppState) -> UnprovenAnswers {
 
 /// `AppState::for_tests`, with some of its services swapped. Only the controller's own view
 /// changes: services built over the originals keep them.
-pub(crate) fn state_with(settings: AppSettings, change: impl FnOnce(&mut AppInner)) -> AppState {
-    let state = AppState::for_tests(settings);
-    let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
-        panic!("a fresh test state is held once");
-    };
-    change(&mut inner);
-    // The held files were built over the stores the state was made with: they are built again
-    // over the ones `change` put in.
-    inner.held_files = std::sync::OnceLock::new();
-    let state = AppState {
-        inner: Arc::new(inner),
-    };
-    state.rewire_held_files();
-    state
+pub(crate) fn state_with(
+    settings: AppSettings,
+    change: impl FnOnce(&mut AppInner),
+) -> octo_gate_ticket::Guarded<AppState> {
+    AppState::for_tests(settings).map(|state| {
+        let mut inner = state.into_services().expect("a fresh test state is held once");
+        change(&mut inner);
+        // The held files were built over the stores the state was made with: they are built again
+        // over the ones `change` put in.
+        inner.held_files = std::sync::OnceLock::new();
+        let state = AppState::over(inner);
+        state.rewire_held_files();
+        state
+    })
 }
 
 /// The app as a client sees it: the middleware around the Subsonic routes and the catch-all.
@@ -155,7 +155,7 @@ pub(crate) fn navidrome_json(body: &str) -> ResponseTemplate {
 
 pub(crate) const NAVIDROME_OK: &str =
     r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome"}}"#;
-pub(crate) const NAVIDROME_WRONG_PASSWORD: &str = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#;
+pub(crate) const NAVIDROME_WRONG_PASSWORD: &str = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#;
 
 /// The query of a request Navidrome received, as a map (a repeated key keeps its last value).
 pub(crate) fn query_of(request: &MockRequest) -> HashMap<String, String> {
@@ -197,6 +197,10 @@ pub(crate) struct FakeStreams {
     /// The play each `get_direct_stream` call was handed, in order.
     pub stream_plays: Mutex<Vec<Option<crate::services::i_download_service::StreamPlay>>>,
     pub download_and_stream_calls: Mutex<usize>,
+    /// `(provider, external id)` → the wait it answers as rate limited with.
+    rate_limited: Mutex<HashMap<(String, String), u64>>,
+    /// `(provider, external id)` it answers as blocked.
+    blocked: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeStreams {
@@ -233,6 +237,20 @@ impl FakeStreams {
         self.answers
             .lock()
             .insert((provider.to_string(), external_id.to_string()), Arc::new(answer));
+    }
+
+    /// Answers this provider and id as blocked from now on.
+    pub fn block(&self, provider: &str, external_id: &str) {
+        self.blocked
+            .lock()
+            .push((provider.to_string(), external_id.to_string()));
+    }
+
+    /// Answers this provider and id as rate limited for `retry_after` seconds from now on.
+    pub fn rate_limit(&self, provider: &str, external_id: &str, retry_after: u64) {
+        self.rate_limited
+            .lock()
+            .insert((provider.to_string(), external_id.to_string()), retry_after);
     }
 
     pub fn stream_calls(&self) -> Vec<(String, String, Option<String>)> {
@@ -322,6 +340,28 @@ impl IDownloadService for FakeStreams {
             .get(&(provider.to_string(), external_id.to_string()))
             .cloned();
         Ok(answer.and_then(|answer| answer()))
+    }
+
+    async fn open_direct_stream(
+        &self,
+        provider: &str,
+        external_id: &str,
+        range_header: Option<&str>,
+        play: Option<&crate::services::i_download_service::StreamPlay>,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<DirectStream> {
+        let opened = self
+            .get_direct_stream(provider, external_id, range_header, play, cancellation_token)
+            .await?;
+        let key = (provider.to_string(), external_id.to_string());
+        if self.blocked.lock().contains(&key) {
+            return Ok(DirectStream::Blocked);
+        }
+        let limited = self.rate_limited.lock().get(&key).copied();
+        Ok(match limited {
+            Some(retry_after) => DirectStream::RateLimited { retry_after },
+            None => opened.into(),
+        })
     }
 }
 

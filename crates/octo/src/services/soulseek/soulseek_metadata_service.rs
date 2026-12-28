@@ -15,7 +15,7 @@ use futures::future::{BoxFuture, Shared};
 use octo_core::common::{SongIdentity, dotnet};
 use octo_core::metadata::apple_as_deezer::apple_id;
 use octo_core::metadata::deezer_metadata_service::{
-    AlbumAnswer, AlbumHit, ArtistHit, TrackMeta, release_types,
+    AlbumAnswer, AlbumHit, ArtistHit, TrackMeta, titled_release_types,
 };
 use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::search::SearchResult;
@@ -30,12 +30,14 @@ use tracing::{debug, info, warn};
 use super::external_id_registry::{ExternalIdRegistry, SharedRouting, TakeOffer};
 use crate::services::cover_art::CoverArtAggregator;
 use crate::services::framework::InFlight;
-use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
+use crate::services::i_music_metadata_service::{
+    ArtistPage, ArtistPageOf, CatalogHit, IMusicMetadataService,
+};
 use crate::services::metadata::deezer_metadata_service::{
     ARTIST_NAME_CANDIDATES as ARTIST_CANDIDATES, DeezerAsked, TrackAnswer, fold_editions,
 };
 use crate::services::metadata::deezer_requests::DeezerUse;
-use crate::services::metadata::{DeezerMetadataService, Raced};
+use crate::services::metadata::{DeezerMetadataService, Raced, WholeList};
 use crate::services::you_tube::you_tube_resolver::Lookup;
 use crate::services::you_tube::{StreamSizeWarmer, YouTubeHit, YouTubeResolver};
 
@@ -90,6 +92,24 @@ pub struct SoulseekMetadataService {
 struct ArtistWalk {
     releases: Vec<AlbumHit>,
     counts: Vec<Option<i32>>,
+    /// More of the artist's releases are still being looked up.
+    more_coming: bool,
+}
+
+/// The catalog artist a page settled on, and the first page of their releases.
+#[derive(Debug, Clone, Default)]
+struct PickedArtist {
+    catalog_id: String,
+    releases: Vec<AlbumHit>,
+}
+
+impl PickedArtist {
+    fn new(catalog_id: &str, releases: Vec<AlbumHit>) -> Self {
+        Self {
+            catalog_id: catalog_id.to_string(),
+            releases,
+        }
+    }
 }
 
 struct Inner {
@@ -147,7 +167,7 @@ struct Inner {
     /// once, and each used to walk the catalog on its own: twice the calls against a quota
     /// search and playback share. Everything a walk asks is cached once it is back, so a
     /// finished walk leaves this and the next visit reads the cache.
-    release_walks: InFlight<Vec<AlbumHit>>,
+    release_walks: InFlight<PickedArtist>,
     count_walks: InFlight<ArtistWalk>,
 
     /// The background learner a length lookup hands a song to once no catalog knows it.
@@ -276,8 +296,11 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 /// A catalog record type as release types, a fresh list for each album.
-fn release_type_list(record_type: Option<&str>) -> Vec<String> {
-    release_types(record_type).iter().map(|t| t.to_string()).collect()
+fn release_type_list(record_type: Option<&str>, title: &str) -> Vec<String> {
+    titled_release_types(record_type, title)
+        .iter()
+        .map(|t| t.to_string())
+        .collect()
 }
 
 /// How many of an artist's releases the library holds, by the matcher's key.
@@ -679,7 +702,7 @@ impl Inner {
                 year: hit.year,
                 song_count: Some(hit.track_count),
                 cover_art_url: hit.cover_url.clone(),
-                release_types: release_type_list(hit.record_type.as_deref()),
+                release_types: release_type_list(hit.record_type.as_deref(), &hit.title),
                 explicit_content_lyrics: words,
                 is_local: false,
                 external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
@@ -1174,7 +1197,7 @@ impl Inner {
         owned: HashSet<String>,
         page_key: String,
         require_match: bool,
-    ) -> Vec<AlbumHit> {
+    ) -> PickedArtist {
         let library_page = !owned.is_empty();
         let picked = if library_page {
             self.library_picks.lock().get(&page_key).cloned()
@@ -1183,17 +1206,18 @@ impl Inner {
         };
         let known_id = picked.or_else(|| routing.lock().external_artist_id.clone());
 
-        let mut known_releases: Option<Vec<AlbumHit>> = None;
+        let mut known_releases: Option<PickedArtist> = None;
         if let Some(known) = known_id.filter(|k| !k.is_empty()) {
             let releases = self.deezer.get_artist_albums(&known, &name).await;
+            let settled = PickedArtist::new(&known, releases);
             if !library_page {
-                return releases;
+                return settled;
             }
-            if shared_count(&releases, &owned) > 0 {
+            if shared_count(&settled.releases, &owned) > 0 {
                 self.keep_library_pick(&page_key, &known);
-                return releases;
+                return settled;
             }
-            known_releases = Some(releases);
+            known_releases = Some(settled);
         }
 
         let raced = self.deezer.search_artists_raced(&name, ARTIST_CANDIDATES).await;
@@ -1201,7 +1225,7 @@ impl Inner {
         let candidates = same_name(raced.rows, &name);
         let Some(mut pick) = most_followed(&candidates).cloned() else {
             return if require_match {
-                Vec::new()
+                PickedArtist::default()
             } else {
                 known_releases.unwrap_or_default()
             };
@@ -1223,7 +1247,7 @@ impl Inner {
                 releases = Some(theirs);
             }
             if require_match && best == 0 {
-                return Vec::new();
+                return PickedArtist::default();
             }
         }
         let releases = match releases {
@@ -1231,7 +1255,7 @@ impl Inner {
             None => self.deezer.get_artist_albums(&pick.deezer_id, &name).await,
         };
         if require_match && !owned.is_empty() && shared_count(&releases, &owned) == 0 {
-            return Vec::new();
+            return PickedArtist::default();
         }
 
         if from_apple {
@@ -1254,7 +1278,43 @@ impl Inner {
                 self.id_registry.register(routing.clone());
             }
         }
-        releases
+        PickedArtist::new(&pick.deezer_id, releases)
+    }
+
+    /// The page of the artist `picked`, with their whole list when it is known. When it is not,
+    /// it is put together behind the page: the page waits for its first track counts as ever, and
+    /// takes the whole list only if that is ready by then.
+    async fn walk_whole_list(&self, picked: PickedArtist, name: &str) -> ArtistWalk {
+        let coming = match self
+            .deezer
+            .whole_artist_list(&picked.catalog_id, name, picked.releases.clone())
+        {
+            WholeList::Known(releases) => {
+                let counts = self.fill_track_counts(&releases, true).await;
+                return ArtistWalk {
+                    releases,
+                    counts,
+                    more_coming: false,
+                };
+            }
+            WholeList::Coming(coming) => coming,
+        };
+        let counts = self.fill_track_counts(&picked.releases, true).await;
+        match coming.now_or_never() {
+            Some(releases) => {
+                let counts = self.fill_track_counts(&releases, false).await;
+                ArtistWalk {
+                    releases,
+                    counts,
+                    more_coming: false,
+                }
+            }
+            None => ArtistWalk {
+                releases: picked.releases,
+                counts,
+                more_coming: true,
+            },
+        }
     }
 
     /// Whether a catalog artist id may be remembered as an artist's choice: an Apple id only
@@ -1343,7 +1403,7 @@ impl Inner {
                     year: release.year,
                     song_count: Some(count.unwrap_or(release.track_count)),
                     cover_art_url: release.cover_url.clone(),
-                    release_types: release_type_list(release.record_type.as_deref()),
+                    release_types: release_type_list(release.record_type.as_deref(), &release.title),
                     explicit_content_lyrics: words,
                     is_local: false,
                     external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
@@ -1361,15 +1421,15 @@ impl Inner {
         library_album_titles: Option<&[String]>,
         fill_counts: bool,
         require_match: bool,
-    ) -> Vec<Album> {
+    ) -> ArtistPage {
         if !is_ours(external_provider) {
-            return Vec::new();
+            return ArtistPage::default();
         }
         let Some(routing) = self.lookup(external_id) else {
-            return Vec::new();
+            return ArtistPage::default();
         };
         let Some(name) = non_empty(routing.lock().artist.as_deref()).map(str::to_string) else {
-            return Vec::new();
+            return ArtistPage::default();
         };
 
         let owned: HashSet<String> = library_album_titles
@@ -1408,38 +1468,45 @@ impl Inner {
         };
 
         let walk = if fill_counts {
-            let this = Arc::clone(self);
+            let (this, name) = (Arc::clone(self), name.clone());
             self.count_walks
                 .run(&key, async move {
-                    let found = releases().await;
-                    let counts = this.fill_track_counts(&found, true).await;
-                    ArtistWalk {
-                        releases: found,
-                        counts,
-                    }
+                    this.walk_whole_list(releases().await, &name).await
                 })
                 .await
         } else {
             let found = releases().await;
-            let counts = self.fill_track_counts(&found, false).await;
+            let releases = self
+                .deezer
+                .known_whole_list(&found.catalog_id)
+                .unwrap_or(found.releases);
+            let counts = self.fill_track_counts(&releases, false).await;
             ArtistWalk {
-                releases: found,
+                releases,
                 counts,
+                more_coming: false,
             }
         };
 
         // Each caller gets albums of its own: a library artist's page relinks them to itself.
-        self.to_albums(&name, &walk)
+        self.to_page(&name, &walk)
+    }
+
+    fn to_page(&self, name: &str, walk: &ArtistWalk) -> ArtistPage {
+        ArtistPage {
+            albums: self.to_albums(name, walk),
+            more_coming: walk.more_coming,
+        }
     }
 
     async fn artist_albums_for_catalog_id(
         self: &Arc<Self>,
         artist_name: &str,
         catalog_artist_id: &str,
-    ) -> Vec<Album> {
+    ) -> ArtistPage {
         let id = catalog_artist_id.trim();
         if id.is_empty() {
-            return Vec::new();
+            return ArtistPage::default();
         }
         let key = format!("catalog-artist|{id}");
         let this = Arc::clone(self);
@@ -1449,14 +1516,11 @@ impl Inner {
             .count_walks
             .run(&key, async move {
                 let found = this.deezer.get_artist_albums(&id_owned, &name).await;
-                let counts = this.fill_track_counts(&found, true).await;
-                ArtistWalk {
-                    releases: found,
-                    counts,
-                }
+                this.walk_whole_list(PickedArtist::new(&id_owned, found), &name)
+                    .await
             })
             .await;
-        self.to_albums(artist_name, &walk)
+        self.to_page(artist_name, &walk)
     }
 
     /// An album the catalog cannot list still has the songs Octo showed under it: at least the
@@ -1538,9 +1602,27 @@ impl IMusicMetadataService for SoulseekMetadataService {
         duration_seconds: Option<i32>,
         catalog: Option<(i32, CatalogSource)>,
     ) -> Vec<Song> {
+        self.search_songs_by_artists(artist, &[], title, duration_seconds, catalog)
+            .await
+    }
+
+    async fn search_songs_by_artists(
+        &self,
+        artist: &str,
+        artists: &[String],
+        title: &str,
+        duration_seconds: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
+    ) -> Vec<Song> {
         if dotnet::is_blank(artist) && dotnet::is_blank(title) {
             return Vec::new();
         }
+        // Only several names are kept: one name is the joined artist.
+        let split: Vec<String> = if artists.len() > 1 {
+            artists.to_vec()
+        } else {
+            Vec::new()
+        };
 
         // INSTANT placeholder. We do NOT call YouTube here: at queue-build time we'd
         // rate-limit ourselves into oblivion (Arpeggio fans out 5-10 search3 calls
@@ -1550,6 +1632,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
         let external_id = registry.register(SoulseekRouting {
             // YouTubeId intentionally null: resolved lazily on play.
             artist: Some(artist.to_string()),
+            artists: split,
             title: Some(title.to_string()),
             duration: duration_seconds,
             ..Default::default()
@@ -1567,18 +1650,25 @@ impl IMusicMetadataService for SoulseekMetadataService {
         // No length is known: the song goes out without one rather than with a guess. A
         // made-up length misleads a player planning a crossfade, while a missing one only
         // waits for the stream to report the real length.
-        let (catalog_seconds, explicit) = registry
+        let (catalog_seconds, explicit, credited) = registry
             .lookup(&external_id)
             .map(|routing| {
                 let r = routing.lock();
-                (ExternalIdRegistry::catalog_of(&r), r.explicit_content)
+                // The merged routing's names, so a mint without them serves an earlier mint's.
+                let credited = if r.artists.len() > 1 {
+                    r.artists.clone()
+                } else {
+                    Vec::new()
+                };
+                (ExternalIdRegistry::catalog_of(&r), r.explicit_content, credited)
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, Vec::new()));
 
         vec![Song {
             id: external_id.clone(),
             title: title.to_string(),
             artist: artist.to_string(),
+            credited_artists: credited,
             album: String::new(),
             duration: catalog_seconds,
             catalog_seconds,
@@ -2113,6 +2203,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             id: external_id.to_string(),
             title: routing.title.clone().unwrap_or_default(),
             artist: routing.artist.clone().unwrap_or_default(),
+            credited_artists: routing.artists.clone(),
             // Carried from the routing so an album download tags the album the user
             // actually hearted rather than whatever Deezer guesses from artist+title,
             // and keeps its position so the album stays in order.
@@ -2239,7 +2330,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
         album.year = detail.year.or(album.year);
         album.genre = detail.genre.clone();
         album.cover_art_url = detail.cover_url.clone().or(album.cover_art_url);
-        album.release_types = release_type_list(detail.record_type.as_deref());
+        album.release_types = release_type_list(detail.record_type.as_deref(), &detail.title);
         album.explicit_content_lyrics = detail.explicit_content.or(routing.explicit_content);
         // Defence in depth: the Deezer layer no longer returns a tracklist-less album,
         // but if one ever gets through, reporting zero is worse than saying nothing.
@@ -2420,6 +2511,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
         self.inner
             .artist_albums(external_provider, external_id, library_album_titles, true, false)
             .await
+            .albums
     }
 
     async fn get_artist_albums_for_library_strict(
@@ -2437,6 +2529,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 true,
             )
             .await
+            .albums
     }
 
     async fn get_artist_albums_by_catalog_id(
@@ -2447,6 +2540,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
         self.inner
             .artist_albums_for_catalog_id(artist_name, catalog_artist_id)
             .await
+            .albums
     }
 
     /// The same list with only the track counts already known, for the counts an artist's own
@@ -2456,6 +2550,29 @@ impl IMusicMetadataService for SoulseekMetadataService {
         self.inner
             .artist_albums(external_provider, external_id, None, false, false)
             .await
+            .albums
+    }
+
+    async fn get_artist_page(&self, of: ArtistPageOf<'_>) -> ArtistPage {
+        match of {
+            ArtistPageOf::Named {
+                provider,
+                id,
+                library_titles,
+                strict,
+            } => {
+                self.inner
+                    .artist_albums(provider, id, library_titles, true, strict)
+                    .await
+            }
+            ArtistPageOf::Catalog { name, catalog_id } => {
+                self.inner.artist_albums_for_catalog_id(name, catalog_id).await
+            }
+        }
+    }
+
+    fn link_catalog_artists(&self, deezer_artist_id: &str, apple_artist_id: u64) {
+        self.inner.deezer.link_artists(deezer_artist_id, apple_artist_id);
     }
 
     async fn search_playlists(&self, _query: &str, _limit: i32) -> Vec<ExternalPlaylist> {

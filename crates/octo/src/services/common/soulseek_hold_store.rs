@@ -77,6 +77,13 @@ pub struct Holder {
     /// be gone by the time a round asks), or the one their imitation waits on. None when none is
     /// known.
     pub shim_video: Option<String>,
+    /// How many full verification rounds ended unproven for this person without a match; once at
+    /// `MAX_UNPROVEN_TRIES`, automatic rechecks stop until the person plays the song.
+    pub unproven_tries: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// A holder as `soulseek-holds.json` carries it: a listen under `Heard`, a record Octo made itself
@@ -108,6 +115,8 @@ struct HolderWire {
     imitation_video: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shim_video: Option<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    unproven_tries: u32,
 }
 
 impl From<HolderWire> for Holder {
@@ -133,6 +142,7 @@ impl From<HolderWire> for Holder {
             imitation_busy: wire.imitation_busy,
             imitation_video: wire.imitation_video,
             shim_video: wire.shim_video,
+            unproven_tries: wire.unproven_tries,
         }
     }
 }
@@ -156,6 +166,7 @@ impl From<Holder> for HolderWire {
             imitation_busy: holder.imitation_busy,
             imitation_video: holder.imitation_video,
             shim_video: holder.shim_video,
+            unproven_tries: holder.unproven_tries,
         }
     }
 }
@@ -266,6 +277,54 @@ impl HeldLidarrFile {
     }
 }
 
+/// Candidate provenance of a held file so a refusal on resume remembers the right peer, video,
+/// or source instead of re-fetching it forever.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HeldFileOrigin {
+    /// The held file's path in the hold folder (matches an entry in `held_files`).
+    #[serde(deserialize_with = "state_file::null_as_default")]
+    pub path: String,
+    /// Candidate source: `"soulseek"`, `"youtube"`, or `"mornye"`.
+    #[serde(deserialize_with = "state_file::null_as_default")]
+    pub source: String,
+    /// Peer username for Soulseek, or `"youtube"` for YouTube; omitted for Mornye.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// Peer filename for Soulseek, or YouTube `video_id`; omitted for Mornye.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
+}
+
+impl HeldFileOrigin {
+    pub fn soulseek(path: impl Into<String>, peer: impl Into<String>, filename: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: "soulseek".to_string(),
+            peer: Some(peer.into()),
+            candidate: Some(filename.into()),
+        }
+    }
+
+    pub fn youtube(path: impl Into<String>, video_id: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: "youtube".to_string(),
+            peer: Some("youtube".to_string()),
+            candidate: Some(video_id.into()),
+        }
+    }
+
+    pub fn mornye(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: "mornye".to_string(),
+            peer: None,
+            candidate: None,
+        }
+    }
+}
+
 /// A held acquisition: a heart waiting out a Soulseek outage, or a heart, a play's file or an
 /// album track waiting for an answer, a proof or the person. HeldSinceUtc survives a restart, so
 /// a Soulseek wait is the setting's length in total, not that long again after every restart.
@@ -299,6 +358,15 @@ pub struct HeldAcquisition {
     /// The folder token each of `held_files` was stamped with when it was first seen in its hold folder (see
     /// `folder_token`); a file with none is judged by the unstamped rule.
     pub file_tokens: BTreeMap<String, String>,
+    /// Candidate provenance for files in `held_files`, used on resume to remember refusals and
+    /// restore source attribution on acceptance.
+    pub file_origins: Vec<HeldFileOrigin>,
+    /// How many held copies for this acquisition have already been refused on resume, bounding
+    /// hold-and-retry loops.
+    pub hold_refusals: u32,
+    /// Whether a held Mornye copy for this acquisition was already refused on resume, so Mornye
+    /// is skipped on subsequent retries.
+    pub mornye_refused: bool,
     /// The album row and catalog track of a held album track.
     pub album_track: Option<HeldAlbumTrack>,
     /// The line its downloads row shows while it waits.
@@ -321,6 +389,9 @@ impl Default for HeldAcquisition {
             held_files: Vec::new(),
             lidarr_files: Vec::new(),
             file_tokens: BTreeMap::new(),
+            file_origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
             album_track: None,
             line: None,
         }
@@ -395,8 +466,8 @@ impl HeldAcquisition {
     }
 
     /// Keeps the labels of the Lidarr files it still holds, one per file: a file that left the
-    /// record takes its labels with it, and its folder token.
-    fn tidy_lidarr_files(&mut self) {
+    /// record takes its labels with it, its folder token, and its candidate origin.
+    pub(crate) fn tidy_lidarr_files(&mut self) {
         let held = &self.held_files;
         let mut seen: Vec<String> = Vec::new();
         self.lidarr_files.retain(|file| {
@@ -407,12 +478,26 @@ impl HeldAcquisition {
             keep
         });
         self.tidy_file_tokens();
+        self.tidy_file_origins();
     }
 
     /// Keeps only the folder tokens of files it still holds.
     fn tidy_file_tokens(&mut self) {
         let held = &self.held_files;
         self.file_tokens.retain(|path, _| held.contains(path));
+    }
+
+    /// Keeps only the candidate origins of files it still holds, one per file.
+    fn tidy_file_origins(&mut self) {
+        let held = &self.held_files;
+        let mut seen: Vec<String> = Vec::new();
+        self.file_origins.retain(|origin| {
+            let keep = held.contains(&origin.path) && !seen.contains(&origin.path);
+            if keep {
+                seen.push(origin.path.clone());
+            }
+            keep
+        });
     }
 
     /// Each held file with the token it carries, None when it carries none yet.
@@ -465,6 +550,9 @@ impl Serialize for HeldAcquisition {
             !self.held_files.is_empty(),
             !self.lidarr_files.is_empty(),
             !self.file_tokens.is_empty(),
+            !self.file_origins.is_empty(),
+            self.hold_refusals > 0,
+            self.mornye_refused,
             self.album_track.is_some(),
             self.line.is_some(),
         ]
@@ -500,6 +588,15 @@ impl Serialize for HeldAcquisition {
         }
         if !self.file_tokens.is_empty() {
             s.serialize_field("FileTokens", &self.file_tokens)?;
+        }
+        if !self.file_origins.is_empty() {
+            s.serialize_field("FileOrigins", &self.file_origins)?;
+        }
+        if self.hold_refusals > 0 {
+            s.serialize_field("HoldRefusals", &self.hold_refusals)?;
+        }
+        if self.mornye_refused {
+            s.serialize_field("MornyeRefused", &self.mornye_refused)?;
         }
         if let Some(track) = &self.album_track {
             s.serialize_field("AlbumTrack", track)?;
@@ -613,6 +710,12 @@ impl Saver {
             self.save();
         }
     }
+}
+
+/// Whether any held record for `base_key` still lists at least one held file.
+fn has_held_files(map: &DotnetDictionary<HeldAcquisition>, base_key: &str) -> bool {
+    map.values()
+        .any(|record| record.base_key() == base_key && !record.held_files.is_empty())
 }
 
 /// Replaces this store's entry in the folder-token path registry with every token its records carry.
@@ -796,8 +899,8 @@ impl SoulseekHoldStore {
     /// parked already keeps its wake and takes the files listed now. Nothing parks when the holds list no files,
     /// or outside a runtime.
     pub fn park_folder_wait(&self, base_key: &str) {
-        let mut before: HashMap<String, Option<String>> = HashMap::new();
-        let files: Vec<(String, Option<String>)> = {
+        let changed = {
+            let mut before: HashMap<String, Option<String>> = HashMap::new();
             let mut map = self.held.lock();
             let records: Vec<HeldAcquisition> = map
                 .values()
@@ -813,46 +916,46 @@ impl SoulseekHoldStore {
                     map.set(record.key(), record);
                 }
             }
-            files
+            let changed = !before.is_empty();
+            if !files.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
+                let (saver, hook, base) = (self.saver(), self.hook.clone(), base_key.to_string());
+                self.proof.park(
+                    base_key,
+                    files,
+                    Arc::new(move || {
+                        let Some(hook) = hook.lock().clone() else {
+                            return false;
+                        };
+                        let keys: Vec<String> = {
+                            let mut map = saver.held.lock();
+                            let mut records: Vec<HeldAcquisition> = map
+                                .values()
+                                .filter(|record| record.base_key() == base)
+                                .cloned()
+                                .collect();
+                            records.sort_by_key(|record| record.held_since_utc);
+                            for record in &mut records {
+                                if record.line.as_deref() == Some(FOLDER_LINE) {
+                                    record.line = before.get(&record.key()).cloned().flatten();
+                                    map.set(record.key(), record.clone());
+                                }
+                            }
+                            records.iter().map(HeldAcquisition::key).collect()
+                        };
+                        saver.save();
+                        for key in keys {
+                            hook(&key);
+                        }
+                        true
+                    }),
+                );
+            }
+            changed
         };
-        if !before.is_empty() {
+        if changed {
             self.save();
             warn!("A held download ({base_key}) waits for its download folder to come back");
         }
-        if files.is_empty() || tokio::runtime::Handle::try_current().is_err() {
-            return;
-        }
-        let (saver, hook, base) = (self.saver(), self.hook.clone(), base_key.to_string());
-        self.proof.park(
-            base_key,
-            files,
-            Arc::new(move || {
-                let Some(hook) = hook.lock().clone() else {
-                    return false;
-                };
-                let keys: Vec<String> = {
-                    let mut map = saver.held.lock();
-                    let mut records: Vec<HeldAcquisition> = map
-                        .values()
-                        .filter(|record| record.base_key() == base)
-                        .cloned()
-                        .collect();
-                    records.sort_by_key(|record| record.held_since_utc);
-                    for record in &mut records {
-                        if record.line.as_deref() == Some(FOLDER_LINE) {
-                            record.line = before.get(&record.key()).cloned().flatten();
-                            map.set(record.key(), record.clone());
-                        }
-                    }
-                    records.iter().map(HeldAcquisition::key).collect()
-                };
-                saver.save();
-                for key in keys {
-                    hook(&key);
-                }
-                true
-            }),
-        );
     }
 
     /// Why the store started empty when its file was there but could not be read (the file is
@@ -936,6 +1039,21 @@ impl SoulseekHoldStore {
                     changed = true;
                 }
             }
+            for origin in held.file_origins {
+                if !kept.file_origins.contains(&origin) {
+                    kept.file_origins.retain(|known| known.path != origin.path);
+                    kept.file_origins.push(origin);
+                    changed = true;
+                }
+            }
+            if held.hold_refusals > kept.hold_refusals {
+                kept.hold_refusals = held.hold_refusals;
+                changed = true;
+            }
+            if held.mornye_refused && !kept.mornye_refused {
+                kept.mornye_refused = true;
+                changed = true;
+            }
             for user in held.keep_requested {
                 if !kept
                     .keep_requested
@@ -971,9 +1089,13 @@ impl SoulseekHoldStore {
             let Some(ended) = map.get(key).cloned() else {
                 return;
             };
+            let base_key = ended.base_key();
             map.remove(key);
             self.delete_unnamed_files(&ended, &map);
             register_tokens(self.owner, &map);
+            if !has_held_files(&map, &base_key) {
+                self.proof.unpark(&base_key);
+            }
         }
         self.save();
     }
@@ -1001,9 +1123,13 @@ impl SoulseekHoldStore {
             kept.keep_requested
                 .retain(|asked| !dotnet::eq_ignore_case(asked.trim(), user));
             if kept.holders.is_empty() {
+                let base_key = kept.base_key();
                 map.remove(key);
                 self.delete_unnamed_files(&kept, &map);
                 register_tokens(self.owner, &map);
+                if !has_held_files(&map, &base_key) {
+                    self.proof.unpark(&base_key);
+                }
                 None
             } else {
                 if kept
@@ -1054,6 +1180,29 @@ impl SoulseekHoldStore {
                     take_album_track(&mut kept, moved.album_track.take());
                     let own = HoldRoute::of(&kept);
                     merge_holders(&mut kept.holders, moved.holders, own, joining);
+                    for file in moved.held_files {
+                        if !kept.held_files.contains(&file) {
+                            kept.held_files.push(file);
+                        }
+                    }
+                    for file in moved.lidarr_files {
+                        if !kept.lidarr_files.contains(&file) {
+                            kept.lidarr_files.retain(|known| known.path != file.path);
+                            kept.lidarr_files.push(file);
+                        }
+                    }
+                    for (path, token) in moved.file_tokens {
+                        kept.file_tokens.entry(path).or_insert(token);
+                    }
+                    for origin in moved.file_origins {
+                        if !kept.file_origins.contains(&origin) {
+                            kept.file_origins.retain(|known| known.path != origin.path);
+                            kept.file_origins.push(origin);
+                        }
+                    }
+                    kept.hold_refusals = kept.hold_refusals.max(moved.hold_refusals);
+                    kept.mornye_refused |= moved.mornye_refused;
+                    kept.tidy_lidarr_files();
                     kept
                 }
                 None => moved,
@@ -1067,6 +1216,77 @@ impl SoulseekHoldStore {
         Some(kept)
     }
 
+    /// Removes the hold for `key` and deletes its held files through `gated_fs` under `passes`,
+    /// stopping immediately on a stale pass or lost-disk error. The record is only removed and
+    /// saved after file deletion succeeds (or reports `NotFound`).
+    pub fn release_with_pass(
+        &self,
+        key: &str,
+        passes: &crate::services::gate::gated_fs::PassSet,
+    ) -> Result<(), crate::services::gate::gated_fs::GatedFsError> {
+        let peeked = self.held.lock().get(key).cloned();
+        if let Some(record) = peeked {
+            delete_held_files_with_pass(passes, &record)?;
+            let removed = {
+                let mut map = self.held.lock();
+                let removed = map.remove(key);
+                if removed {
+                    register_tokens(self.owner, &map);
+                }
+                removed
+            };
+            if removed {
+                self.save();
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops `user` from `key`, deleting the held files through `gated_fs` under `passes` when
+    /// `user` was the last holder. Only removes and saves the record after file deletion succeeds
+    /// (or reports `NotFound`).
+    pub fn release_holder_with_pass(
+        &self,
+        key: &str,
+        user: &str,
+        passes: &crate::services::gate::gated_fs::PassSet,
+    ) -> Result<Option<HeldAcquisition>, crate::services::gate::gated_fs::GatedFsError> {
+        let last_holder_record = {
+            let map = self.held.lock();
+            let Some(record) = map.get(key) else {
+                return Ok(None);
+            };
+            let remaining_any = record
+                .holders
+                .iter()
+                .any(|holder| !dotnet::eq_ignore_case(&holder.user, user));
+            (!remaining_any).then(|| record.clone())
+        };
+        if let Some(record) = last_holder_record {
+            delete_held_files_with_pass(passes, &record)?;
+        }
+        let remaining = {
+            let mut map = self.held.lock();
+            let Some(mut record) = map.get(key).cloned() else {
+                return Ok(None);
+            };
+            record
+                .holders
+                .retain(|holder| !dotnet::eq_ignore_case(&holder.user, user));
+            if record.holders.is_empty() {
+                map.remove(key);
+                register_tokens(self.owner, &map);
+                None
+            } else {
+                map.set(key.to_string(), record.clone());
+                register_tokens(self.owner, &map);
+                Some(record)
+            }
+        };
+        self.save();
+        Ok(remaining)
+    }
+
     /// Changes the hold `key` in place (who asked to keep it, its prints, the shim's tries, its
     /// held files) and saves it; a held file it no longer holds takes its Lidarr labels with it.
     /// A change of what it waits for files it under its new key. Answers the hold as kept, or None
@@ -1075,14 +1295,22 @@ impl SoulseekHoldStore {
         let kept = {
             let mut map = self.held.lock();
             let mut kept = map.get(key)?.clone();
+            let old_base = kept.base_key();
             change(&mut kept);
             kept.tidy_lidarr_files();
             let new_key = kept.key();
+            let new_base = kept.base_key();
             if new_key != key {
                 map.remove(key);
             }
             map.set(new_key, kept.clone());
             register_tokens(self.owner, &map);
+            if !has_held_files(&map, &old_base) {
+                self.proof.unpark(&old_base);
+            }
+            if new_base != old_base && !has_held_files(&map, &new_base) {
+                self.proof.unpark(&new_base);
+            }
             kept
         };
         self.save();
@@ -1212,6 +1440,137 @@ impl SoulseekHoldStore {
         swept
     }
 
+    /// Pass-gated counterpart of [`Self::sweep_unnamed`]: routes every directory read and file
+    /// removal under `root` through `gated_fs` under `passes`, stopping immediately on a stale
+    /// pass, missing target pass, or lost-disk error.
+    pub fn sweep_unnamed_with_pass(
+        &self,
+        root: &Path,
+        passes: &crate::services::gate::gated_fs::PassSet,
+    ) -> Result<usize, crate::services::gate::gated_fs::GatedFsError> {
+        use crate::services::gate::gated_fs::{self, GatedFsError, RootFileError};
+
+        if let Some(unreadable) = &self.unreadable {
+            warn!(
+                "Held files were left as they are, since the holds that name them are unknown: {unreadable}"
+            );
+            return Ok(0);
+        }
+        let kept_aside = match self.kept_aside_texts() {
+            Ok(texts) => texts,
+            Err(unread) => {
+                warn!(
+                    "Held files were left as they are, since a kept-aside holds file could not be read: {unread}"
+                );
+                return Ok(0);
+            }
+        };
+        let marker_path = root.join(folder_token::MARKER_NAME);
+        let licensed = match gated_fs::read_to_string(passes, &marker_path) {
+            Ok(text) => folder_token::token_in(&text)
+                .is_some_and(|token| folder_token::owner_knows(self.owner, root, &token)),
+            Err(err) if err.is_not_found() => false,
+            Err(err) => return Err(err),
+        };
+        if !licensed {
+            warn!(
+                "Held files in {} were left as they are: the folder does not show the marker its holds were filed under",
+                root.display()
+            );
+            return Ok(0);
+        }
+        let mut keeps = vec![0usize; kept_aside.len()];
+        let mut is_named = |file: &Path| {
+            let mut any = false;
+            if !kept_aside.is_empty() {
+                let needles = names_in_holds_file(file);
+                for (i, (_, text)) in kept_aside.iter().enumerate() {
+                    if needles.iter().any(|needle| text.contains(needle.as_str())) {
+                        keeps[i] += 1;
+                        any = true;
+                    }
+                }
+            }
+            any
+        };
+        let mut named: HashSet<PathBuf> = self
+            .held
+            .lock()
+            .values()
+            .flat_map(|record| record.held_files.iter().map(PathBuf::from))
+            .collect();
+        named.extend(self.unread_files.iter().cloned());
+        let folders = match gated_fs::read_dir(passes, root) {
+            Ok(entries) => entries,
+            Err(err) if err.is_not_found() => {
+                log_kept_aside(&kept_aside, &keeps);
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
+        };
+        let mut swept = 0usize;
+        for entry in folders {
+            let folder = root.join(&entry.name);
+            let name = entry.name.to_string_lossy();
+            let is_holds = [HeldKind::Track, HeldKind::Album]
+                .iter()
+                .any(|kind| name.starts_with(&format!("{}_", kind.name())));
+            if !is_holds || !gated_fs::is_dir(passes, &folder)? {
+                continue;
+            }
+            let files = match gated_fs::read_dir(passes, &folder) {
+                Ok(entries) => entries,
+                Err(err) if err.is_not_found() => continue,
+                Err(err) => return Err(err),
+            };
+            for file_entry in files {
+                let file = folder.join(&file_entry.name);
+                let file_name = file_entry.name.to_string_lossy();
+                if file_name.starts_with(KEPT_FOR_PREFIX) && gated_fs::is_dir(passes, &file)? {
+                    if let Ok(copies) = gated_fs::read_dir(passes, &file) {
+                        for copy_entry in copies {
+                            let copy = file.join(&copy_entry.name);
+                            if gated_fs::is_file(passes, &copy)? && !named.contains(&copy) && !is_named(&copy)
+                            {
+                                match gated_fs::remove_file(passes, &copy) {
+                                    Ok(()) => swept += 1,
+                                    Err(err) if err.is_not_found() => {}
+                                    Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => {
+                                        return Err(err);
+                                    }
+                                    Err(err)
+                                        if err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+                                    {
+                                        return Err(err);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    let _ = gated_fs::remove_dir(passes, &file);
+                    continue;
+                }
+                if gated_fs::is_file(passes, &file)? && !named.contains(&file) && !is_named(&file) {
+                    match gated_fs::remove_file(passes, &file) {
+                        Ok(()) => swept += 1,
+                        Err(err) if err.is_not_found() => {}
+                        Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => {
+                            return Err(err);
+                        }
+                        Err(err) if err.as_root_file().is_some_and(RootFileError::is_lost_disk) => {
+                            return Err(err);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            let _ = gated_fs::remove_dir(passes, &folder);
+        }
+        log_kept_aside(&kept_aside, &keeps);
+        Ok(swept)
+    }
+
     /// Every holds file kept aside beside the store's own (`<name>.broken-*`) with its text, read
     /// as bytes since such a file seldom reads as JSON. Octo never deletes these. An error names
     /// the one that could not be read (or the folder, when it could not be listed).
@@ -1294,6 +1653,36 @@ impl Serialize for OnDisk<'_> {
 
 /// The ways a holds file can hold `file`'s path: as written, and as the holds file's own writer
 /// puts it inside a string (quotes, backslashes, `&`, `'` and every letter past ASCII escaped).
+fn delete_held_files_with_pass(
+    passes: &crate::services::gate::gated_fs::PassSet,
+    record: &HeldAcquisition,
+) -> Result<(), crate::services::gate::gated_fs::GatedFsError> {
+    use crate::services::gate::gated_fs::{self, GatedFsError, RootFileError};
+
+    let mut parents: HashSet<PathBuf> = HashSet::new();
+    for path in &record.held_files {
+        let file = Path::new(path);
+        match gated_fs::remove_file(passes, file) {
+            Ok(()) => {}
+            Err(err) if err.is_not_found() => {}
+            Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
+            Err(err) if err.as_root_file().is_some_and(RootFileError::is_lost_disk) => {
+                return Err(err);
+            }
+            Err(err) => {
+                warn!("Could not delete held file {}: {err}", file.display());
+            }
+        }
+        if let Some(parent) = file.parent() {
+            parents.insert(parent.to_path_buf());
+        }
+    }
+    for parent in parents {
+        let _ = gated_fs::remove_dir(passes, &parent);
+    }
+    Ok(())
+}
+
 fn names_in_holds_file(file: &Path) -> Vec<String> {
     let plain = file.to_string_lossy().into_owned();
     let quoted = octo_core::json::quote(&plain, octo_core::json::Escaping::Default);
@@ -1405,6 +1794,7 @@ fn merge_holders(holders: &mut Vec<Holder>, joining: Vec<Holder>, own: HoldRoute
                     }
                     all
                 });
+        let tries = known.unproven_tries.max(holder.unproven_tries);
         if heard_later {
             let context = known.context.take();
             let had = std::mem::take(&mut known.routes);
@@ -1420,15 +1810,26 @@ fn merge_holders(holders: &mut Vec<Holder>, joining: Vec<Holder>, own: HoldRoute
         }
         let real = known.heard.as_ref().is_some_and(|heard| !heard.server_made);
         if real {
-            if !known.imitation_tries.is_empty() || known.imitation_busy || known.imitation_video.is_some() {
+            if !known.imitation_tries.is_empty()
+                || known.imitation_busy
+                || known.imitation_video.is_some()
+                || known.unproven_tries > 0
+            {
                 known.imitation_tries.clear();
                 known.imitation_busy = false;
                 known.imitation_video = None;
+                known.unproven_tries = 0;
                 changed = true;
             }
-        } else if known.imitation_tries != tried {
-            known.imitation_tries = tried;
-            changed = true;
+        } else {
+            if known.imitation_tries != tried {
+                known.imitation_tries = tried;
+                changed = true;
+            }
+            if known.unproven_tries != tries {
+                known.unproven_tries = tries;
+                changed = true;
+            }
         }
         let mut routes = if known.routes.is_empty() {
             vec![own]
@@ -2405,5 +2806,220 @@ mod tests {
             assert_eq!(brought.delivered, None, "{labels:?}");
             assert_eq!(brought.labels(), LabelSource::None, "{labels:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn sweep_unnamed_with_pass_refuses_stale_pass_and_sweeps_with_valid_pass() {
+        use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+        use crate::services::gate::gated_fs::{GatedFsError, Target};
+        use crate::services::gate::test_kit::TestGate;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = tempfile::tempdir().expect("pool temp dir");
+        let config = tempfile::tempdir().expect("config temp dir");
+        let hold_root = held_root(dir.path());
+        std::fs::create_dir_all(hold_root.join("Track_orphan")).expect("orphan dir");
+        let orphan = hold_root.join("Track_orphan/stray.flac");
+        std::fs::write(&orphan, b"orphan").expect("write orphan");
+        let kept_dir = hold_root.join("Track_kept");
+        std::fs::create_dir_all(&kept_dir).expect("kept dir");
+        let kept_file = kept_dir.join("kept.flac");
+        std::fs::write(&kept_file, b"kept").expect("write kept");
+
+        let token = folder_token::new_token();
+        std::fs::write(
+            hold_root.join(folder_token::MARKER_NAME),
+            folder_token::marker_text("Octo hold marker", &token),
+        )
+        .expect("write marker");
+
+        let store = SoulseekHoldStore::new(Some(config.path().join("holds.json")));
+        let mut record = HeldAcquisition {
+            kind: HeldKind::Track,
+            provider: "deezer".into(),
+            external_id: "1".into(),
+            held_files: vec![kept_file.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        record
+            .file_tokens
+            .insert(kept_file.to_string_lossy().into_owned(), token.clone());
+        store.hold(record);
+
+        let tg = TestGate::new(dir.path(), pool.path());
+        let mut unlocked = tg.mint_unlocked();
+        let stale_pass = match tg
+            .gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Pass(p) => p.into_passes(),
+            other => panic!("expected pass, got {other:?}"),
+        };
+        tg.checker.set_wait(Target::MusicRoot, "disk down", false);
+        let _ = tg
+            .gate
+            .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+            .await;
+        let refused = store.sweep_unnamed_with_pass(&hold_root, &stale_pass);
+        assert!(
+            matches!(refused, Err(GatedFsError::Stale(Target::MusicRoot))),
+            "stale pass must refuse before touching disk: {refused:?}"
+        );
+        assert!(orphan.is_file(), "orphan file untouched when pass is stale");
+
+        tg.checker.set_pass(Target::MusicRoot);
+        let fresh_pass = match tg
+            .gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Pass(p) => p.into_passes(),
+            other => panic!("expected fresh pass, got {other:?}"),
+        };
+        let swept = store
+            .sweep_unnamed_with_pass(&hold_root, &fresh_pass)
+            .expect("sweep with valid pass");
+        assert_eq!(swept, 1);
+        assert!(!orphan.exists(), "orphan file removed");
+        assert!(kept_file.is_file(), "named file preserved");
+    }
+
+    #[tokio::test]
+    async fn unparks_folder_wait_on_release_release_holder_and_file_clear() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = held_root(dir.path());
+        let folder = root.join("Track_soulseek_unpark");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let file_a = folder.join("a.flac");
+        let file_b = folder.join("b.flac");
+        std::fs::write(&file_a, b"a").expect("file a");
+        std::fs::write(&file_b, b"b").expect("file b");
+
+        let store = SoulseekHoldStore::new(None::<PathBuf>);
+        store.proof().set_times(ProofTimes {
+            check_within: std::time::Duration::from_secs(5),
+            retry_every: std::time::Duration::from_secs(60),
+        });
+
+        // Two holds sharing one base_key: releasing one keeps the waiter parked because the sibling still has files.
+        let mut first = held(HeldKind::Track, "unpark", 1);
+        first.waiting_for = Some(WaitingFor::NotYetProven);
+        first.held_files = vec![file_a.to_string_lossy().into_owned()];
+        first
+            .file_tokens
+            .insert(file_a.to_string_lossy().into_owned(), folder_token::new_token());
+        let first_key = store.hold(first.clone()).key();
+        let base_key = first.base_key();
+
+        let mut second = held(HeldKind::Track, "unpark", 2);
+        second.waiting_for = Some(WaitingFor::AcoustIdOff);
+        second.held_files = vec![file_b.to_string_lossy().into_owned()];
+        second
+            .file_tokens
+            .insert(file_b.to_string_lossy().into_owned(), folder_token::new_token());
+        let second_key = store.hold(second).key();
+
+        store.park_folder_wait(&base_key);
+        assert_eq!(store.proof().parked(), vec![base_key.clone()]);
+
+        // Releasing first leaves second with held_files, so waiter stays parked.
+        store.release(&first_key);
+        assert_eq!(store.proof().parked(), vec![base_key.clone()]);
+
+        // Releasing second clears all held files for base_key, so waiter is unparked.
+        store.release(&second_key);
+        assert!(store.proof().parked().is_empty());
+
+        // Re-hold and verify release_holder unparks when the last holder leaves.
+        let mut third = held(HeldKind::Track, "unpark2", 3);
+        third.waiting_for = Some(WaitingFor::NotYetProven);
+        third.held_files = vec![file_a.to_string_lossy().into_owned()];
+        third
+            .file_tokens
+            .insert(file_a.to_string_lossy().into_owned(), folder_token::new_token());
+        let third_key = store.hold(third.clone()).key();
+        let base_key_2 = third.base_key();
+        store.park_folder_wait(&base_key_2);
+        assert_eq!(store.proof().parked(), vec![base_key_2.clone()]);
+        assert!(store.release_holder(&third_key, "brandon").is_none());
+        assert!(store.proof().parked().is_empty());
+
+        // Re-hold and verify update clearing held_files unparks the waiter.
+        let mut fourth = held(HeldKind::Track, "unpark3", 4);
+        fourth.waiting_for = Some(WaitingFor::NotYetProven);
+        fourth.held_files = vec![file_a.to_string_lossy().into_owned()];
+        fourth
+            .file_tokens
+            .insert(file_a.to_string_lossy().into_owned(), folder_token::new_token());
+        let fourth_key = store.hold(fourth.clone()).key();
+        let base_key_3 = fourth.base_key();
+        store.park_folder_wait(&base_key_3);
+        assert_eq!(store.proof().parked(), vec![base_key_3.clone()]);
+        store.update(&fourth_key, |h| h.held_files.clear());
+        assert!(store.proof().parked().is_empty());
+    }
+
+    /// `file_origins`, `hold_refusals`, and `mornye_refused` round-trip through disk, stay
+    /// rollback-safe against `v2026_11_15::HeldAcquisition`, omit themselves when empty/default,
+    /// tidy with `held_files`, and survive `move_to`.
+    #[test]
+    fn held_acquisition_provenance_and_refusals_round_trip_and_stay_rollback_safe() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("holds.json");
+        let store = SoulseekHoldStore::new(Some(path.clone()));
+
+        let mut plain = held(HeldKind::Track, "plain", 1);
+        plain.waiting_for = Some(WaitingFor::AcoustId);
+        store.hold(plain);
+        let raw_plain = std::fs::read_to_string(&path).expect("saved plain");
+        assert!(!raw_plain.contains("FileOrigins"), "{raw_plain}");
+        assert!(!raw_plain.contains("HoldRefusals"), "{raw_plain}");
+        assert!(!raw_plain.contains("MornyeRefused"), "{raw_plain}");
+
+        let mut rich = held(HeldKind::Track, "rich", 2);
+        rich.waiting_for = Some(WaitingFor::AcoustId);
+        rich.held_files = vec!["/held/a.flac".into(), "/held/b.opus".into()];
+        rich.file_origins = vec![
+            HeldFileOrigin::soulseek("/held/a.flac", "peerA", r"A\song.flac"),
+            HeldFileOrigin::youtube("/held/b.opus", "vid123"),
+        ];
+        rich.hold_refusals = 3;
+        rich.mornye_refused = true;
+        let key = store.hold(rich.clone()).key();
+
+        let raw = std::fs::read_to_string(&path).expect("saved rich");
+        let old_build: Vec<crate::services::v2026_11_15::HeldAcquisition> =
+            serde_json::from_str(&raw).expect("v2026_11_15 deserializes newer holds cleanly");
+        assert_eq!(old_build.len(), 2);
+
+        let reloaded = SoulseekHoldStore::new(Some(path));
+        let got = reloaded.get(&key).expect("reloaded rich hold");
+        assert_eq!(got.file_origins, rich.file_origins);
+        assert_eq!(got.hold_refusals, 3);
+        assert!(got.mornye_refused);
+
+        // Pruning a held file tidies its origin automatically.
+        let updated = reloaded
+            .update(&key, |kept| {
+                kept.held_files.retain(|f| f != "/held/a.flac");
+                kept.tidy_lidarr_files();
+            })
+            .expect("updated");
+        assert_eq!(updated.file_origins.len(), 1);
+        assert_eq!(updated.file_origins[0].path, "/held/b.opus");
+
+        // `move_to` merging into an existing target hold preserves files, origins, and refusals.
+        let mut target = held(HeldKind::Track, "rich", 3);
+        target.waiting_for = Some(WaitingFor::MusicBrainz);
+        target.hold_refusals = 1;
+        reloaded.hold(target);
+        let moved = reloaded
+            .move_to(&key, Some(WaitingFor::MusicBrainz))
+            .expect("moved");
+        assert_eq!(moved.held_files, vec!["/held/b.opus".to_string()]);
+        assert_eq!(moved.file_origins.len(), 1);
+        assert_eq!(moved.hold_refusals, 3);
+        assert!(moved.mornye_refused);
     }
 }

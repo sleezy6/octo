@@ -22,6 +22,29 @@ pub struct CatalogHit {
     pub seconds: Option<i32>,
 }
 
+/// Whose page [`IMusicMetadataService::get_artist_page`] is for.
+#[derive(Debug, Clone, Copy)]
+pub enum ArtistPageOf<'a> {
+    /// An outside artist's id. On a library artist's page the library's album titles say which
+    /// artist of the name is meant, and `strict` refuses one that shares none of them.
+    Named {
+        provider: &'a str,
+        id: &'a str,
+        library_titles: Option<&'a [String]>,
+        strict: bool,
+    },
+    /// The catalog's own artist id.
+    Catalog { name: &'a str, catalog_id: &'a str },
+}
+
+/// An artist's albums as they are known now.
+#[derive(Debug, Clone, Default)]
+pub struct ArtistPage {
+    pub albums: Vec<Album>,
+    /// More of them are still being looked up: asking again in a moment lists them.
+    pub more_coming: bool,
+}
+
 /// Interface for external music metadata search service
 /// (Deezer API, Spotify API, MusicBrainz, etc.)
 #[async_trait]
@@ -45,6 +68,21 @@ pub trait IMusicMetadataService: Send + Sync {
         duration_seconds: Option<i32>,
         catalog: Option<(i32, CatalogSource)>,
     ) -> Vec<Song>;
+
+    /// [`Self::search_songs_by_artist_title`] for a track whose source listed its artists apart:
+    /// `artist` joins the names in `artists`, each of which a provider that keeps them serves on
+    /// its own. Providers that do not keep them answer as the joined search does.
+    async fn search_songs_by_artists(
+        &self,
+        artist: &str,
+        _artists: &[String],
+        title: &str,
+        duration_seconds: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
+    ) -> Vec<Song> {
+        self.search_songs_by_artist_title(artist, title, 1, duration_seconds, catalog)
+            .await
+    }
 
     /// Fills in real duration/album/year on external placeholder songs (which
     /// otherwise go out with no length) from a metadata provider. Bounded, cached,
@@ -268,6 +306,42 @@ pub trait IMusicMetadataService: Send + Sync {
     async fn get_artist_albums_known_counts(&self, external_provider: &str, external_id: &str) -> Vec<Album> {
         self.get_artist_albums(external_provider, external_id).await
     }
+
+    /// An artist's albums for their page, with whether more of them are still being looked up. A
+    /// provider that looks up nothing more answers its plain list.
+    async fn get_artist_page(&self, of: ArtistPageOf<'_>) -> ArtistPage {
+        let albums = match of {
+            ArtistPageOf::Named {
+                provider,
+                id,
+                library_titles: Some(titles),
+                strict: true,
+            } => {
+                self.get_artist_albums_for_library_strict(provider, id, titles)
+                    .await
+            }
+            ArtistPageOf::Named {
+                provider,
+                id,
+                library_titles: Some(titles),
+                ..
+            } => {
+                self.get_artist_albums_for_library(provider, id, Some(titles))
+                    .await
+            }
+            ArtistPageOf::Named { provider, id, .. } => self.get_artist_albums(provider, id).await,
+            ArtistPageOf::Catalog { name, catalog_id } => {
+                self.get_artist_albums_by_catalog_id(name, catalog_id).await
+            }
+        };
+        ArtistPage {
+            albums,
+            more_coming: false,
+        }
+    }
+
+    /// Remembers that a Deezer artist and an Apple artist are one, as MusicBrainz links them.
+    fn link_catalog_artists(&self, _deezer_artist_id: &str, _apple_artist_id: u64) {}
 
     /// Searches for playlists on external providers. `limit` was 20 by default.
     async fn search_playlists(&self, query: &str, limit: i32) -> Vec<ExternalPlaylist>;

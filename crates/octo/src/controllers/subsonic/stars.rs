@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -14,7 +15,7 @@ use octo_core::common::dotnet::is_blank;
 use octo_core::common::playlist_id_helper;
 use octo_core::last_fm::last_fm_radio_refresh_policy;
 use octo_core::last_fm::last_fm_scrobble_service::LastFmTrack;
-use octo_core::models::domain::Song;
+use octo_core::models::domain::{Song, explicit_status};
 use octo_core::models::radio::LastFmRadioPlay;
 use octo_core::settings::{HeartDownloadStep, LibraryAction, LibraryRatingScope};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
@@ -35,18 +36,24 @@ use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::{Taken, track_base_key};
 use crate::services::common::heart_remove::{Hearts, TakeBackWho, take_back_hearts};
 use crate::services::common::heart_take_back::HeartRun;
-use crate::services::common::listening_plays::ListeningPlays;
+use crate::services::common::listening_plays::{
+    ListeningPlays, ReportState, parse_playback_rate, parse_position_ms,
+};
 use crate::services::common::star_on_arrival::WaitingStar;
 use crate::services::common::{AcquisitionTarget, StarOnArrival};
 use crate::services::family::list_rules::{Edit, edit};
+use crate::services::family::rules::{join_saved_json, join_saved_xml};
 use crate::services::family::{FamilyCaller, HeartOutcome, SavedAlbum, SavedSong, family_caller};
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::last_fm::LastFmRadioTrackResolver;
 use crate::services::last_fm::last_fm_radio_track_resolver::ScrobbleDetails;
 use crate::services::last_fm::last_fm_scrobble_service::starred_songs;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
+use crate::services::library::liked_songs::Listed;
 use crate::services::library::{IgnoredRating, RatingActionRequest, RatingIgnored};
 use crate::services::listening::{self, AlbumLookup, Play as ListeningPlay};
+use crate::services::outside_music::{OUTSIDE_OFF, action_saves_outside, outside_saves};
+use crate::services::playlists::entries::snapshot_of_routing;
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::CredentialVerdict;
 use crate::services::subsonic::RelayError;
@@ -77,6 +84,7 @@ fn resolver(state: &AppState, call: &SubsonicCall) -> LastFmRadioTrackResolver {
         state.music_metadata.clone(),
         state.external_id_registry.clone(),
     )
+    .with_filed_names(state.local_library.clone())
 }
 
 /// What a favorite of an outside artist answers: Octo can only favorite what is in the library.
@@ -98,6 +106,23 @@ fn sent_ids(call: &SubsonicCall, key: &str) -> Vec<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Already-installed iOS 1.15.0 builds can send search-result song IDs wrapped with a `"find:"`
+/// prefix (such as `"find:ext-deezer-song-..."`) to `star`/`unstar`. Unwrap `"find:"` only when
+/// the inner ID is a valid external song ID so library IDs are never altered.
+fn unwrap_find_external_id(state: &AppState, id: String) -> String {
+    if let Some(rest) = id.strip_prefix("find:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty()
+            && !is_outside_artist(state, trimmed)
+            && routing_kind(state, trimmed) != Some(RoutingKind::Album)
+            && state.local_library.parse_song_id(trimmed).0
+        {
+            return trimmed.to_string();
+        }
+    }
+    id
 }
 
 /// The routing kind the registry keeps for `id`, when it is one of Octo's short ids.
@@ -138,7 +163,10 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     // Numbered as it arrives, so an unstar that arrived later takes back what this star starts.
     let arrived = state.heart_acquisition_coordinator.arrive_star();
 
-    let ids = sent_ids(&call, "id");
+    let ids: Vec<String> = sent_ids(&call, "id")
+        .into_iter()
+        .map(|id| unwrap_find_external_id(&state, id))
+        .collect();
     state.imports.forget_cached_songs(&ids);
     let hearted_ids = ids.clone();
     let album_ids = sent_ids(&call, "albumId");
@@ -155,20 +183,23 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     {
         // Starring an outside playlist is not supported.
         return Ok(builder
-            .create_error(&format, 0, "Playlist functionality is not enabled")
+            .create_error(&format, 0, "External playlists cannot be favorited.")
             .into_response());
     }
 
     let sources = state.settings.current().heart_steps_in_use();
     // A saved link needs no download source.
-    let saves = matches!(heart, HeartOutcome::Save { .. });
+    let saves = heart.saves_link();
     let song_hearts = saves || sources.iter().any(|step| step.song_enabled == Some(true));
+    let album_hearts = saves || sources.iter().any(|step| step.album_enabled == Some(true));
 
     // The REGISTRY decides whether an id is an album, because ParseSongId reports every
     // registry id as a "song" and would otherwise send an entire album down the single-track
     // download path. Subsonic sends an album under albumId, though some clients reuse id, so
     // either is read.
     let mut outside_artist = false;
+    let mut disabled_song_heart = false;
+    let mut disabled_album_heart = false;
     let mut albums: Vec<String> = Vec::new();
     let mut songs: Vec<String> = Vec::new();
     let mut library: Vec<(&str, String)> = Vec::new();
@@ -176,16 +207,28 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         if is_outside_artist(&state, &id) {
             outside_artist = true;
         } else if routing_kind(&state, &id) == Some(RoutingKind::Album) {
-            albums.push(id);
-        } else if song_hearts && state.local_library.parse_song_id(&id).0 {
-            songs.push(id);
+            if album_hearts {
+                albums.push(id);
+            } else {
+                disabled_album_heart = true;
+            }
+        } else if state.local_library.parse_song_id(&id).0 {
+            if song_hearts {
+                songs.push(id);
+            } else {
+                disabled_song_heart = true;
+            }
         } else {
             library.push(("id", id));
         }
     }
     for id in album_ids {
         if routing_kind(&state, &id) == Some(RoutingKind::Album) {
-            albums.push(id);
+            if album_hearts {
+                albums.push(id);
+            } else {
+                disabled_album_heart = true;
+            }
         } else {
             library.push(("albumId", id));
         }
@@ -198,7 +241,12 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         }
     }
 
-    if outside_artist || !albums.is_empty() || !songs.is_empty() {
+    if outside_artist
+        || disabled_song_heart
+        || disabled_album_heart
+        || !albums.is_empty()
+        || !songs.is_empty()
+    {
         // Navidrome never sees these ids, so nothing else would check who is asking.
         if let Some(refused) = refuse_unless_signed_in(&state, &call, &format).await? {
             return Ok(refused);
@@ -208,6 +256,32 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         info!("A favorite of an outside artist was refused: it is not in the library");
         return Ok(builder
             .create_error(&format, 70, ARTIST_NOT_IN_LIBRARY)
+            .into_response());
+    }
+    if (!albums.is_empty() || !songs.is_empty())
+        && !state.settings.current().subsonic.outside_music.shows_outside()
+    {
+        info!("A favorite of a song found online was refused: outside music is off");
+        return Ok(builder.create_error(&format, 70, OUTSIDE_OFF).into_response());
+    }
+    if disabled_song_heart {
+        info!("A favorite of an outside song was refused: song downloads on heart are off");
+        return Ok(builder
+            .create_error(
+                &format,
+                0,
+                "Song downloads on heart are turned off on this server.",
+            )
+            .into_response());
+    }
+    if disabled_album_heart {
+        info!("A favorite of an outside album was refused: album downloads on heart are off");
+        return Ok(builder
+            .create_error(
+                &format,
+                0,
+                "Album downloads on heart are turned off on this server.",
+            )
             .into_response());
     }
     let split = !albums.is_empty() || !songs.is_empty();
@@ -221,9 +295,19 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     // An outside song whose library copy Octo knows (its download landed, or a heart already
     // made the copy a favorite) is a heart on a song you have: Navidrome favorites the copy now
     // and nothing is fetched again.
-    let holder = match (&heart, who.as_deref(), favorite_credential(&call)) {
+    let heart = match heart {
+        HeartOutcome::SaveLink if split => HeartOutcome::Save {
+            user: signed_in_user(&state, &call).await?,
+            request: None,
+        },
+        heart => heart,
+    };
+    let holder = match (&heart, who.as_deref(), favorite_credential(&state, &call)) {
         (HeartOutcome::Download(AcquisitionTarget::Shared), Some(who), Some(credential)) => {
             Some(StarOnArrival::holder_name(&credential, Some(who)))
+        }
+        (HeartOutcome::Save { user, .. }, _, Some(credential)) => {
+            Some(StarOnArrival::holder_name(&credential, Some(user.as_str())))
         }
         _ => None,
     };
@@ -358,6 +442,65 @@ async fn landed_holder(state: &AppState, call: &SubsonicCall) -> Option<String> 
     let credential = SubsonicCredential::from(&call.parameters)?;
     let who = signed_in_user(state, call).await.ok()?;
     Some(StarOnArrival::holder_name(&credential, Some(&who)))
+}
+
+/// How long taking a heart back waits for the listener's likes, when none are kept.
+const LIKES_WAIT: Duration = Duration::from_secs(5);
+
+/// The library songs the caller likes that are the same recordings as the outside songs among
+/// `ids`. Lists show those outside songs with the library copy's heart, so taking the heart back
+/// on one takes it back on the copy. An outside song with a heart of its own only loses that.
+async fn liked_copies(state: &AppState, call: &SubsonicCall, ids: &[(&str, String)]) -> Vec<String> {
+    let mut listed: Vec<(&str, Listed)> = ids
+        .iter()
+        .filter(|(key, _)| *key == "id")
+        .filter_map(|(_, id)| {
+            let routing = state.external_id_registry.lookup(id)?.snapshot();
+            (routing.kind == RoutingKind::Song).then(|| {
+                let row = snapshot_of_routing(&routing);
+                let listed = Listed {
+                    title: row.title,
+                    artist: row.artist,
+                    seconds: row.seconds.map(f64::from),
+                    isrcs: row.isrcs,
+                    words: explicit_status::for_clients(routing.explicit_content).to_string(),
+                };
+                (id.as_str(), listed)
+            })
+        })
+        .collect();
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(who) = signed_in_user(state, call).await else {
+        return Vec::new();
+    };
+    let own_hearts = SubsonicCredential::from(&call.parameters)
+        .map(|credential| {
+            let holder = StarOnArrival::holder_name(&credential, Some(&who));
+            state.star_on_arrival.marks(&holder)
+        })
+        .unwrap_or_default();
+    listed.retain(|(id, _)| {
+        !own_hearts.iter().any(|(hearted, _)| hearted == id) && !state.family_saved.is_saved(&who, id)
+    });
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let likes = match state.generated_playlists.likes(&who, &call.parameters) {
+        (Some(kept), _) => Some(kept),
+        (None, Some(reading)) => tokio::time::timeout(LIKES_WAIT, reading).await.ok().flatten(),
+        (None, None) => None,
+    };
+    let Some(likes) = likes else {
+        return Vec::new();
+    };
+    listed
+        .iter()
+        .filter(|(id, _)| likes.by_id(id).is_none())
+        .filter_map(|(_, listed)| likes.same_recording(listed))
+        .map(|liked| liked.id.clone())
+        .collect()
 }
 
 /// The outside songs and albums one star carried, with what a heart does for this person and
@@ -520,16 +663,37 @@ async fn star_outside_album(
     // is never written anywhere.
     let target = match heart {
         HeartOutcome::Download(target) => target.clone(),
-        HeartOutcome::Save { .. } => AcquisitionTarget::Shared,
+        HeartOutcome::Save { .. } | HeartOutcome::SaveLink => AcquisitionTarget::Shared,
     };
+    let from_octo_app = StarOnArrival::is_octo_app(call.param_opt("c"));
     // Held before the download is queued, so one that finishes at once still finds it. A
     // member's album songs are starred for them one by one where they land.
     if target == AcquisitionTarget::Shared
-        && let Some(credential) = favorite_credential(call)
+        && let Some(credential) = favorite_credential(state, call)
     {
-        state
-            .star_on_arrival
-            .hold_album(&album_provider, album_id, &credential, Some(who));
+        if from_octo_app {
+            state
+                .star_on_arrival
+                .hold_added_album(&album_provider, album_id, &credential, Some(who));
+        } else {
+            state
+                .star_on_arrival
+                .hold_album(&album_provider, album_id, &credential, Some(who));
+        }
+    }
+    // Where only the person's own sign-in can say whether the album is theirs, it is asked now,
+    // with this call's sign-in, each call within PERSON_WAIT; the chain takes the answer. A
+    // member's album comes song by song into the family pool, outside this check.
+    if target == AcquisitionTarget::Shared {
+        crate::services::manage::wanted_hearts::ask_album_heart_as_person(
+            state,
+            call.proxy.clone(),
+            &call.parameters,
+            who,
+            &album_provider,
+            album_id,
+        )
+        .await;
     }
     state
         .heart_acquisition_coordinator
@@ -570,7 +734,7 @@ async fn star_outside_song(
     };
     let target = match heart {
         HeartOutcome::Download(target) => target.clone(),
-        HeartOutcome::Save { .. } => AcquisitionTarget::Shared,
+        HeartOutcome::Save { .. } | HeartOutcome::SaveLink => AcquisitionTarget::Shared,
     };
 
     // No storage-mode gate any more. It used to exclude Permanent on the grounds
@@ -590,7 +754,8 @@ async fn star_outside_song(
         .external_id_registry
         .resolve_song(&external_id, true)
         .map(|r| r.snapshot());
-    let credential = favorite_credential(call);
+    let from_octo_app = StarOnArrival::is_octo_app(call.param_opt("c"));
+    let credential = favorite_credential(state, call);
     let coordinator = &state.heart_acquisition_coordinator;
     #[cfg(test)]
     crate::services::common::heart_take_back::HeartBook::pause(
@@ -606,9 +771,23 @@ async fn star_outside_song(
         // Held before the download is queued, so one that finishes at once still finds it. The
         // starred id is kept with it, so the caller's starred lists show the song meanwhile.
         if let Some(credential) = &credential {
-            state
-                .star_on_arrival
-                .hold_starred_song(&provider, &external_id, item_id, credential, Some(who));
+            if from_octo_app {
+                state.star_on_arrival.hold_added_song(
+                    &provider,
+                    &external_id,
+                    item_id,
+                    credential,
+                    Some(who),
+                );
+            } else {
+                state.star_on_arrival.hold_starred_song(
+                    &provider,
+                    &external_id,
+                    item_id,
+                    credential,
+                    Some(who),
+                );
+            }
         }
         // A heart asks for the song again, so a Delete that kept it from downloading no longer does.
         if let Some((artist, title)) = routing
@@ -768,13 +947,14 @@ async fn ask_for_copy(state: &AppState, user: &str, id: &str, kind: RequestKind,
         .await
     {
         Ok(request) => info!("FAMILY {why}: {user} asked for a copy of {id} ({})", request.id),
-        Err(e) => info!("FAMILY {user} could not ask for a copy of {id}: {}", e.message),
+        Err(e) => info!("FAMILY {user} could not ask for a copy of {id}: {e}"),
     }
 }
 
 /// `unstar`: repeated ids and comma lists are taken one by one. Outside ids are answered by
-/// Octo: a family member's saved song or album is forgotten, and a heart still waiting for its
-/// download is dropped, so the song leaves the caller's starred lists. Library ids go to
+/// Octo: a saved song or album is forgotten (a family member's, or the signed-in caller's own
+/// link once Navidrome accepts the sign-in), and a heart still waiting for its download is
+/// dropped, so the song leaves the caller's starred lists. Library ids go to
 /// Navidrome together. A request with no outside id, or only outside ids Octo holds nothing
 /// for, goes where it always went.
 pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::response::Response {
@@ -782,16 +962,26 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
         .filter(|caller| caller.managed)
         .map(|caller| caller.user.clone());
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let format = call.format();
     unlove_on_last_fm(&state, &call).await;
-    state.imports.forget_cached_songs(&sent_ids(&call, "id"));
-    let ids: Vec<(&str, String)> = ["id", "albumId", "artistId"]
+    let raw_song_ids: Vec<String> = sent_ids(&call, "id")
         .into_iter()
-        .flat_map(|key| sent_ids(&call, key).into_iter().map(move |id| (key, id)))
+        .map(|id| unwrap_find_external_id(&state, id))
+        .collect();
+    state.imports.forget_cached_songs(&raw_song_ids);
+    let ids: Vec<(&str, String)> = raw_song_ids
+        .into_iter()
+        .map(|id| ("id", id))
+        .chain(
+            ["albumId", "artistId"]
+                .into_iter()
+                .flat_map(|key| sent_ids(&call, key).into_iter().map(move |id| (key, id))),
+        )
         .collect();
     // Numbered as it arrives, so a heart of one of its songs that arrives later is newer.
     let arrival = state
@@ -799,10 +989,13 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
         .arrive_unstar(&outside_songs(&state, &ids));
     // One sign-in check for the whole request, which every block below reads.
     let sign_in = SignIn::new();
+    let claimed = member
+        .is_none()
+        .then(|| bound_name(&state, &call))
+        .filter(|name| !name.is_empty() && state.family_saved.has_any(name));
+    let saved_by = member.as_deref().or(claimed.as_deref());
     let is_outside = |id: &str| {
-        member
-            .as_deref()
-            .is_some_and(|user| state.family_saved.is_saved(user, id))
+        saved_by.is_some_and(|user| state.family_saved.is_saved(user, id))
             || state.local_library.parse_song_id(id).0
     };
     let (sent_outside, mut library): (Vec<(&str, String)>, Vec<(&str, String)>) =
@@ -823,6 +1016,11 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
                 taken_back.push(id);
             }
             None => outside.push((key, id)),
+        }
+    }
+    for copy in liked_copies(&state, &call, &outside).await {
+        if !library.iter().any(|(_, id)| *id == copy) {
+            library.push(("id", copy));
         }
     }
     let mapped = !taken_back.is_empty();
@@ -932,6 +1130,10 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
         .collect();
     // What a family member's un-heart forgets: every outside id the request carried.
     let saved: Vec<String> = outside.iter().map(|(_, id)| id.clone()).collect();
+    let saver: Option<String> = claimed
+        .as_deref()
+        .filter(|user| saved.iter().any(|id| state.family_saved.is_saved(user, id)))
+        .map(str::to_string);
     // Whether today's blocks would ask Navidrome and name the caller anyway.
     let today_asks = !in_holds.is_empty()
         || !held.is_empty()
@@ -951,10 +1153,11 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
     let wanted = !take_back_off && !name.is_empty() && coordinator.take_back_wanted(&songs, &name, &arrival);
     let acts = wanted || today_asks;
     let mut taken = Taken::default();
-    if acts || (member.is_some() && !saved.is_empty()) {
+    let mut links_gone = false;
+    if acts || (member.is_some() && !saved.is_empty()) || saver.is_some() {
         // Nothing below reaches Navidrome, so the sign-in is checked once, before a heart is
         // dropped, and only when something would act.
-        let refused = if acts && member.is_none() {
+        let refused = if (acts || saver.is_some()) && member.is_none() {
             match sign_in.refusal(&state, &call, &format).await {
                 Ok(None) => None,
                 Ok(Some(refused)) => Some(refused),
@@ -964,7 +1167,7 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
             None
         };
         match refused {
-            Some(refused) if today_asks => return refused,
+            Some(refused) if today_asks || saver.is_some() => return refused,
             // Only a running heart was named: the request goes where it always went.
             Some(_) => {}
             None => {
@@ -1005,10 +1208,11 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
                         followed: &followed,
                         saved: &saved,
                     },
-                    member.as_deref(),
+                    member.as_deref().or(saver.as_deref()),
                     &arrival,
                 )
                 .await;
+                links_gone = saver.is_some();
             }
         }
     }
@@ -1016,7 +1220,7 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
     if !mapped
         && taken.acted.is_empty()
         && taken.skipped.is_empty()
-        && (outside.is_empty() || (member.is_none() && library.is_empty() && held.is_empty()))
+        && (outside.is_empty() || (member.is_none() && !links_gone && library.is_empty() && held.is_empty()))
     {
         return match member {
             None => {
@@ -1118,19 +1322,40 @@ async fn relay_unstar(
 }
 
 /// `getStarred` and `getStarred2`: Navidrome's answer, with the outside songs the caller hearted
-/// that are still waiting for their download, as outside songs are shaped everywhere else. An
-/// app that reads its favorites from here keeps the heart until the file lands and Navidrome's
-/// own favorite takes over. Only the caller's own waiting hearts are added; with none, the answer
-/// is Navidrome's as it came.
+/// that are still waiting for their download, as outside songs are shaped everywhere else, and
+/// the songs and albums found online the caller keeps as saved links (a managed family member's
+/// links join through the family rule instead). An app that reads its favorites from here keeps
+/// the heart until the file lands and Navidrome's own favorite takes over. Under Outside music Off
+/// nothing is added; with nothing to add, the answer is Navidrome's as it came.
 pub async fn get_starred(State(state): State<AppState>, req: Request) -> axum::response::Response {
-    if !state.star_on_arrival.holds_any_song() {
+    let managed = family_caller(req.extensions()).is_some_and(|caller| caller.managed);
+    let links = !managed && !state.family_saved.is_empty();
+    if !state.settings.current().subsonic.outside_music.shows_outside()
+        || (!state.star_on_arrival.holds_any_song() && !links)
+    {
         return crate::http::catch_all::catch_all(State(state), req).await;
     }
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
+    let saver = if links {
+        state
+            .request_identity
+            .username(&call.parameters, &call.proxy)
+            .await
+            .ok()
+            .flatten()
+            .filter(|name| state.family_saved.has_any(name))
+    } else {
+        None
+    };
+    if !state.star_on_arrival.holds_any_song() && saver.is_none() {
+        return crate::http::catch_all::catch_all(State(state), Request::from_parts(parts, Body::from(body)))
+            .await;
+    }
     let container = if parts.uri.path().to_ascii_lowercase().contains("getstarred2") {
         "starred2"
     } else {
@@ -1139,29 +1364,35 @@ pub async fn get_starred(State(state): State<AppState>, req: Request) -> axum::r
     let answer =
         crate::http::catch_all::catch_all(State(state.clone()), Request::from_parts(parts, Body::from(body)))
             .await;
-    with_waiting_hearts(&state, &call, container, answer).await
+    with_starred_joins(&state, &call, container, saver.as_deref(), answer).await
 }
 
-/// The answer with the caller's waiting hearts added, when it is a plain 200 Navidrome accepted.
-async fn with_waiting_hearts(
+async fn with_starred_joins(
     state: &AppState,
     call: &SubsonicCall,
     container: &str,
+    saver: Option<&str>,
     answer: axum::response::Response,
 ) -> axum::response::Response {
     if answer.status() != StatusCode::OK || answer.headers().contains_key(header::CONTENT_ENCODING) {
         return answer;
     }
-    let Some(credential) = SubsonicCredential::from(&call.parameters) else {
-        return answer;
-    };
     let Ok(who) = signed_in_user(state, call).await else {
         return answer;
     };
-    let waiting = state
-        .star_on_arrival
-        .waiting_songs(&StarOnArrival::holder_name(&credential, Some(&who)));
-    if waiting.is_empty() {
+    let waiting = match SubsonicCredential::from(&call.parameters) {
+        Some(credential) => state
+            .star_on_arrival
+            .waiting_songs(&StarOnArrival::holder_name(&credential, Some(&who))),
+        None => Vec::new(),
+    };
+    let saved_songs = saver
+        .map(|name| state.family_saved.list(name))
+        .unwrap_or_default();
+    let saved_albums = saver
+        .map(|name| state.family_saved.albums(name))
+        .unwrap_or_default();
+    if waiting.is_empty() && saved_songs.is_empty() && saved_albums.is_empty() {
         return answer;
     }
     let (mut parts, body) = answer.into_parts();
@@ -1173,7 +1404,11 @@ async fn with_waiting_hearts(
     state.next_up_lists.register(
         &who,
         crate::services::soulseek::next_up_lists::ListKind::Starred,
-        songs.iter().map(|(song, _)| song.id.clone()).collect(),
+        songs
+            .iter()
+            .map(|(song, _)| song.id.clone())
+            .chain(saved_songs.iter().map(|saved| saved.id.clone()))
+            .collect(),
     );
     let builder = &state.subsonic_response_builder;
     let edited = edit(
@@ -1182,54 +1417,58 @@ async fn with_waiting_hearts(
             if response.get("status").and_then(Value::as_str) != Some("ok") {
                 return false;
             }
-            let holder = response
-                .entry(container)
-                .or_insert_with(|| Value::Object(Default::default()));
-            let Some(holder) = holder.as_object_mut() else {
-                return false;
-            };
-            let list = holder.entry("song").or_insert_with(|| Value::Array(Vec::new()));
-            let Some(list) = list.as_array_mut() else {
-                return false;
-            };
-            let known: Vec<String> = list
-                .iter()
-                .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_string))
-                .collect();
-            for (song, starred) in &songs {
-                if known.contains(&song.id) {
-                    continue;
+            if !songs.is_empty() {
+                let holder = response
+                    .entry(container)
+                    .or_insert_with(|| Value::Object(Default::default()));
+                let Some(holder) = holder.as_object_mut() else {
+                    return false;
+                };
+                let list = holder.entry("song").or_insert_with(|| Value::Array(Vec::new()));
+                let Some(list) = list.as_array_mut() else {
+                    return false;
+                };
+                let known: Vec<String> = list
+                    .iter()
+                    .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                for (song, starred) in &songs {
+                    if known.contains(&song.id) {
+                        continue;
+                    }
+                    let mut fields = builder.convert_song_to_json(song);
+                    fields.insert("starred".into(), starred_time(starred).into());
+                    list.push(Value::Object(fields));
                 }
-                let mut fields = builder.convert_song_to_json(song);
-                fields.insert("starred".into(), starred_time(starred).into());
-                list.push(Value::Object(fields));
             }
-            true
+            join_saved_json(response, builder, container, &saved_songs, &saved_albums)
         },
         |root| {
             if root.attribute("status") != Some("ok") {
                 return false;
             }
-            let ns = root.namespace.clone();
-            if !root.elements().any(|e| e.name == container) {
-                root.push(XElement::in_namespace(ns.as_deref(), container));
-            }
-            let Some(holder) = root.elements_mut().find(|e| e.name == container) else {
-                return false;
-            };
-            let known: Vec<String> = holder
-                .elements()
-                .filter_map(|e| e.attribute("id").map(str::to_string))
-                .collect();
-            for (song, starred) in &songs {
-                if known.contains(&song.id) {
-                    continue;
+            if !songs.is_empty() {
+                let ns = root.namespace.clone();
+                if !root.elements().any(|e| e.name == container) {
+                    root.push(XElement::in_namespace(ns.as_deref(), container));
                 }
-                let mut element = builder.convert_song_to_xml(song, ns.as_deref());
-                element.set_attr("starred", starred_time(starred));
-                holder.push(element);
+                let Some(holder) = root.elements_mut().find(|e| e.name == container) else {
+                    return false;
+                };
+                let known: Vec<String> = holder
+                    .elements()
+                    .filter_map(|e| e.attribute("id").map(str::to_string))
+                    .collect();
+                for (song, starred) in &songs {
+                    if known.contains(&song.id) {
+                        continue;
+                    }
+                    let mut element = builder.convert_song_to_xml(song, ns.as_deref());
+                    element.set_attr("starred", starred_time(starred));
+                    holder.push(element);
+                }
             }
-            true
+            join_saved_xml(root, builder, container, &saved_songs, &saved_albums)
         },
     );
     let bytes = match edited {
@@ -1321,17 +1560,31 @@ pub async fn set_rating(State(state): State<AppState>, req: Request) -> AppResul
 
     // An external id is not a Navidrome song, and relaying one errors "data not found".
     if !item_id.is_empty() && state.local_library.parse_song_id(&item_id).0 {
-        // Nothing to relay, so a ping is the auth check before the listener's radio changes.
+        // Octo's own server keeps a saved outside song's rating; otherwise nothing takes it, so a
+        // ping is the auth check before the listener's radio changes.
         if let Some(external_stars) = try_parse_int(&rating_text) {
-            let mut auth = call.parameters.clone();
-            auth.shift_remove("id");
-            auth.shift_remove("rating");
-            if call
-                .proxy
-                .relay_safe("rest/ping", &auth)
-                .await
-                .is_some_and(|check| is_successful_subsonic_response(&check.body, &format))
+            let kept_here = octo_keeps_outside_rating(&state, &item_id).await;
+            let check = if kept_here {
+                call.proxy.relay_safe("rest/setRating", &call.parameters).await
+            } else {
+                let mut auth = call.parameters.clone();
+                auth.shift_remove("id");
+                auth.shift_remove("rating");
+                call.proxy.relay_safe("rest/ping", &auth).await
+            };
+            let accepted = check
+                .as_ref()
+                .is_some_and(|check| is_successful_subsonic_response(&check.body, &format));
+            if kept_here
+                && !accepted
+                && let Some(refused) = check
             {
+                let content_type = refused
+                    .content_type
+                    .unwrap_or_else(|| format!("application/{format}"));
+                return Ok(file(refused.body, &content_type));
+            }
+            if accepted {
                 let external_rater = listener_name(&state, &call).await;
                 if !external_rater.is_empty() {
                     let external_rater = external_rater.as_str();
@@ -1418,6 +1671,9 @@ async fn act_on_rating(
     let worker = &state.library_action_rating_worker;
     let credential = SubsonicCredential::from(&call.parameters).map(|c| c.without_password());
     let queued = worker.check(rater).and_then(|()| {
+        if action_saves_outside(action) {
+            outside_saves(&state.settings.current()).map_err(RatingIgnored::OutsideMusic)?;
+        }
         let (Some(username), Some(credential)) = (rater, credential) else {
             return Err(RatingIgnored::UnknownUser);
         };
@@ -1563,6 +1819,11 @@ fn love_favorites_once(state: &AppState, call: &SubsonicCall, username: &str) {
         let result = proxy.relay_safe("rest/getStarred2", parameters).await?;
         starred_songs(&result.body)
     });
+}
+
+async fn octo_keeps_outside_rating(state: &AppState, item_id: &str) -> bool {
+    state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo
+        && matches!(state.user_data.get_external_track(item_id).await, Ok(Some(_)))
 }
 
 async fn listener(state: &AppState, call: &SubsonicCall) -> Option<String> {
@@ -1847,7 +2108,7 @@ fn note_now_playing(
 /// What a completed scrobble teaches: the radio profile (when personalised radio is
 /// on), the listener's Last.fm history (outside songs, and library songs unless they are
 /// left to Navidrome) and, for an external track, ListenBrainz. A start-of-play event
-/// becomes Last.fm's Now Playing.
+/// becomes Last.fm's Now Playing and, for an external track, ListenBrainz's `playing_now`.
 async fn learn_from_scrobbles(
     state: &AppState,
     call: &SubsonicCall,
@@ -1891,16 +2152,21 @@ async fn learn_from_scrobbles(
         } else {
             index >= submissions.len() || is_true(&submissions[index])
         };
-        // Last.fm hears about outside songs, and library songs too unless the admin left
-        // those to a Navidrome that scrobbles them itself (else they would count twice).
+        // Last.fm and ListenBrainz hear about outside songs, and library songs in Octo mode (or in
+        // Navidrome mode unless the admin left those to a Navidrome that scrobbles them itself, else
+        // they would count twice).
+        let is_octo_mode = state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo;
         let outside = state.local_library.parse_song_id(song_id).0;
-        let last_fm_takes = scrobbling && (outside || state.last_fm_scrobbles.takes_library_plays());
+        let last_fm_takes =
+            scrobbling && (outside || is_octo_mode || state.last_fm_scrobbles.takes_library_plays());
+        let listen_brainz_takes =
+            submitting && (outside || is_octo_mode || state.listen_brainz.takes_library_plays());
         // A start of play ends the play before it, which the listening log then writes down.
         if !completed && listening {
             let ended = state.listening.now_playing(&username, song_id, Utc::now());
             listening::write_settled(state.listening.clone(), state.last_fm.clone(), ended);
         }
-        if !completed && !last_fm_takes {
+        if !completed && !last_fm_takes && !listen_brainz_takes {
             continue;
         }
         // A client that sends the same completed play again is not playing it again.
@@ -1941,6 +2207,25 @@ async fn learn_from_scrobbles(
             if last_fm_takes {
                 state.last_fm_scrobbles.now_playing(&username, track);
             }
+            if listen_brainz_takes {
+                let proven = if song.is_local {
+                    None
+                } else {
+                    song.external_id
+                        .as_deref()
+                        .and_then(|id| state.external_id_registry.proven_for_listen(id, &username))
+                };
+                // Queued/spawned, not awaited: the client's scrobble reply never waits on
+                // ListenBrainz, and playing_now is skipped while a listener's listen queue drains.
+                state.listen_brainz.enqueue_playing_now(
+                    &username,
+                    &song.artist,
+                    &song.title,
+                    Some(&song.album),
+                    song.duration,
+                    proven,
+                );
+            }
             continue;
         }
         let sent_time = time
@@ -1973,25 +2258,25 @@ async fn learn_from_scrobbles(
                 .last_fm_scrobbles
                 .scrobble(&username, track, played_at, true);
         }
-        if submitting && !song.is_local {
+        if listen_brainz_takes {
             // The proof's ids only while what the listener really heard is the video the song
             // plays and the video that was proven.
-            let proven = song
-                .external_id
-                .as_deref()
-                .and_then(|id| state.external_id_registry.proven_for_listen(id, &username));
-            state
-                .listen_brainz
-                .submit_proven_listen(
-                    &username,
-                    &song.artist,
-                    &song.title,
-                    Some(&song.album),
-                    song.duration,
-                    played_at,
-                    proven.as_ref(),
-                )
-                .await;
+            let proven = if song.is_local {
+                None
+            } else {
+                song.external_id
+                    .as_deref()
+                    .and_then(|id| state.external_id_registry.proven_for_listen(id, &username))
+            };
+            state.listen_brainz.enqueue_listen(
+                &username,
+                &song.artist,
+                &song.title,
+                Some(&song.album),
+                song.duration,
+                played_at,
+                proven,
+            );
         }
     }
     if !learning || !recorded {
@@ -2084,10 +2369,16 @@ fn from_unix_time_milliseconds(unix: i64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(unix)
 }
 
-/// OpenSubsonic reportPlayback: Feishin pings this on play-start and during playback (176
-/// hits in one session). For external ids Navidrome has no such media and returns an error,
-/// so we ack with ok; local ids relay through so Navidrome's now-playing stays accurate.
+/// OpenSubsonic reportPlayback: players report playback state (`starting`, `playing`, `paused`,
+/// `stopped`) and position so Listen first counts real playing time. Octo-marked reports
+/// (`octoBeats=1`) are answered directly by Octo with `octoListening` and never relayed.
+/// Unmarked reports keep exact existing behavior (outside ids acked with `ok`, library ids
+/// relayed to Navidrome while recording the reporter key on a successful relay).
 pub async fn report_playback(State(state): State<AppState>, req: Request) -> AppResult {
+    let listening = state.heart_acquisition_coordinator.listening();
+    let now = listening.now();
+    let seq = listening.next_seq();
+    let address = ClientAddress::of(req.extensions());
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
         Err(response) => return Ok(response),
@@ -2095,8 +2386,63 @@ pub async fn report_playback(State(state): State<AppState>, req: Request) -> App
     let format = call.format();
     let media_id = call
         .param_opt("mediaId")
-        .unwrap_or_else(|| call.param("id"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| call.param("id").trim())
         .to_string();
+    let marked = is_true(call.param("octoBeats"));
+    let octo_play = call
+        .param_opt("octoPlay")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let media_type_ok = call
+        .param_opt("mediaType")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|mt| mt.eq_ignore_ascii_case("song"));
+    let parsed_report = if media_type_ok && !media_id.is_empty() {
+        ReportState::parse(call.param("state")).and_then(|report_state| {
+            let pos_ms = parse_position_ms(call.param_opt("positionMs"), report_state)?;
+            let rate = parse_playback_rate(call.param_opt("playbackRate"));
+            Some((report_state, pos_ms, rate))
+        })
+    } else {
+        None
+    };
+
+    let mut listening_active = false;
+    if let Some((report_state, pos_ms, rate)) = parsed_report
+        && listening.could_match(&media_id, report_state, octo_play, marked)
+        && matches!(refuse_unless_signed_in(&state, &call, &format).await, Ok(None))
+    {
+        let who = listener_name(&state, &call).await;
+        if !is_blank(&who) {
+            let player = ListeningPlays::player_key(&who, address, call.param("c"));
+            if !marked {
+                listening.note_reporter(&player);
+            }
+            listening_active = listening.reported(
+                &player,
+                &who,
+                &media_id,
+                report_state,
+                pos_ms,
+                rate,
+                octo_play,
+                marked,
+                now,
+                seq,
+            );
+        }
+    }
+
+    if marked {
+        return Ok(state
+            .subsonic_response_builder
+            .create_playback_report_response(&format, listening_active)
+            .into_response());
+    }
+
     let (is_external, _, _) = state.local_library.parse_song_id(&media_id);
 
     if !is_external
@@ -2106,6 +2452,12 @@ pub async fn report_playback(State(state): State<AppState>, req: Request) -> App
             .relay_safe("rest/reportPlayback", &call.parameters)
             .await
     {
+        if parsed_report.is_some() && is_successful_subsonic_response(&relay.body, &format) {
+            let who = listener_name(&state, &call).await;
+            if !is_blank(&who) {
+                listening.note_reporter(&ListeningPlays::player_key(&who, address, call.param("c")));
+            }
+        }
         let content_type = relay
             .content_type
             .unwrap_or_else(|| format!("application/{format}"));
@@ -2130,6 +2482,30 @@ mod tests {
         assert_eq!(try_parse_long(" 12 "), Some(12));
         assert_eq!(try_parse_int("+3"), Some(3));
         assert_eq!(try_parse_int("x"), None);
+    }
+
+    #[test]
+    fn unwrap_find_external_id_strips_prefix_for_external_songs_only() {
+        let state = crate::controllers::subsonic::test_app::state_with(
+            crate::controllers::subsonic::test_app::settings("http://127.0.0.1:1"),
+            |_| {},
+        );
+        assert_eq!(
+            unwrap_find_external_id(&state, "find:ext-deezer-song-12345".into()),
+            "ext-deezer-song-12345"
+        );
+        assert_eq!(
+            unwrap_find_external_id(&state, "find:ext-deezer-artist-99".into()),
+            "find:ext-deezer-artist-99"
+        );
+        assert_eq!(
+            unwrap_find_external_id(&state, "find:library-track-42".into()),
+            "find:library-track-42"
+        );
+        assert_eq!(
+            unwrap_find_external_id(&state, "ext-deezer-song-12345".into()),
+            "ext-deezer-song-12345"
+        );
     }
 }
 

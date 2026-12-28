@@ -97,7 +97,7 @@ pub(crate) async fn take_back_hearts(
         // Every un-hearted outside song and album leaves the Lidarr follow its heart is on, held or
         // not: a follow nobody's heart is on any more ends.
         for (provider, id) in hearts.followed {
-            if taken.reached.contains(&key_of(provider, id)) {
+            if who.bound.is_some() || taken.reached.contains(&key_of(provider, id)) {
                 coordinator.finish_reached(provider, id, signed_in, arrival, || {
                     state.lidarr_hearts.unhearted(provider, id, signed_in)
                 });
@@ -119,7 +119,7 @@ pub(crate) async fn take_back_hearts(
                 }
             };
             let row = key_of(provider, external_id);
-            if taken.reached.contains(&row) {
+            if who.bound.is_some() || taken.reached.contains(&row) {
                 coordinator.finish_reached(provider, external_id, holder, arrival, release);
             } else {
                 release();
@@ -249,4 +249,44 @@ pub(crate) async fn remove_heart(
     };
     take_back_hearts(state, &who, &hearts, member.as_deref(), arrival).await;
     RemoveOutcome::Removed
+}
+
+/// What an admin Cancel came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The in-progress download was cancelled and removed from In progress.
+    Cancelled,
+    /// No in-progress download matches the key (missing or already finished).
+    NotInProgress,
+}
+
+/// Cancels an in-progress acquisition by row key (`provider:id`) across the tracker, queue, holds,
+/// Lidarr follows, and waiting favorites.
+pub(crate) fn cancel_acquisition(state: &AppState, key: &str) -> CancelOutcome {
+    let Some((provider, id)) = key.trim().split_once(':') else {
+        return CancelOutcome::NotInProgress;
+    };
+    let provider = to_lower_invariant(provider.trim());
+    let id = id.trim();
+    if provider.is_empty() || id.is_empty() {
+        return CancelOutcome::NotInProgress;
+    }
+    let normalized = key_of(&provider, id);
+    let cancelled = state.acquisition_tracker.cancel_row(&normalized);
+    let active_in_queue = state.track_acquisition_queue.has_active(&provider, id);
+    if cancelled.is_none() && !active_in_queue {
+        return CancelOutcome::NotInProgress;
+    }
+    let (is_album, owners, child_songs) = match cancelled {
+        Some(row) => (
+            row.kind == crate::services::common::acquisition_tracker::acquisition_kinds::ALBUM,
+            row.owners,
+            row.album_songs,
+        ),
+        None => (false, Vec::new(), Vec::new()),
+    };
+    state
+        .heart_acquisition_coordinator
+        .cancel_all_for_row(&provider, id, is_album, &owners, &child_songs);
+    CancelOutcome::Cancelled
 }

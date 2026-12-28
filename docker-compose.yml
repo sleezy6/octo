@@ -36,8 +36,17 @@ services:
       # The server's time zone (for example America/Los_Angeles): listening stats and their
       # week grid use it. Blank is UTC.
       TZ: ${TZ:-}
+      # Only to use a music graph other than the image's: a path inside the container, such as
+      # /app/config/my-graph.octograph. Blank uses the image's.
+      OCTO_MUSIC_GRAPH_FILE: ${OCTO_MUSIC_GRAPH_FILE:-}
 
-      # ----- Subsonic / Navidrome upstream -----
+      # ----- Music server mode -----
+      # Octo runs as its own OpenSubsonic server and web player when set to Octo
+      # (the default for new install.sh setups). Set to Navidrome (or leave blank
+      # on existing installs) to sit in front of an external or starter Navidrome.
+      Server__Mode: ${SERVER_MODE:-}
+
+      # ----- Subsonic / Navidrome upstream (Navidrome mode only) -----
       # Your Navidrome server, reachable from THIS container (a LAN IP or service
       # name, not localhost). Left blank, Octo looks for a server on the network at
       # first start and reports clearly if it finds none.
@@ -82,6 +91,9 @@ services:
       Subsonic__YouTubeDownloadFormat: ${YOUTUBE_DOWNLOAD_FORMAT:-Opus}
       Subsonic__UseLocalStaging: ${USE_LOCAL_STAGING:-false}
       Subsonic__ExplicitFilter: ${EXPLICIT_FILTER:-All}
+      # Songs you don't own: StreamAndSave (search, stream and save them), StreamOnly (search
+      # and stream, never save; hearts keep links), Off (a plain Navidrome proxy for them).
+      Subsonic__OutsideMusic: ${OUTSIDE_MUSIC:-StreamAndSave}
       Subsonic__CacheDurationHours: ${CACHE_DURATION_HOURS:-1}
       Subsonic__EnableExternalPlaylists: ${ENABLE_EXTERNAL_PLAYLISTS:-false}
       Subsonic__EnableSearchDiscovery: ${ENABLE_SEARCH_DISCOVERY:-true}
@@ -186,6 +198,8 @@ services:
       Lidarr__MetadataProfileId: ${LIDARR_METADATA_PROFILE_ID:-0}
       Lidarr__CompletionMode: ${LIDARR_COMPLETION_MODE:-Accepted}
       Lidarr__ImportTimeoutSeconds: ${LIDARR_IMPORT_TIMEOUT_SECONDS:-1800}
+      # Hand hearted albums to Lidarr and leave them there: Lidarr names, judges and tracks them.
+      Lidarr__KeepsAlbums: ${LIDARR_KEEPS_ALBUMS:-false}
 
       # ----- your own Deezer account (optional source for playing and hearts) -----
       # The arl cookie of deezer.com while signed in. Blank keeps Deezer off.
@@ -236,6 +250,15 @@ services:
       Prefetch__Folder: ${PREFETCH_FOLDER:-}
       Prefetch__KeepMixesReady: ${PREFETCH_KEEP_MIXES_READY:-false}
       Prefetch__KeepReadyCount: ${PREFETCH_KEEP_READY_COUNT:-5}
+
+      # ----- Octo's own library (off by default) -----
+      # Octo's own index of the music folder, in library.db (or a newer copy, library.<n>.db)
+      # beside settings.json. Navidrome keeps serving the music. The first index reads every song once.
+      OwnLibrary__Enabled: ${OWN_LIBRARY_ENABLED:-false}
+      OwnLibrary__ScanThreads: ${OWN_LIBRARY_SCAN_THREADS:-6}
+      OwnLibrary__QuickScanMinutes: ${OWN_LIBRARY_QUICK_SCAN_MINUTES:-15}
+      OwnLibrary__Watch: ${OWN_LIBRARY_WATCH:-true}
+      OwnLibrary__ProofRetrySeconds: ${OWN_LIBRARY_PROOF_RETRY_SECONDS:-30}
 
       # ----- Last.fm radio (core Octo feature; no separate Radio service) -----
       LastFm__ApiKey: ${LASTFM_API_KEY:-}
@@ -378,6 +401,9 @@ services:
 
       # ----- Metadata language (genre tags etc. from Deezer / Last.fm) -----
       Metadata__Language: ${METADATA_LANGUAGE:-en}
+      # File new downloads under the names their artists use (派對動物 by 五月天, not Party
+      # Animal by Mayday). Off keeps the names the music catalog lists.
+      Metadata__OwnLanguageNames: ${OWN_LANGUAGE_NAMES:-false}
       # A download with no album anywhere is filed as a single under its title, instead
       # of joining Navidrome's one [Unknown Album]. Never applied to a compilation.
       Metadata__AlbumFromTitle: ${ALBUM_FROM_TITLE:-true}
@@ -645,10 +671,10 @@ services:
     # VERSION (CI checks it), so every release gets its own Mornye image ready.
     # SPOTIFLAC_BUILD_CONTEXT builds it from somewhere else, such as ./mornye in a checkout
     # that is not a release yet.
-    image: octo-mornye:2026.12.05
+    image: octo-mornye:2026.12.18
     pull_policy: never
     build:
-      context: ${SPOTIFLAC_BUILD_CONTEXT:-https://github.com/winters27/octo.git#2026.12.05:mornye}
+      context: ${SPOTIFLAC_BUILD_CONTEXT:-https://github.com/winters27/octo.git#2026.12.18:mornye}
       args:
         # Blank: the Mornye image mornye/Dockerfile pins.
         MORNYE_IMAGE: ${SPOTIFLAC_IMAGE:-}

@@ -1,6 +1,12 @@
 //! Find songs picks as they reach the queues: a second pick of a song waiting in the upgrade
 //! queue, picks no download used, and how many looks one person may run at once.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -29,7 +35,9 @@ use super::track_acquisition_queue::{AcquisitionHeld, TrackAcquisitionQueue};
 use crate::services::library::LibraryActionState;
 use crate::services::library::UpgradeSources;
 use crate::services::library::library_action_executor::{LibraryActionExecutor, LibraryActionOutcome};
-use crate::services::library::library_action_journal::{LibraryActionEntry, LibraryActionJournal};
+use crate::services::library::library_action_journal::{
+    LibraryActionEntry, LibraryActionJournal, StoredActionState,
+};
 use crate::services::library::upgrade_queue::{UpgradeAsk, UpgradeQueue};
 use crate::services::lidarr::fake_lidarr::{CatalogAlbum, FakeLidarr};
 use crate::services::lidarr::{LidarrAlbumClaims, LidarrArtistMusic, LidarrClient, LidarrTrackFetcher};
@@ -961,6 +969,9 @@ async fn a_pick_is_held_to_its_songs_recording_and_its_row_ends_with_the_checks_
             files: vec![held.to_string_lossy().into_owned()],
             lidarr: Vec::new(),
             users: Vec::new(),
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
         }));
     for _ in 0..200 {
         if error_of().as_deref() == Some(ACOUST_ID_BUSY) {
@@ -1041,7 +1052,7 @@ fn marked() -> Arc<LibraryActionJournal> {
         source_path: None,
         quarantine_path: None,
         resolution: None,
-        state: LibraryActionState::Skipped,
+        state: StoredActionState::Skipped,
         detail: Some(LibraryActionExecutor::WRONG_VERSION_FIND_SONGS.into()),
         dry_run: false,
         via: None,
@@ -1051,6 +1062,7 @@ fn marked() -> Arc<LibraryActionJournal> {
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     });
     journal
 }
@@ -1142,4 +1154,33 @@ async fn a_library_songs_look_is_only_for_the_people_who_may_replace_it() {
             .state,
         find_states::SEARCHING
     );
+}
+
+#[tokio::test]
+async fn under_stream_only_a_look_fails_with_the_words_and_no_pick_is_fetched() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let server = build(owned_flac(), None);
+    let look = look(&server.finder, "alice").await;
+    set_outside_music(&server.settings, OutsideMusic::StreamOnly);
+
+    for anyway in [None, Some(false), Some(true)] {
+        let picked = server
+            .finder
+            .app_pick_copy(&look.id, &look.copies[0].id, "alice", anyway)
+            .await;
+        assert_eq!(picked.state, library_action_states::SKIPPED, "{anyway:?}");
+        assert_eq!(picked.detail, STREAM_ONLY_SAVES, "{anyway:?}");
+    }
+    assert!(server.queue.snapshot().is_empty());
+
+    let refused = server
+        .finder
+        .app_start("nd-1", "alice", &CancellationToken::new())
+        .await
+        .expect("a look");
+    assert_eq!(refused.state, find_states::FAILED);
+    assert_eq!(refused.error.as_deref(), Some(STREAM_ONLY_SAVES));
+    assert!(refused.sources.is_empty(), "no source was asked");
 }

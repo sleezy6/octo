@@ -27,8 +27,8 @@ use octo_core::settings::{
     DownloadSource, LibraryAction, LidarrCompletionMode, LidarrSettings, SettingsStore,
 };
 use octo_core::soulseek::{RoutingKind, SoulseekRouting};
+use octo_subsonic::SubsonicCredential;
 use parking_lot::Mutex;
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -39,8 +39,8 @@ use super::lidarr_pick::{
     put_back_unsearched_after_restart, users_queue_item, wait_for_rescans,
 };
 use super::{
-    LidarrAlbumClaims, LidarrClient, LidarrImport, LidarrImportHandoff, LidarrPendingAlbums, PendingAdd,
-    PendingAlbum,
+    KeptKind, LidarrAlbumClaims, LidarrClient, LidarrFiles, LidarrImport, LidarrImportHandoff,
+    LidarrKeptAlbums, LidarrPendingAlbums, PendingAdd, PendingAlbum,
 };
 use crate::services::common::acquisition_tracker::Attempt;
 use crate::services::common::album_gates::{AlbumGateHold, AlbumGates};
@@ -50,20 +50,28 @@ use crate::services::common::expected_length::{
 };
 use crate::services::common::song_finder::LIDARR_LEFT_ALONE;
 use crate::services::common::track_acquisition_queue::acquisition_key;
-use crate::services::common::{AcquisitionHeld, AcquisitionState, AcquisitionTracker, HeartGates};
+use crate::services::common::{
+    AcquisitionHeld, AcquisitionState, AcquisitionTracker, HeartGates, MusicFolder,
+};
 use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::fingerprint::download_verification_service::LabelSource;
 use crate::services::fingerprint::download_verification_service::{pick_contexts, song_in};
 use crate::services::fingerprint::music_brainz_client::{
     CatalogQuestions, HeartBusy, HeartQuestions, Lane, heart_song,
 };
+use crate::services::gate::{
+    DeadlineEnd, Exit, GateCancel, GateParts, Locks, LoopOutcome, PlacementGate, RootFileError, RootSend,
+    Target, TargetSet, UNROOTED, Unlocked, gated_fs,
+};
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::{LibraryActionJournal, LibraryOwnership, OwnedCopy, UpgradeAsk, UpgradeQueue};
+use crate::services::local::ILocalLibraryService;
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::notifications::NotificationService;
+use crate::services::outside_music::until_saves;
 use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService};
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -115,6 +123,65 @@ pub trait ILidarrHeartAcquisitionService: Send + Sync {
         false
     }
 
+    /// Whether hearted albums are left to Lidarr for good (`Lidarr:KeepsAlbums`): a heart is then
+    /// handed over ([`Self::hand_over_album`], [`Self::hand_over_song`]) instead of fetched through
+    /// Lidarr.
+    fn keeps_albums(&self) -> bool {
+        false
+    }
+
+    /// Hands a hearted album to Lidarr, which gets it and keeps it. True once it is Lidarr's to
+    /// bring, whenever that is. False when Lidarr does not know the album; with `last` its row
+    /// says so.
+    async fn hand_over_album(
+        &self,
+        _provider: &str,
+        _external_id: &str,
+        _requested_by: Option<&str>,
+        _origin: AcquisitionOrigin,
+        _last: bool,
+    ) -> bool {
+        false
+    }
+
+    /// [`Self::hand_over_album`] for the album a song is on.
+    async fn hand_over_song(
+        &self,
+        _provider: &str,
+        _external_id: &str,
+        _requested_by: Option<&str>,
+        _origin: AcquisitionOrigin,
+        _last: bool,
+    ) -> bool {
+        false
+    }
+
+    /// The song joins the hearted album Lidarr already gets and keeps, so nothing else fetches it.
+    /// False when no such album is under way.
+    fn joins_kept_album(
+        &self,
+        _provider: &str,
+        _external_id: &str,
+        _requested_by: Option<&str>,
+        _origin: AcquisitionOrigin,
+    ) -> bool {
+        false
+    }
+
+    /// Whether `user`'s heart of the song or album was handed to Lidarr for good.
+    fn keeps_heart_of(&self, _provider: &str, _external_id: &str, _user: &str) -> bool {
+        false
+    }
+
+    /// Whether music Lidarr brought and keeps waits for a sign-in of `user`'s to become their
+    /// favorite.
+    fn owes_favorite(&self, _user: &str) -> bool {
+        false
+    }
+
+    /// Makes what `user` is owed a favorite, with the sign-in of a call of theirs.
+    async fn give_favorites(&self, _user: &str, _sign_in: &SubsonicCredential) {}
+
     /// What the song's or the hearted album's last Lidarr step, run last in the chain, waits on:
     /// MusicBrainz's question or Deezer for its walk or its album's barcode lookup, or Lidarr's
     /// failing indexers, so the heart holds for it. Taken: a second read answers None.
@@ -160,6 +227,11 @@ pub trait ILidarrHeartAcquisitionService: Send + Sync {
     /// The follows Octo cannot settle: a download of Octo's left Lidarr's queue while its client
     /// lists nothing else, so Octo cannot prove it gone, and the follow keeps reading Lidarr.
     fn unsettled_follows(&self) -> Vec<UnsettledFollow> {
+        Vec::new()
+    }
+
+    /// Landed Lidarr hearts whose songs Octo could not resolve in the library yet to star them.
+    fn stuck_favorites(&self) -> Vec<StuckKeptFavorite> {
         Vec::new()
     }
 
@@ -269,6 +341,14 @@ pub struct LidarrHeartExtras {
     pub album_gates: Option<Arc<AlbumGates>>,
     /// What files one file of a hearted album's import among its tracks by its own sound.
     pub gates: Option<Arc<dyn HeartGates>>,
+    /// The server's placement gate bundle; a standalone gate is built when `None`.
+    pub gate_parts: Option<GateParts>,
+    /// The hearts handed to Lidarr for good; a list in memory when None.
+    pub kept: Option<Arc<LidarrKeptAlbums>>,
+    /// Makes the music Lidarr brought for good a favorite of who hearted it.
+    pub favorites: Option<Arc<dyn KeptFavorites>>,
+    /// The library that is scanned once Lidarr brought music for good.
+    pub library: Option<Arc<dyn ILocalLibraryService>>,
 }
 
 /// Files the tracks of a hearted album an import held (the album's provider and id, the person,
@@ -293,8 +373,7 @@ struct Inner {
     client: Arc<LidarrClient>,
     metadata: Arc<dyn IMusicMetadataService>,
     deezer: Arc<DeezerMetadataService>,
-    /// The Lidarr, Subsonic and library action settings and `Library:DownloadPath`, all read at
-    /// use.
+    /// The Lidarr, Subsonic and library action settings, all read at use.
     settings: Arc<SettingsStore>,
     notifications: Arc<NotificationService>,
     tracker: Option<Arc<AcquisitionTracker>>,
@@ -335,9 +414,14 @@ struct Inner {
     stopping: CancellationToken,
     /// Put backs Lidarr failed, tried again when it next answers and at the poll pace.
     put_backs: PutBacks,
+    /// The hearts handed to Lidarr for good, and the worker that watches them.
+    keeping: keeping::Keeping,
     /// Held while a restart puts back the picks it cut short before their search: a fresh pick
     /// waits until that is done, so it never merges into an entry being put back.
     restart: Arc<tokio::sync::RwLock<()>>,
+    /// The placement gate, shared locks, and root spawner for deadlines, held-file tasks, and
+    /// gated file operations.
+    gate_parts: GateParts,
     /// The service itself, for work it starts on its own.
     me: OnceLock<std::sync::Weak<Inner>>,
 
@@ -347,13 +431,31 @@ struct Inner {
 }
 
 /// The put backs owed, by foreign album id, and what wakes the work that tries them again.
-#[derive(Default)]
 struct PutBacks {
     owed: Mutex<HashSet<String>>,
     /// Lidarr answered a call of Octo's while a put back is owed.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's own wake, awaited at its top holding nothing"
+    )]
     answered: tokio::sync::Notify,
     /// The work that tries them again runs.
     running: std::sync::atomic::AtomicBool,
+}
+
+impl Default for PutBacks {
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a worker's own wake, awaited at its top holding nothing"
+    )]
+    fn default() -> Self {
+        Self {
+            owed: Mutex::new(HashSet::new()),
+            answered: tokio::sync::Notify::new(),
+            running: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
 }
 
 /// What a pick's album needs for its pin: the release the person listened from when the album is
@@ -410,6 +512,8 @@ struct Timing {
     /// The pace while a download of Octo's is finished and waits for its import, when Octo
     /// watches for a rescan or another import that must not run before it.
     turn_poll: Duration,
+    /// Optional sub-second override for Lidarr's import timeout, used in tests.
+    import_timeout_override: Option<Duration>,
 }
 
 /// An error a joined heart sees as the creator's job saw it (a faulted task, awaited twice).
@@ -454,7 +558,7 @@ struct AlbumJob {
     submitted: OnceLock<Shared<BoxFuture<'static, SharedResult>>>,
     landed: Landed,
     /// Moves on whenever a song lands, a song's file is held, or the follow ends.
-    progress: watch::Sender<u64>,
+    progress: RootSend<u64>,
     /// The follow ended, or Lidarr was not used for the album: nothing more lands.
     ended: Mutex<bool>,
     /// The follow ended with no grab of Octo's.
@@ -551,7 +655,7 @@ impl AlbumJob {
             frozen: Mutex::new(None),
             submitted: OnceLock::new(),
             landed: Arc::default(),
-            progress: watch::channel(0).0,
+            progress: RootSend::new(0),
             ended: Mutex::new(false),
             no_grab: Mutex::new(false),
             missed: Mutex::new(HashMap::new()),
@@ -910,8 +1014,16 @@ impl AlbumJob {
     }
 
     /// Waits until every song of `songs` is in for `user`, one's file is held for them, the job
-    /// ends, or `deadline` passes. The songs count as waited on meanwhile.
-    async fn wait_for(&self, songs: &[Song], deadline: Instant, user: Option<&str>) -> Waited {
+    /// ends, or `timeout` elapses (extending across any `MusicRoot` outage while registered). The
+    /// songs count as waited on meanwhile.
+    async fn wait_for(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        songs: &[Song],
+        timeout: Duration,
+        user: Option<&str>,
+    ) -> Waited {
         let keys: Vec<String> = songs.iter().map(key_of).collect();
         {
             let mut waiting = self.waiting.lock();
@@ -920,6 +1032,8 @@ impl AlbumJob {
             }
         }
         let _waiting = Waiting { job: self, keys };
+        let deadline = gate.deadline(Target::MusicRoot, timeout);
+        let cancel = GateCancel::none();
         let mut changes = self.progress.subscribe();
         loop {
             if !songs.is_empty() && songs.iter().all(|song| self.landed_for(song, user)) {
@@ -931,13 +1045,19 @@ impl AlbumJob {
             if self.is_ended() {
                 return Waited::Ended;
             }
+            let (u, beside) = unlocked.beside();
             tokio::select! {
-                changed = changes.changed() => {
+                changed = changes.changed_beside(&beside) => {
                     if changed.is_err() {
                         return Waited::Ended;
                     }
                 }
-                () = tokio::time::sleep_until(deadline.into()) => return Waited::TimedOut,
+                end = deadline.wait(u, &cancel) => {
+                    return match end {
+                        DeadlineEnd::Expired => Waited::TimedOut,
+                        DeadlineEnd::Cancelled | DeadlineEnd::TakenBack => Waited::Ended,
+                    };
+                }
             }
         }
     }
@@ -1115,6 +1235,16 @@ struct DropReason {
     owned: Option<OwnedCopy>,
 }
 
+/// Result of removing a file through the placement gate.
+pub(super) enum GatedRemove {
+    /// The file was deleted or was already absent on an open root.
+    Gone,
+    /// Deletion failed on an open root; the file may still exist on disk.
+    StillPresent(String),
+    /// The target root's placement gate is closed, so absence is never concluded.
+    GateClosed(String),
+}
+
 impl LidarrHeartAcquisitionService {
     pub fn new(
         client: Arc<LidarrClient>,
@@ -1122,6 +1252,28 @@ impl LidarrHeartAcquisitionService {
         deezer: Arc<DeezerMetadataService>,
         settings: Arc<SettingsStore>,
         nav_identity: NavidromeIdentityService,
+        notifications: Arc<NotificationService>,
+        extras: LidarrHeartExtras,
+    ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, nav_identity);
+        Self::with_music_folder(
+            client,
+            metadata,
+            deezer,
+            settings,
+            music_folder,
+            notifications,
+            extras,
+        )
+    }
+
+    /// Builds the Lidarr heart service wired to the server's shared music folder.
+    pub fn with_music_folder(
+        client: Arc<LidarrClient>,
+        metadata: Arc<dyn IMusicMetadataService>,
+        deezer: Arc<DeezerMetadataService>,
+        settings: Arc<SettingsStore>,
+        music_folder: MusicFolder,
         notifications: Arc<NotificationService>,
         extras: LidarrHeartExtras,
     ) -> Self {
@@ -1134,7 +1286,16 @@ impl LidarrHeartAcquisitionService {
         let pending = extras
             .pending
             .unwrap_or_else(|| Arc::new(LidarrPendingAlbums::new(None)));
-        let music = LidarrArtistMusic::new(client.clone(), settings.clone(), nav_identity);
+        let gate_parts = extras.gate_parts.unwrap_or_else(|| {
+            PlacementGate::standalone_parts(
+                settings.clone(),
+                music_folder.clone(),
+                Locks::new(),
+                CancellationToken::new(),
+            )
+        });
+        let music = LidarrArtistMusic::with_music_folder(client.clone(), settings.clone(), music_folder)
+            .with_gate_parts(gate_parts.clone());
         let inner = Arc::new(Inner {
             client,
             metadata,
@@ -1167,12 +1328,21 @@ impl LidarrHeartAcquisitionService {
             held_files: Mutex::new(HashMap::new()),
             indexers: health::IndexerWatch::default(),
             put_backs: PutBacks::default(),
+            keeping: keeping::Keeping::new(
+                extras
+                    .kept
+                    .unwrap_or_else(|| Arc::new(LidarrKeptAlbums::new(None))),
+                extras.favorites,
+                extras.library,
+            ),
             restart: Arc::new(tokio::sync::RwLock::new(())),
+            gate_parts,
             me: OnceLock::new(),
             jobs: Mutex::new(HashMap::new()),
             timing: Mutex::new(Timing {
                 poll_override: None,
                 turn_poll: Duration::from_millis(250),
+                import_timeout_override: None,
             }),
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
@@ -1221,9 +1391,26 @@ impl LidarrHeartAcquisitionService {
         *self.inner.still_fetched.lock() = Some(fetched);
     }
 
+    /// Who runs a heart again that was handed to Lidarr for good, once Lidarr turned out not to
+    /// know its album.
+    pub fn on_kept_back(&self, back: KeptBack) {
+        *self.inner.keeping.back.lock() = Some(back);
+    }
+
+    /// What knows which files are Lidarr's, told when Lidarr gains an artist.
+    pub fn use_files(&self, files: Arc<LidarrFiles>) {
+        *self.inner.keeping.files.lock() = Some(files);
+    }
+
     /// How often Lidarr is asked what it imported, instead of the timeout's thirtieth.
     pub fn set_poll_override(&self, poll: Option<Duration>) {
         self.inner.timing.lock().poll_override = poll;
+    }
+
+    /// Overrides Lidarr's import timeout duration for tests.
+    #[cfg(test)]
+    pub(crate) fn set_import_timeout_override(&self, timeout: Option<Duration>) {
+        self.inner.timing.lock().import_timeout_override = timeout;
     }
 
     /// What the user's Lidarr holds of an artist, read as this service reads it.
@@ -1241,6 +1428,10 @@ impl LidarrHeartAcquisitionService {
         let barrier = self.inner.restart.clone().try_write_owned().ok();
         let inner = self.inner.clone();
         runtime.spawn(async move { inner.resume_all(barrier).await });
+        if self.inner.keeping.albums.any(|_| true) {
+            self.inner.watch_kept();
+        }
+        runtime.spawn(self.inner.clone().place_held_when_saves_return());
     }
 
     /// The same, waited for, for tests.
@@ -1292,6 +1483,58 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
             .await)
     }
 
+    fn keeps_albums(&self) -> bool {
+        self.inner.keeps_albums()
+    }
+
+    async fn hand_over_album(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        origin: AcquisitionOrigin,
+        last: bool,
+    ) -> bool {
+        self.inner
+            .hand_over(KeptKind::Album, provider, external_id, requested_by, origin, last)
+            .await
+    }
+
+    async fn hand_over_song(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        origin: AcquisitionOrigin,
+        last: bool,
+    ) -> bool {
+        self.inner
+            .hand_over(KeptKind::Song, provider, external_id, requested_by, origin, last)
+            .await
+    }
+
+    fn joins_kept_album(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        origin: AcquisitionOrigin,
+    ) -> bool {
+        self.inner.joins_kept(provider, external_id, requested_by, origin)
+    }
+
+    fn keeps_heart_of(&self, provider: &str, external_id: &str, user: &str) -> bool {
+        self.inner.keeps_heart(provider, external_id, Some(user))
+    }
+
+    fn owes_favorite(&self, user: &str) -> bool {
+        self.inner.owes_favorite(user)
+    }
+
+    async fn give_favorites(&self, user: &str, sign_in: &SubsonicCredential) {
+        self.inner.give_owed(user, sign_in).await;
+    }
+
     fn left_alone(&self, provider: &str, external_id: &str) -> bool {
         self.inner
             .left_alone
@@ -1315,6 +1558,7 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
 
     fn lidarr_health_event(&self) {
         self.inner.indexers.nudge();
+        self.inner.keeping.wake();
     }
 
     fn song_event(&self, provider: &str, external_id: &str) {
@@ -1322,6 +1566,7 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
     }
 
     fn unhearted(&self, provider: &str, external_id: &str, user: &str) {
+        self.inner.leave_kept(provider, external_id, user);
         let heart = format!("{provider}:{external_id}");
         let ending = self.inner.pending.unhearted(&heart, user);
         // Their turns at the song's wants end as left; whoever else's stay held.
@@ -1334,7 +1579,8 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
 
     fn follows_heart(&self, provider: &str, external_id: &str) -> bool {
         let heart = format!("{provider}:{external_id}");
-        self.inner.pending.follows_heart(&heart)
+        self.inner.keeps_heart(provider, external_id, None)
+            || self.inner.pending.follows_heart(&heart)
             || self
                 .inner
                 .jobs
@@ -1345,7 +1591,8 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
 
     fn follows_for(&self, provider: &str, external_id: &str, user: &str) -> bool {
         let heart = format!("{provider}:{external_id}");
-        self.inner.pending.follows_for(&heart, user)
+        self.inner.keeps_heart(provider, external_id, Some(user))
+            || self.inner.pending.follows_for(&heart, user)
             || self
                 .inner
                 .jobs
@@ -1356,15 +1603,21 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
 
     fn holds_want(&self, provider: &str, external_id: &str, person: &str) -> bool {
         let song = row_key(provider, external_id);
-        self.inner
-            .jobs
-            .lock()
-            .values()
-            .any(|job| job.holds_want(&song, person))
+        self.inner.keeps_want(provider, external_id, person)
+            || self
+                .inner
+                .jobs
+                .lock()
+                .values()
+                .any(|job| job.holds_want(&song, person))
     }
 
     fn unsettled_follows(&self) -> Vec<UnsettledFollow> {
         self.inner.pending.unsettled()
+    }
+
+    fn stuck_favorites(&self) -> Vec<StuckKeptFavorite> {
+        self.inner.stuck_favorites()
     }
 
     fn put_lidarr_back(&self, follow: &str) -> bool {
@@ -1413,6 +1666,11 @@ impl Inner {
         origin: AcquisitionOrigin,
         gates: &[HeartGate],
     ) -> anyhow::Result<bool> {
+        if origin != AcquisitionOrigin::Replacement
+            && !until_saves(&self.settings, &self.stopping, None).await
+        {
+            return Ok(false);
+        }
         let song = self
             .metadata
             .get_song(provider, external_id)
@@ -1908,10 +2166,22 @@ impl Inner {
             pause(&acquisition_key(provider, external_id, false), gates);
         }
         let user = gates.first().map(|gate| gate.user.as_str());
-        match job
-            .wait_for(std::slice::from_ref(song), self.import_deadline(), user)
-            .await
-        {
+        let timeout = self.import_timeout();
+        let waited = self
+            .gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                job.wait_for(
+                    &mut unlocked,
+                    &self.gate_parts.gate,
+                    std::slice::from_ref(song),
+                    timeout,
+                    user,
+                )
+                .await
+            })
+            .await;
+        match waited {
             Waited::Landed => PickEnd::Landed,
             Waited::Held => PickEnd::Held,
             Waited::Ended => match *job.skipped.lock() {
@@ -1926,10 +2196,13 @@ impl Inner {
         }
     }
 
-    /// When a heart waiting from now stops waiting: Lidarr's import timeout.
-    fn import_deadline(&self) -> Instant {
+    /// How long a heart or replacement waits for Lidarr to import before moving on.
+    pub(super) fn import_timeout(&self) -> Duration {
+        if let Some(override_timeout) = self.timing.lock().import_timeout_override {
+            return override_timeout;
+        }
         let seconds = self.settings.current().lidarr.import_timeout_seconds.max(1);
-        Instant::now() + Duration::from_secs(seconds as u64)
+        Duration::from_secs(seconds as u64)
     }
 
     /// The import timeout passed for these songs while Lidarr's download still moves: each is
@@ -2112,6 +2385,11 @@ impl Inner {
         origin: AcquisitionOrigin,
         gates: &[HeartGate],
     ) -> anyhow::Result<bool> {
+        if origin != AcquisitionOrigin::Replacement
+            && !until_saves(&self.settings, &self.stopping, None).await
+        {
+            return Ok(false);
+        }
         let album = self
             .metadata
             .get_album(provider, external_id)
@@ -2237,7 +2515,19 @@ impl Inner {
                 .lock()
                 .push(store.register(provider, external_id, gate, Vec::new()));
         }
-        let timed_out = job.wait_for(&album.songs, self.import_deadline(), None).await == Waited::TimedOut;
+        let timeout = self.import_timeout();
+        let songs = album.songs.as_slice();
+        let job_ref = job.as_ref();
+        let timed_out = self
+            .gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                job_ref
+                    .wait_for(&mut unlocked, &self.gate_parts.gate, songs, timeout, None)
+                    .await
+            })
+            .await
+            == Waited::TimedOut;
         if timed_out {
             let missing: Vec<Song> = album
                 .songs
@@ -2487,12 +2777,18 @@ impl Inner {
     async fn put_backs_again(self: Arc<Self>) {
         loop {
             let poll = self.poll(&self.settings.current().lidarr);
-            tokio::select! {
-                () = tokio::time::sleep(poll) => {}
-                () = self.put_backs.answered.notified() => {}
-                () = self.stopping.cancelled() => {
-                    self.put_backs.running.store(false, std::sync::atomic::Ordering::SeqCst);
-                    return;
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
+            {
+                tokio::select! {
+                    () = tokio::time::sleep(poll) => {}
+                    () = self.put_backs.answered.notified() => {}
+                    () = self.stopping.cancelled() => {
+                        self.put_backs.running.store(false, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
                 }
             }
             let owed: Vec<String> = self.put_backs.owed.lock().drain().collect();
@@ -2532,6 +2828,10 @@ impl Inner {
                 }
             }
             // Lidarr answering the tries just made is no news.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
             let _ = self.put_backs.answered.notified().now_or_never();
             if self.put_backs.owed.lock().is_empty() {
                 self.put_backs
@@ -2563,11 +2863,9 @@ impl Inner {
         for key in failed {
             self.owe_put_back(&key);
         }
-        // The sweep reads the hold folder's marker and lists its folders: off the async threads.
-        let sweeping = self.clone();
-        let _ = tokio::task::spawn_blocking(move || sweeping.sweep_hold_folders()).await;
+        self.sweep_hold_folders().await;
         for held in self.pending.release_unfollowed() {
-            self.place_held(held, FollowEnd::Done).await;
+            self.spawn_place_held(held, FollowEnd::Done);
         }
         if let Some(tracker) = &self.tracker {
             for held in self.pending.held() {
@@ -2604,7 +2902,13 @@ impl Inner {
             if claims.upgrade_busy(&key) {
                 info!("An upgrade borrows Lidarr's album {key}; the heart waits until it lets go");
             }
-            claims.upgrades_let_go(&key).await;
+            let key_ref = key.as_str();
+            self.gate_parts
+                .gate
+                .run_root(|mut unlocked| async move {
+                    claims.upgrades_let_go(&mut unlocked, key_ref).await;
+                })
+                .await;
             claims.heart_started(&key);
         }
         let album_id = match self.prepare(&job, &snapshot).await {
@@ -3130,6 +3434,7 @@ impl Inner {
     /// Lidarr guessed, has no client) is not Octo's: a running follow on its album or artist only
     /// reads Lidarr at once, so a file of the user's is seen before Octo's own import.
     fn lidarr_imported(self: Arc<Self>, event: LidarrImportEvent) -> LidarrImportOutcome {
+        self.keeping.wake();
         let key = event.foreign_album_id.trim().to_string();
         let artist = event.artist.as_deref().map(str::trim).unwrap_or("");
         let download = event
@@ -3161,6 +3466,7 @@ impl Inner {
                     self.pending.wake(&entry.foreign_album_id);
                 }
             }
+            self.lidarrs_own_import(event.paths);
             return LidarrImportOutcome::NotOurs;
         }
         let mut late = false;
@@ -3178,7 +3484,10 @@ impl Inner {
                 .as_ref()
                 .is_some_and(|claims| claims.upgrade_busy(&album))
             {
-                tokio::spawn(self.clone().after_claims(album));
+                let me = self.clone();
+                let _ = self.gate_parts.spawner.spawn_top(move |mut unlocked| async move {
+                    me.after_claims(&mut unlocked, album).await;
+                });
             } else {
                 self.resume_job(&entry);
             }
@@ -3192,9 +3501,9 @@ impl Inner {
 
     /// Starts the follow of an album again once no upgrade borrows it: the upgrade letting go
     /// ends the wait, never a clock.
-    async fn after_claims(self: Arc<Self>, foreign_album_id: String) {
+    async fn after_claims(self: Arc<Self>, unlocked: &mut Unlocked, foreign_album_id: String) {
         if let Some(claims) = &self.claims {
-            claims.upgrades_let_go(&foreign_album_id).await;
+            claims.upgrades_let_go(unlocked, &foreign_album_id).await;
         }
         self.ensure_following(&foreign_album_id);
     }
@@ -3412,18 +3721,17 @@ impl Inner {
             return None;
         }
         let ownership = self.ownership.as_ref()?;
+        // The import itself, once Navidrome has scanned it, is not a second copy; excluding it
+        // inside the lookup lets another genuine owned copy still surface.
         let owned = ownership
-            .find(
+            .find_excluding(
                 Some(&artist),
                 Some(&title),
                 track.duration_seconds.or_else(|| song.and_then(|s| s.duration)),
                 Some(&album.title),
+                Some(imported_path),
             )
             .await?;
-        // The import itself, once Navidrome has scanned it, is not a second copy.
-        if same_path(&owned.absolute_path, imported_path) {
-            return None;
-        }
         let suffix = dotnet::to_upper_invariant(&owned.suffix);
         if !owned.lossless
             && is_lossless(track)
@@ -3491,31 +3799,190 @@ impl Inner {
     /// follow judged Octo's, by its own import row, ever comes here.
     async fn drop_import(&self, album: &str, track: &LidarrImportedTrack, imported_path: &str, reason: &str) {
         let artist = track.artist.as_deref().unwrap_or("");
-        let on_disk = Path::new(imported_path).is_file();
-        if on_disk && let Err(e) = std::fs::remove_file(imported_path) {
-            warn!("Could not delete {imported_path} ({reason}): {e}");
-        }
-        if !Path::new(imported_path).exists() {
-            delete_moved_record(
-                &self.client,
-                Some(self.pending.as_ref()),
-                album,
-                track.track_file_id,
-                imported_path,
-            )
-            .await;
-        } else if track.track_file_id > 0
-            && let Err(e) = self.client.delete_track_file(track.track_file_id).await
-        {
-            warn!(
-                "Could not delete Lidarr's '{artist} - {}' ({reason}): {e}",
-                track.title
-            );
+        match self.remove_gated_file(Path::new(imported_path)).await {
+            GatedRemove::Gone => {
+                delete_moved_record(
+                    &self.client,
+                    Some(self.pending.as_ref()),
+                    album,
+                    track.track_file_id,
+                    imported_path,
+                )
+                .await;
+            }
+            GatedRemove::StillPresent(err) => {
+                warn!("Could not delete {imported_path} ({reason}): {err}");
+                if track.track_file_id > 0
+                    && let Err(e) = self.client.delete_track_file(track.track_file_id).await
+                {
+                    warn!(
+                        "Could not delete Lidarr's '{artist} - {}' ({reason}): {e}",
+                        track.title
+                    );
+                }
+            }
+            GatedRemove::GateClosed(line) => {
+                warn!("Could not delete {imported_path} ({reason}) while its folder is closed: {line}");
+                return;
+            }
         }
         info!(
             "Lidarr brought '{artist} - {}', but {reason}; deleted it ({imported_path})",
             track.title
         );
+    }
+
+    /// Removes `path` through `gated_fs` under an outer loop when it lies inside a gated root, or
+    /// through `gate::unrooted` when outside every gated root.
+    pub(super) async fn remove_gated_file(&self, path: &Path) -> GatedRemove {
+        if let Some(target) = self.gate_parts.gate.root_of(path) {
+            let file_path = path.to_path_buf();
+            let gate = Arc::clone(&self.gate_parts.gate);
+            return self
+                .gate_parts
+                .gate
+                .run_root(|mut unlocked| async move {
+                    match gate
+                        .outer_loop(
+                            &mut unlocked,
+                            TargetSet::single(target),
+                            &GateCancel::none(),
+                            &mut (),
+                            |_locks, passes, ()| {
+                                let file_path = file_path.clone();
+                                Box::pin(async move {
+                                    match gated_fs::is_file(passes, &file_path) {
+                                        Ok(false) => match gated_fs::exists(passes, &file_path) {
+                                            Ok(false) => Ok(true),
+                                            Ok(true) => Ok(false),
+                                            Err(err) => Err(Exit::from(err)),
+                                        },
+                                        Ok(true) => match gated_fs::remove_file(passes, &file_path) {
+                                            Ok(()) => Ok(true),
+                                            Err(err) if err.is_not_found() => Ok(true),
+                                            Err(err) => Err(Exit::from(err)),
+                                        },
+                                        Err(err) => Err(Exit::from(err)),
+                                    }
+                                })
+                            },
+                        )
+                        .await
+                    {
+                        LoopOutcome::Done(true) => GatedRemove::Gone,
+                        LoopOutcome::Done(false) => {
+                            GatedRemove::StillPresent("path is not a regular file".into())
+                        }
+                        LoopOutcome::JudgedError(err) => GatedRemove::StillPresent(err.to_string()),
+                        LoopOutcome::GateClosed(wait) => GatedRemove::GateClosed(wait.line),
+                        LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                            GatedRemove::GateClosed("canceled".into())
+                        }
+                    }
+                })
+                .await;
+        }
+        let _allow = UNROOTED.allow(path);
+        match gated_fs::unrooted(path, |p| {
+            if !p.is_file() {
+                return Ok(!p.exists());
+            }
+            match std::fs::remove_file(p) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Err(err) => Err(err),
+            }
+        })
+        .await
+        {
+            Ok(true) => GatedRemove::Gone,
+            Ok(false) => GatedRemove::StillPresent("path is not a regular file".into()),
+            Err(err) => GatedRemove::StillPresent(err.to_string()),
+        }
+    }
+
+    /// Creates `dir` and moves `from` to `to` (falling back to copy plus remove on cross-device
+    /// moves) through `gated_fs` when any path lies under a gated root, or through `gate::unrooted`
+    /// when every path lies outside every gated root.
+    pub(super) async fn move_into_dir_gated(&self, from: &Path, dir: &Path, to: &Path) -> Result<(), String> {
+        let mut targets = TargetSet::empty();
+        let mut unrooted_guards = Vec::new();
+        for p in [from, dir, to] {
+            if let Some(target) = self.gate_parts.gate.root_of(p) {
+                targets.insert(target);
+            } else {
+                unrooted_guards.push(UNROOTED.allow(p));
+            }
+        }
+        if !targets.is_empty() {
+            let from_p = from.to_path_buf();
+            let dir_p = dir.to_path_buf();
+            let to_p = to.to_path_buf();
+            let gate = Arc::clone(&self.gate_parts.gate);
+            let res = self
+                .gate_parts
+                .gate
+                .run_root(|mut unlocked| async move {
+                    match gate
+                        .outer_loop(
+                            &mut unlocked,
+                            targets,
+                            &GateCancel::none(),
+                            &mut (),
+                            |_locks, passes, ()| {
+                                let from_p = from_p.clone();
+                                let dir_p = dir_p.clone();
+                                let to_p = to_p.clone();
+                                Box::pin(async move {
+                                    gated_fs::create_dir_all(passes, &dir_p).map_err(Exit::from)?;
+                                    match gated_fs::rename(passes, &from_p, &to_p) {
+                                        Ok(_) => Ok(()),
+                                        Err(err)
+                                            if err.is_stale()
+                                                || err.is_needs_gate()
+                                                || err
+                                                    .as_root_file()
+                                                    .is_some_and(RootFileError::is_lost_disk) =>
+                                        {
+                                            Err(Exit::from(err))
+                                        }
+                                        Err(_) => {
+                                            gated_fs::copy(passes, &from_p, &to_p).map_err(Exit::from)?;
+                                            gated_fs::remove_file(passes, &from_p).map_err(Exit::from)?;
+                                            Ok(())
+                                        }
+                                    }
+                                })
+                            },
+                        )
+                        .await
+                    {
+                        LoopOutcome::Done(()) => Ok(()),
+                        LoopOutcome::JudgedError(err) => Err(err.to_string()),
+                        LoopOutcome::GateClosed(wait) => Err(wait.line),
+                        LoopOutcome::GateCancelled | LoopOutcome::TakenBack => Err("canceled".into()),
+                    }
+                })
+                .await;
+            drop(unrooted_guards);
+            return res;
+        }
+        let dir_p = dir.to_path_buf();
+        let from_p = from.to_path_buf();
+        let to_p = to.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            gated_fs::unrooted_create_dir_all(&dir_p).map_err(|err| err.to_string())?;
+            if gated_fs::unrooted_rename(&from_p, &to_p).is_err() {
+                gated_fs::unrooted_copy(&from_p, &to_p).map_err(|err| err.to_string())?;
+                gated_fs::unrooted_remove_file(&from_p).map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|inner| inner);
+        drop(unrooted_guards);
+        res
     }
 
     async fn try_acquire(
@@ -3648,11 +4115,15 @@ mod health;
 #[path = "lidarr_album_filing.rs"]
 mod album;
 
+#[path = "lidarr_keeping.rs"]
+mod keeping;
+
 #[path = "lidarr_replacement.rs"]
 mod replacement;
 
 use album::{AlbumFind, album_song_gates};
 pub use health::IndexersAwaited;
+pub use keeping::{KeptBack, KeptFavorites, StuckKeptFavorite};
 
 #[cfg(test)]
 #[path = "lidarr_heart_protection_tests.rs"]

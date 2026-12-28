@@ -26,12 +26,13 @@ use crate::services::deezer::test_support::{
     Fixture as Deezer, Scenario as DeezerScenario, deezer as deezer_account,
 };
 use crate::services::fingerprint::{AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter};
-use crate::services::i_download_service::IDownloadService;
+use crate::services::i_download_service::{DirectStream, IDownloadService};
 use crate::services::local::DownloadHistoryService;
 use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::notifications::NotificationService;
 use crate::services::soulseek::soulseek_client::Timings;
 use crate::services::subsonic::NavidromeIdentityService;
+use crate::services::test_audio::{make_audio, tools_ready};
 use octo_core::soulseek::song_length::LengthSource;
 use octo_media::audio::AudioFingerprinter;
 
@@ -723,6 +724,10 @@ struct SlskdState {
     /// What a fresh /stream sends at each format (`itag=`): the bytes and their content type.
     /// None of them answers as a shim older than fresh streams does.
     fresh_streams: HashMap<u32, (Vec<u8>, &'static str)>,
+    /// YouTube rate-limits the shim: /search and /stream answer 503 rate_limited, two minutes.
+    rate_limited: bool,
+    /// With `rate_limited`, the answer also says YouTube blocks the shim (`X-Octo-Blocked: 1`).
+    blocked: bool,
 }
 
 /// slskd as far as one walk needs: logged in, searches answered from a script, and every batch
@@ -848,6 +853,14 @@ impl Respond for FakeSlskd {
                 Some(tracks) => json_answer(&json!({"tracks": tracks}), 200),
                 None => ResponseTemplate::new(404),
             };
+        }
+        if (path == "/search" || path == "/stream") && self.state.lock().rate_limited {
+            let answer = json_answer(&json!({"error": "rate_limited", "retry_after": 120}), 503)
+                .insert_header("retry-after", "120");
+            if self.state.lock().blocked {
+                return answer.insert_header("x-octo-blocked", "1");
+            }
+            return answer;
         }
         if path == "/search" {
             let skipped: Vec<String> = request
@@ -1095,6 +1108,7 @@ struct Walk {
     settings: Arc<SettingsStore>,
     /// What downloads asked about in Review, once Review is switched on in `settings`.
     reviews: Arc<AskedReviews>,
+    _preview_dir: Option<tempfile::TempDir>,
     _server: MockServer,
 }
 
@@ -1408,6 +1422,7 @@ async fn build_all(
         rejected,
         settings,
         reviews,
+        _preview_dir: None,
         _server: server,
     }
 }
@@ -2186,28 +2201,14 @@ async fn a_download_is_checked_against_the_catalogs_length_never_the_mint_length
 // ---- The preview check ------------------------------------------------------------------
 
 /// 180 s of audio ffmpeg makes from a lavfi source, encoded as `format`; None where ffmpeg or
-/// fpcalc is missing.
+/// fpcalc is missing, for the test to return early (see `test_audio::skip`).
 fn made_sound(source: &str, format: &[&str]) -> Option<Vec<u8>> {
-    let on_path = |program: &str| {
-        std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
-                    .is_file()
-            })
-        })
-    };
-    if !on_path("ffmpeg") || !on_path("fpcalc") {
+    if !tools_ready(&["ffmpeg", "fpcalc"]) {
         return None;
     }
     let dir = tempfile::tempdir().expect("a temp dir");
     let out = dir.path().join("sound");
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
-        .args(format)
-        .arg(&out)
-        .status()
-        .is_ok_and(|status| status.success());
-    made.then(|| std::fs::read(&out).expect("made"))
+    make_audio(source, format, &out).then(|| std::fs::read(&out).expect("made"))
 }
 
 /// The song "Started", a peer whose file is noise, and a peer whose file is the song; AcoustID
@@ -2277,7 +2278,6 @@ async fn verified_walk(root: &Root) -> Option<(Walk, Vec<u8>)> {
 async fn a_file_that_does_not_sound_like_the_preview_is_passed_over_for_the_next() {
     let root = Root::new("octo-preview-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().preview = Some(preview);
@@ -2307,7 +2307,6 @@ async fn a_file_that_does_not_sound_like_the_preview_is_passed_over_for_the_next
 async fn without_a_preview_the_file_acoustid_never_heard_is_kept() {
     let root = Root::new("octo-preview-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
 
@@ -2374,7 +2373,6 @@ fn review_on(walk: &Walk) {
 async fn a_lone_link_is_confirmed_by_a_preview_that_agrees_and_refused_by_one_that_does_not() {
     let root = Root::new("octo-preview-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -2411,7 +2409,6 @@ async fn a_lone_link_is_confirmed_by_a_preview_that_agrees_and_refused_by_one_th
 async fn a_lone_link_without_a_preview_is_kept_and_asked_about() {
     let root = Root::new("octo-preview-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -2451,7 +2448,6 @@ fn native_lookup(seconds: i32) -> Value {
 async fn a_file_named_in_another_script_that_does_not_sound_like_the_stream_is_refused_for_the_song() {
     let root = Root::new("octo-preview-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -2544,7 +2540,6 @@ async fn lidarr_walk(root: &Root, wanted: &str) -> Option<(Walk, Arc<FakeFetcher
 async fn a_lidarr_fetched_file_that_acoust_id_hears_as_another_song_is_removed_and_refused() {
     let root = Root::new("octo-lidarr-");
     let Some((walk, fetcher)) = lidarr_walk(&root, "B").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().lookup_by_video.insert(
@@ -2579,7 +2574,6 @@ async fn a_lidarr_fetched_file_that_acoust_id_hears_as_another_song_is_removed_a
 async fn a_lidarr_fetched_file_the_preview_calls_another_song_is_removed_and_refused() {
     let root = Root::new("octo-lidarr-");
     let Some((walk, fetcher)) = lidarr_walk(&root, "A").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -2634,7 +2628,6 @@ async fn through_lidarr(
 async fn a_find_songs_pick_lidarr_fetched_that_meets_a_busy_acoustid_ends_busy() {
     let root = Root::new("octo-lidarr-pick-");
     let Some((walk, fetcher)) = lidarr_walk(&root, "B").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().lookup_by_video.insert(
@@ -2668,7 +2661,6 @@ async fn a_find_songs_pick_lidarr_fetched_that_meets_a_busy_acoustid_ends_busy()
 async fn a_find_songs_pick_lidarr_fetched_another_recording_by_its_reading_is_refused() {
     let root = Root::new("octo-lidarr-pick-");
     let Some((walk, _)) = lidarr_walk(&root, "B").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -2701,7 +2693,6 @@ async fn a_find_songs_pick_lidarr_fetched_another_recording_by_its_reading_is_re
 async fn a_replacement_lidarr_fetched_refuses_its_originals_recording_again() {
     let root = Root::new("octo-lidarr-deny-");
     let Some((walk, _)) = lidarr_walk(&root, "B").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     let replacing = || crate::services::common::AcquisitionPlace {
@@ -3031,13 +3022,14 @@ impl crate::services::prefetch::PreviewSource for SteadyPreview {
 /// A walk keeping preview copies, whose first song plays `OLD_VIDEO` while `NEW_VIDEO` waits,
 /// with a copy of the old video made.
 async fn waiting_walk(root: &Root) -> (Walk, String, Arc<PreviewCopies>) {
+    let preview_dir = tempfile::tempdir().expect("preview temp dir");
     let copies = PreviewCopies::new(
-        root.0.path().join("previews"),
+        preview_dir.path().to_path_buf(),
         Arc::new(SteadyPreview),
         octo_core::common::Clock::system(),
         || 0,
     );
-    let walk = build_full_copies(
+    let mut walk = build_full_copies(
         root,
         false,
         DownloadSource::Soulseek,
@@ -3047,6 +3039,7 @@ async fn waiting_walk(root: &Root) -> (Walk, String, Arc<PreviewCopies>) {
         |_| Arc::new(|_: &str| Vec::new()),
     )
     .await;
+    walk._preview_dir = Some(preview_dir);
     let id = walk.songs[0].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&id, OLD_VIDEO);
     assert!(walk.registry.set_pending_video(&id, OLD_VIDEO, NEW_VIDEO, None));
@@ -3167,6 +3160,109 @@ async fn a_play_falls_back_to_the_yt_dlp_search_when_youtube_music_has_no_such_s
 
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some("vid123"));
+}
+
+/// What a play that finds no stream comes to: nothing playable for a gone video; while YouTube
+/// rate-limits the shim, rate limited with the shim's wait, whether the song still needs its pick
+/// or has a video; and once the shim says YouTube blocks it, blocked, so the player skips it.
+#[tokio::test]
+async fn a_play_while_youtube_rate_limits_the_shim_is_rate_limited_with_its_wait() {
+    let root = Root::new("octo-stream-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let gone = walk.songs[2].external_id.clone().expect("an id");
+    let unpicked = walk.songs[1].external_id.clone().expect("an id");
+    let pinned = walk.songs[0].external_id.clone().expect("an id");
+    walk.registry.set_you_tube_id(&gone, "gonevideo01");
+    walk.slskd
+        .state
+        .lock()
+        .dead_videos
+        .insert("gonevideo01".to_string());
+    walk.registry.set_you_tube_id(&pinned, "limitedvid1");
+    let open = |id: String| {
+        let service = walk.service.clone();
+        async move {
+            service
+                .open_direct_stream(
+                    "soulseek",
+                    &id,
+                    Some("bytes=0-1"),
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect("no error")
+        }
+    };
+
+    assert!(matches!(open(gone).await, DirectStream::Unplayable));
+
+    walk.slskd.state.lock().rate_limited = true;
+    assert!(matches!(
+        open(unpicked).await,
+        DirectStream::RateLimited {
+            retry_after: 119..=120
+        }
+    ));
+    assert!(matches!(
+        open(pinned.clone()).await,
+        DirectStream::RateLimited {
+            retry_after: 119..=120
+        }
+    ));
+
+    walk.slskd.state.lock().blocked = true;
+    assert!(matches!(open(pinned).await, DirectStream::Blocked));
+}
+
+#[tokio::test]
+async fn rate_limited_stream_open_never_calls_facts_fresh_for_dead_pick_recovery() {
+    let root = Root::new("octo-stream-rl-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let pinned = walk.songs[0].external_id.clone().expect("an id");
+    walk.registry
+        .choose_stream_video(
+            &pinned,
+            crate::services::soulseek::StreamChoice {
+                video: "limitedvid1".into(),
+                by: "brandon".into(),
+                at: Utc::now(),
+                ..Default::default()
+            },
+        )
+        .expect("pinned");
+    walk.slskd.state.lock().rate_limited = true;
+
+    let result = walk
+        .service
+        .open_direct_stream(
+            "soulseek",
+            &pinned,
+            Some("bytes=0-"),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("no error");
+    assert!(matches!(
+        result,
+        DirectStream::RateLimited {
+            retry_after: 119..=120
+        }
+    ));
+
+    let asked: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        !asked.iter().any(|p| p == "/facts"),
+        "rate-limited /stream must not invoke /facts?fresh=1 recovery: {asked:?}"
+    );
 }
 
 #[tokio::test]
@@ -3300,7 +3396,10 @@ async fn a_song_waiting_for_a_library_job_says_so_and_lands_when_it_ends() {
     );
 
     let job = gate
-        .begin_job("The cover upgrade")
+        .begin_job(
+            crate::services::gate::test_kit::leaked_unlocked(),
+            "The cover upgrade",
+        )
         .await
         .expect("the gate is free");
     let service = walk.service.clone();
@@ -4110,7 +4209,6 @@ fn searches_of(requests: &[Request]) -> Vec<String> {
 async fn a_video_that_is_another_recording_is_refused_and_the_next_one_is_kept() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["bad", "good"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4144,7 +4242,6 @@ async fn a_video_that_is_another_recording_is_refused_and_the_next_one_is_kept()
 async fn a_lone_link_through_a_row_that_names_the_song_is_confirmed() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["vid"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4170,7 +4267,6 @@ async fn a_lone_link_through_a_row_that_names_the_song_is_confirmed() {
 async fn a_lone_link_through_a_video_nothing_names_is_asked_about() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["vid"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -4192,7 +4288,6 @@ async fn a_lone_link_through_a_video_nothing_names_is_asked_about() {
 async fn three_videos_that_are_other_recordings_fail_the_download() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["a", "b", "c", "d"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     for video in ["a", "b", "c", "d"] {
@@ -4218,7 +4313,6 @@ async fn three_videos_that_are_other_recordings_fail_the_download() {
 async fn a_video_named_in_another_script_at_another_length_is_dropped_for_the_next() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["native", "good"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4244,7 +4338,6 @@ async fn a_video_named_in_another_script_at_another_length_is_dropped_for_the_ne
 async fn a_video_named_in_another_script_that_fits_lands_unproven() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["native"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -4272,7 +4365,6 @@ async fn a_video_named_in_another_script_that_fits_lands_unproven() {
 async fn a_pinned_video_that_is_refused_is_never_downloaded_twice() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["bad", "good"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4423,7 +4515,6 @@ async fn acquire_for_heart(walk: &Walk, gate: HeartGate) -> anyhow::Result<Strin
 async fn a_hearts_refusal_never_denies_the_peer_for_an_import() {
     let root = Root::new("octo-gate-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().preview = Some(preview);
@@ -4463,7 +4554,6 @@ async fn a_hearts_refusal_never_denies_the_peer_for_an_import() {
 async fn a_lone_submission_is_not_accepted_for_a_heart_and_lands_for_an_import() {
     let root = Root::new("octo-gate-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4550,7 +4640,6 @@ async fn import_with(walk: &Walk, gate: HeartGate) -> anyhow::Result<String> {
 async fn an_import_with_an_isrc_refuses_another_recording_and_one_without_still_lands() {
     let root = Root::new("octo-import-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4608,7 +4697,6 @@ async fn started_with(
 async fn a_find_songs_pick_another_recording_by_its_reading_is_refused_with_the_reason() {
     let root = Root::new("octo-pick-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4641,7 +4729,6 @@ async fn a_find_songs_pick_another_recording_by_its_reading_is_refused_with_the_
 async fn a_find_songs_picks_file_that_meets_a_busy_acoustid_is_thrown_away_and_ends_busy() {
     let root = Root::new("octo-pick-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4682,7 +4769,6 @@ async fn a_find_songs_picks_file_that_meets_a_busy_acoustid_is_thrown_away_and_e
 async fn a_replacement_refuses_its_originals_recording_again_and_tries_the_next_peer() {
     let root = Root::new("octo-deny-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     let replacing = || crate::services::common::AcquisitionPlace {
@@ -4720,7 +4806,6 @@ async fn a_replacement_refuses_its_originals_recording_again_and_tries_the_next_
 async fn a_clustered_import_lands_as_version_not_proven_with_no_review_entry() {
     let root = Root::new("octo-import-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4749,7 +4834,6 @@ async fn a_clustered_import_lands_as_version_not_proven_with_no_review_entry() {
 async fn an_imports_preview_check_goes_in_the_shims_background_lane() {
     let root = Root::new("octo-import-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().preview = Some(preview);
@@ -4890,6 +4974,30 @@ fn a_heard_video_goes_first_and_a_marked_pin_waits_for_the_pick() {
             == "denied"),
         None
     );
+}
+
+#[test]
+fn fan_edit_title_detects_edits_without_false_positives() {
+    for edit in [
+        "Overdue (Slowed + Reverb)",
+        "Overdue [Sped Up]",
+        "Overdue (Nightcore)",
+        "Overdue - Bass Boosted",
+        "Overdue | Speed Up",
+        "Overdue (8D Audio)",
+        "Overdue (Chopped and Screwed)",
+    ] {
+        assert!(is_fan_edit_title(edit), "expected fan edit: {edit}");
+    }
+    for plain in [
+        "Reverberation",
+        "Slowed Down",
+        "Nightcore Band - Original Track",
+        "Overdue",
+        "Overdue (Official Music Video)",
+    ] {
+        assert!(!is_fan_edit_title(plain), "expected plain song: {plain}");
+    }
 }
 
 /// A play start of a marked pin queues the recheck. Fails today: nothing is queued.
@@ -5096,4 +5204,245 @@ async fn a_resumed_holds_files_on_a_share_that_is_away_hold_again_with_every_fil
         .expect("a held file lands");
     assert!(walk.slskd.searches().is_empty(), "{:?}", walk.slskd.searches());
     assert!(std::path::Path::new(&path).is_file());
+}
+
+/// An import whose AcoustID dominant recording is an unmerged same-song compilation MBID that
+/// shares R's ISRC lands as "version not proven" instead of being thrown away in a loop.
+#[tokio::test]
+async fn an_import_accepts_same_isrc_compilation_recording_as_version_not_proven() {
+    let root = Root::new("octo-import-comp-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state.lookup_by_video.insert(
+            "x".into(),
+            json!({"status": "ok", "results": [{
+                "id": "result", "score": 0.97,
+                "recordings": [{
+                    "id": "rec-club-mix-98",
+                    "title": "Started",
+                    "artists": [{"name": "Drake"}],
+                    "duration": 180,
+                    "sources": 120,
+                    "isrcs": ["USCM51400001", "GBREG9800001"],
+                }],
+            }]}),
+        );
+    }
+    let landed = import_with(&walk, import_gate(&["rec-started"]))
+        .await
+        .expect("same-ISRC compilation duplicate lands");
+    assert!(std::path::Path::new(&landed).is_file(), "{landed}");
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(
+        users,
+        names(&["wrongpeer"]),
+        "first matching peer lands without looping"
+    );
+}
+
+/// A resumed held import file that fails `import_refuses` remembers its Soulseek peer in the
+/// shipped scope (counted in `rejected_peers` without contaminating shared denials), skips that
+/// peer on the retry, and terminates cleanly with `HoldRefusalLimit` once `MAX_HELD_REFUSALS`
+/// held copies have failed.
+#[tokio::test]
+async fn a_refused_held_import_records_its_peer_skips_it_and_stops_at_the_cap() {
+    let root = Root::new("octo-held-import-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        return;
+    };
+    let real_flac = walk
+        .slskd
+        .state
+        .lock()
+        .sound
+        .get(r"B\Drake\04 - Started.flac")
+        .expect("real flac bytes")
+        .clone();
+    let held_a = root.write(".octo-incoming/held/Track_soulseek_started/a.flac", 0);
+    std::fs::write(&held_a, &real_flac).expect("write held flac");
+    // Stamp folder token so `take_held_file` sees `FileState::Present`.
+    crate::services::common::folder_token::shared()
+        .judge_known_async(vec![held_a.clone()])
+        .await;
+
+    // AcoustID returns a conflicting-ISRC recording for the held file, then the wanted recording
+    // once rightpeer is downloaded.
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state
+            .lookup_by_video
+            .insert("x".into(), answer_naming(&[("rec-remix", 12, "USCM51400099")]));
+    }
+    let song_id = walk.songs[3].external_id.as_deref().expect("an id").to_string();
+    let gate = import_gate(&["rec-started"]);
+    let err = started_with(
+        &walk,
+        crate::services::common::AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::Import),
+            gates: vec![gate.clone()],
+            held_files: vec![held_a.clone()],
+            held_origins: vec![crate::services::common::HeldFileOrigin::soulseek(
+                held_a.clone(),
+                "wrongpeer",
+                r"A\Drake\04 - Started.flac",
+            )],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("all candidates are rec-remix");
+    assert!(
+        !std::path::Path::new(&held_a).exists(),
+        "refused held file deleted"
+    );
+    assert!(
+        walk.rejected.is_denied_for_shipped(
+            &song_id,
+            gate.r.as_ref().expect("gate r"),
+            Some("wrongpeer"),
+            Some(r"A\Drake\04 - Started.flac"),
+        ),
+        "held peer recorded in shipped scope: {err:?}"
+    );
+    assert!(walk.rejected.count() >= 1, "refused peers reflected in count");
+    assert!(
+        !walk
+            .rejected
+            .is_denied(Some("wrongpeer"), Some(r"A\Drake\04 - Started.flac")),
+        "shipped denial never contaminates global shared scope"
+    );
+    // Because `wrongpeer` was recorded when `held_a` failed `take_held_file`, Soulseek skipped
+    // `wrongpeer` and only downloaded from `rightpeer`.
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(
+        users,
+        names(&["rightpeer"]),
+        "wrongpeer skipped after held refusal"
+    );
+
+    // Reaching the hold-refusal cap terminates with `HoldRefusalLimit` without touching Soulseek.
+    let held_cap = root.write(".octo-incoming/held/Track_soulseek_started/cap.flac", 0);
+    std::fs::write(&held_cap, &real_flac).expect("write cap flac");
+    crate::services::common::folder_token::shared()
+        .judge_known_async(vec![held_cap.clone()])
+        .await;
+    let before_batches = walk.slskd.batches().len();
+    let capped = started_with(
+        &walk,
+        crate::services::common::AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::Import),
+            gates: vec![gate],
+            held_files: vec![held_cap],
+            hold_refusals: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("cap reached");
+    assert!(
+        capped
+            .downcast_ref::<crate::services::common::HoldRefusalLimit>()
+            .is_some(),
+        "expected HoldRefusalLimit, got: {capped:?}"
+    );
+    assert_eq!(
+        walk.slskd.batches().len(),
+        before_batches,
+        "no new Soulseek transfer started once hold refusal cap is reached"
+    );
+}
+
+/// A YouTube import refused by `import_refuses` records the video under `YOUTUBE_PEER` in the
+/// shipped scope, so a subsequent run skips that video instead of downloading it again in a loop.
+#[tokio::test]
+async fn a_youtube_import_refused_by_acoustid_records_the_video_and_skips_it_on_retry() {
+    let root = Root::new("octo-yt-import-refuse-");
+    let Some((walk, preview)) = verified_walk(&root).await else {
+        return;
+    };
+    let mut settings = (*walk.settings.current()).clone();
+    settings.subsonic.you_tube_download_format = octo_core::settings::YouTubeDownloadFormat::M4a;
+    walk.settings.set(settings);
+    let song_id = walk.songs[3].external_id.as_deref().expect("an id").to_string();
+    {
+        let mut state = walk.slskd.state.lock();
+        state.search_videos = vec!["ytm-atv".into()];
+        state.last_download = "ytm-atv".into();
+        state.lookup_by_video.insert(
+            "ytm-atv".into(),
+            answer_naming(&[("rec-remix", 12, "USCM51400099")]),
+        );
+        state.fresh_streams.insert(140, (preview, "audio/mp4"));
+    }
+    let gate = import_gate(&["rec-started"]);
+    let place = || crate::services::common::AcquisitionPlace {
+        origin: Some(AcquisitionOrigin::Import),
+        gates: vec![gate.clone()],
+        ..Default::default()
+    };
+    let first = tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            &song_id,
+            false,
+            true,
+            Some(DownloadSource::YouTube),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            place(),
+        ),
+    )
+    .await
+    .expect("within a minute");
+    assert!(first.is_err(), "conflicting ISRC video refused: {first:?}");
+    assert!(
+        walk.rejected.is_denied_for_shipped(
+            &song_id,
+            gate.r.as_ref().expect("gate r"),
+            Some(crate::services::fingerprint::download_verification_service::YOUTUBE_PEER),
+            Some("ytm-atv"),
+        ),
+        "refused YouTube video recorded in shipped scope"
+    );
+    assert!(
+        !walk.rejected.is_denied(
+            Some(crate::services::fingerprint::download_verification_service::YOUTUBE_PEER),
+            Some("ytm-atv"),
+        ),
+        "shipped YouTube denial stays isolated from shared scope"
+    );
+
+    // On a second acquisition with the same gate, `ytm-atv` is skipped without re-fetching it.
+    walk.slskd.state.lock().last_download.clear();
+    let second = tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            &song_id,
+            false,
+            true,
+            Some(DownloadSource::YouTube),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            place(),
+        ),
+    )
+    .await
+    .expect("within a minute");
+    assert!(second.is_err(), "no other video available: {second:?}");
+    assert_ne!(
+        walk.slskd.state.lock().last_download,
+        "ytm-atv",
+        "previously refused YouTube video was not re-downloaded on retry"
+    );
 }

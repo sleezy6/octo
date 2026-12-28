@@ -8,12 +8,16 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use octo_core::family::abilities::Preset;
 use octo_core::family::request::RequestState;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Web, body_as, family_error, no_content, ok, refusal, require_on};
+use super::{Web, no_content, ok, require_on, still_working};
 use crate::app::AppState;
-use crate::services::family::family_service::{AddMember, EditMember, FilesChoice, ShimLoad};
+use crate::services::family::family_service::{
+    AddMember, EditMember, FamilyError, FilesChoice, Removal, ShimLoad,
+};
 use crate::services::family::public_address;
 use crate::services::family::{FamilyService, SharedLibraries};
 
@@ -51,9 +55,26 @@ pub async fn members(State(state): State<AppState>, web: Web) -> Response {
         .family_store
         .members()
         .iter()
-        .map(|m| state.family.member_full_json(&state, m))
+        .map(|m| state.family.member_full_json(&state, m, web.lang))
         .collect();
-    ok(&Value::Array(list))
+    web.ok(&Value::Array(list))
+}
+
+/// `GET /api/family/accounts`: the accounts the music server has that are not in the family yet.
+pub async fn accounts(State(state): State<AppState>, web: Web) -> Response {
+    if let Err(res) = web.manager(&state).await {
+        return res;
+    }
+    match state.family.accounts_to_bring_in(&state).await {
+        Ok(accounts) => {
+            let list: Vec<Value> = accounts
+                .into_iter()
+                .map(|(username, name)| json!({ "username": username, "name": name }))
+                .collect();
+            ok(&Value::Array(list))
+        }
+        Err(e) => web.failure(&e),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -74,7 +95,7 @@ pub async fn add_member(State(state): State<AppState>, web: Web, body: Bytes) ->
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: AddMemberBody = match body_as(&body) {
+    let request: AddMemberBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
@@ -83,9 +104,9 @@ pub async fn add_member(State(state): State<AppState>, web: Web, body: Bytes) ->
         Some(text) => match preset_named(text) {
             Some(preset) => Some(preset),
             None => {
-                return refusal(
+                return web.refuse(
                     StatusCode::BAD_REQUEST,
-                    "Choose CoAdmin, Member, Listener or Kid.",
+                    Words::new(key!("family.page.manage.choose_preset")),
                 );
             }
         },
@@ -95,9 +116,9 @@ pub async fn add_member(State(state): State<AppState>, web: Web, body: Bytes) ->
         Some(value) => match shared_libraries(value) {
             Some(shared) => Some(shared),
             None => {
-                return refusal(
+                return web.refuse(
                     StatusCode::BAD_REQUEST,
-                    "Shared libraries are \"All\" or a list of library ids.",
+                    Words::new(key!("family.page.manage.shared_libraries")).arg("all", "All"),
                 );
             }
         },
@@ -118,12 +139,30 @@ pub async fn add_member(State(state): State<AppState>, web: Web, body: Bytes) ->
         Ok((member, link)) => {
             let bases = web.link_bases(&state, &member.username);
             let mut answer = public_address::invite_answer(&link, &bases, invite_days(&state));
-            answer["member"] = state.family.member_full_json(&state, &member);
-            ok(&answer)
+            answer["member"] = state.family.member_full_json(&state, &member, web.lang);
+            web.ok(&answer)
         }
-        Err(e) => family_error(&e),
+        Err(e) => add_member_failure(&web, &e),
     }
 }
+
+/// Why adding a member failed. When a Navidrome account of that name already exists the
+/// answer also carries `code: "navidrome_account"`, so the page can offer to bring it in
+/// whatever language the words are in.
+fn add_member_failure(web: &Web, e: &FamilyError) -> Response {
+    let mut res = web.failure(e);
+    if e.words().key() == key!("family.members.has_account") {
+        res = super::answer_in(
+            web.lang,
+            res.status(),
+            &json!({ "error": e.say(web.lang), "code": NAVIDROME_ACCOUNT }),
+        );
+    }
+    res
+}
+
+/// The code a refused add carries when a Navidrome account of that name already exists.
+pub const NAVIDROME_ACCOUNT: &str = "navidrome_account";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -148,7 +187,7 @@ pub async fn edit_member(
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: EditMemberBody = match body_as(&body) {
+    let request: EditMemberBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
@@ -157,9 +196,9 @@ pub async fn edit_member(
         Some(text) => match preset_named(text) {
             Some(preset) => Some(preset),
             None => {
-                return refusal(
+                return web.refuse(
                     StatusCode::BAD_REQUEST,
-                    "Choose CoAdmin, Member, Listener or Kid.",
+                    Words::new(key!("family.page.manage.choose_preset")),
                 );
             }
         },
@@ -169,9 +208,9 @@ pub async fn edit_member(
         Some(value) => match shared_libraries(value) {
             Some(shared) => Some(shared),
             None => {
-                return refusal(
+                return web.refuse(
                     StatusCode::BAD_REQUEST,
-                    "Shared libraries are \"All\" or a list of library ids.",
+                    Words::new(key!("family.page.manage.shared_libraries")).arg("all", "All"),
                 );
             }
         },
@@ -180,7 +219,7 @@ pub async fn edit_member(
         None => None,
         Some(text) => match super::account::explicit_choice(text) {
             Some(choice) => Some(choice),
-            None => return refusal(StatusCode::BAD_REQUEST, super::account::EXPLICIT_CHOICES),
+            None => return web.refuse(StatusCode::BAD_REQUEST, super::account::explicit_choices()),
         },
     };
     let edit = EditMember {
@@ -195,9 +234,9 @@ pub async fn edit_member(
             if let Some(choice) = explicit {
                 state.family_store.set_explicit_choice(&member.username, choice);
             }
-            ok(&state.family.member_full_json(&state, &member))
+            web.ok(&state.family.member_full_json(&state, &member, web.lang))
         }
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -222,14 +261,14 @@ pub async fn remove_member(
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: RemoveMemberBody = match body_as(&body) {
+    let request: RemoveMemberBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let Some(files) = FilesChoice::parse(&request.files) else {
-        return refusal(
+        return web.refuse(
             StatusCode::BAD_REQUEST,
-            "Choose keep, promote or delete for their files.",
+            Words::new(key!("family.page.manage.choose_files")),
         );
     };
     match state
@@ -244,8 +283,9 @@ pub async fn remove_member(
         )
         .await
     {
-        Ok(()) => no_content(),
-        Err(e) => family_error(&e),
+        Ok(Removal::Done) => no_content(),
+        Ok(Removal::Working) => still_working(),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -266,7 +306,7 @@ pub async fn invite_member(State(state): State<AppState>, web: Web, Path(name): 
             &web.link_bases(&state, &name),
             invite_days(&state),
         )),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -287,7 +327,7 @@ pub async fn reset_member(State(state): State<AppState>, web: Web, Path(name): P
             &web.link_bases(&state, &name),
             invite_days(&state),
         )),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -299,7 +339,7 @@ pub async fn repair_member(State(state): State<AppState>, web: Web, Path(name): 
     };
     match state.family.repair(&state, &signed.actor, &name).await {
         Ok(()) => no_content(),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -328,18 +368,18 @@ pub async fn requests(State(state): State<AppState>, web: Web, RawQuery(query): 
         Some(text) => match request_state(text) {
             Some(found) => Some(found),
             None => {
-                return refusal(
+                return web.refuse(
                     StatusCode::BAD_REQUEST,
-                    "Use Pending, Approved, Declined, Cancelled, Done or Failed.",
+                    Words::new(key!("family.page.manage.request_states")),
                 );
             }
         },
     };
     let list: Vec<Value> = FamilyService::requests(&state, None, filter)
         .iter()
-        .map(|r| FamilyService::request_json(&state, r))
+        .map(|r| FamilyService::request_json(&state, r, web.lang))
         .collect();
-    ok(&Value::Array(list))
+    web.ok(&Value::Array(list))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -353,7 +393,7 @@ async fn decide(state: AppState, web: Web, id: String, body: Bytes, approve: boo
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: NoteBody = match body_as(&body) {
+    let request: NoteBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
@@ -365,8 +405,8 @@ async fn decide(state: AppState, web: Web, id: String, body: Bytes, approve: boo
         .decide(&id, approve, signed.user(), note.trim())
         .await
     {
-        Ok(decided) => ok(&FamilyService::request_json(&state, &decided)),
-        Err(e) => family_error(&e),
+        Ok(decided) => web.ok(&FamilyService::request_json(&state, &decided, web.lang)),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -410,7 +450,7 @@ pub async fn forget_device(State(state): State<AppState>, web: Web, Path(id): Pa
     };
     match state.family.forget_device(&state, &signed.actor, &id, true) {
         Ok(()) => no_content(),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -440,12 +480,15 @@ pub async fn create_playlist(State(state): State<AppState>, web: Web, body: Byte
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: PlaylistBody = match body_as(&body) {
+    let request: PlaylistBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let Some(name) = request.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
-        return refusal(StatusCode::BAD_REQUEST, "Give the playlist a name.");
+        return web.refuse(
+            StatusCode::BAD_REQUEST,
+            Words::new(key!("family.playlists.give_name")),
+        );
     };
     match state
         .family
@@ -464,12 +507,12 @@ pub async fn create_playlist(State(state): State<AppState>, web: Web, body: Byte
                     .await
                 {
                     Ok(playlist) => ok(&json!(playlist)),
-                    Err(e) => family_error(&e),
+                    Err(e) => web.failure(&e),
                 }
             }
             _ => ok(&json!(playlist)),
         },
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -482,7 +525,10 @@ pub async fn playlist_people(State(state): State<AppState>, web: Web) -> Respons
     };
     let caller = crate::services::family::hooks::caller_for(&state.family_store, signed.user());
     if !crate::services::family::family_playlists::may_view(&caller) {
-        return refusal(StatusCode::FORBIDDEN, "Only the family sees family playlists.");
+        return web.refuse(
+            StatusCode::FORBIDDEN,
+            Words::new(key!("family.playlists.family_only")),
+        );
     }
     let owner = state.family_store.owner();
     let mut people: Vec<Value> = Vec::new();
@@ -508,13 +554,16 @@ pub async fn change_playlist(
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: PlaylistBody = match body_as(&body) {
+    let request: PlaylistBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let name = request.name.as_deref().map(str::trim);
     if name.is_some_and(str::is_empty) {
-        return refusal(StatusCode::BAD_REQUEST, "Give the playlist a name.");
+        return web.refuse(
+            StatusCode::BAD_REQUEST,
+            Words::new(key!("family.playlists.give_name")),
+        );
     }
     match state
         .family
@@ -530,7 +579,7 @@ pub async fn change_playlist(
         .await
     {
         Ok(playlist) => ok(&json!(playlist)),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -548,7 +597,7 @@ pub async fn delete_playlist(State(state): State<AppState>, web: Web, Path(id): 
         .await
     {
         Ok(()) => no_content(),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -578,20 +627,29 @@ pub async fn enable(State(state): State<AppState>, web: Web, body: Bytes) -> Res
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: EnableBody = match body_as(&body) {
+    let request: EnableBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let Some(on) = request.enabled else {
-        return refusal(StatusCode::BAD_REQUEST, "Say enabled true or false.");
+        return web.refuse(
+            StatusCode::BAD_REQUEST,
+            Words::new(key!("family.page.admin.say_enabled")),
+        );
     };
     match state
         .family
-        .enable(&state, signed.user(), on, request.members_path.as_deref())
+        .enable(
+            &state,
+            signed.user(),
+            on,
+            request.members_path.as_deref(),
+            web.lang,
+        )
         .await
     {
-        Ok(report) => ok(&json!(report)),
-        Err(e) => family_error(&e),
+        Ok(report) => web.ok(&json!(report)),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -604,7 +662,7 @@ pub async fn libraries(State(state): State<AppState>, web: Web) -> Response {
     let _ = state.family.sync_libraries(&state).await;
     match state.family.libraries_json(&state).await {
         Ok(list) => ok(&list),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -628,11 +686,11 @@ pub async fn mark_unrated(State(state): State<AppState>, web: Web) -> Response {
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    if let Err(res) = require_on(&state) {
+    if let Err(res) = require_on(&state, web.lang) {
         return res;
     }
     match state.family.hooks(&state).unrated.mark_now(signed.user()).await {
-        Ok(message) => ok(&json!({ "message": message })),
-        Err(e) => family_error(&e),
+        Ok(words) => web.ok(&json!({ "message": words.render(web.lang) })),
+        Err(e) => web.failure(&e),
     }
 }

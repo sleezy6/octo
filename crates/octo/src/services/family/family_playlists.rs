@@ -15,6 +15,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::family::abilities::Role;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use parking_lot::RwLock;
 
 use super::caller::FamilyCaller;
@@ -70,8 +73,8 @@ impl PlaylistAddHook {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaylistError {
     NotFound,
-    /// The caller may not make this change; the message says why.
-    NotAllowed(&'static str),
+    /// The caller may not make this change; the kind says why.
+    NotAllowed(Barred),
     /// A name that is blank.
     BlankName,
     /// The playlist changed while its songs were read.
@@ -80,26 +83,49 @@ pub enum PlaylistError {
     Refused(FamilyAddRefusal),
 }
 
-impl PlaylistError {
-    pub fn message(self) -> &'static str {
-        match self {
-            PlaylistError::NotFound => "Playlist not found",
-            PlaylistError::NotAllowed(message) => message,
-            PlaylistError::BlankName => "A playlist needs a name.",
-            PlaylistError::Changed => {
-                "This family playlist changed while Octo read it, so nothing was taken out. Try again."
-            }
-            PlaylistError::Refused(refused) => refused.message(),
-        }
+/// What the caller may not do to a family playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Barred {
+    /// Add or remove songs, or make a playlist.
+    Edit,
+    /// Rename it or change its comment.
+    Rename,
+    Delete,
+    /// Turn on approval of additions.
+    Approve,
+    /// Choose who it is shared with.
+    Share,
+}
+
+impl Barred {
+    pub fn words(self) -> Words {
+        Words::new(match self {
+            Barred::Edit => key!("family.playlists.cannot_edit"),
+            Barred::Rename => key!("family.playlists.cannot_rename"),
+            Barred::Delete => key!("family.playlists.cannot_delete"),
+            Barred::Approve => key!("family.playlists.cannot_approve"),
+            Barred::Share => key!("family.playlists.cannot_share"),
+        })
     }
 }
 
-const CANNOT_EDIT: &str = "This account cannot change family playlists.";
-const CANNOT_RENAME: &str = "Only the person who made this playlist or a family manager can change it.";
-const CANNOT_DELETE: &str = "Only a family manager can delete a family playlist.";
-const CANNOT_APPROVE: &str = "Only people who manage the family can ask for approval of additions.";
-pub const CANNOT_SHARE: &str =
-    "Only the person who made this playlist or a family manager can choose who it is shared with.";
+impl PlaylistError {
+    /// What the person reads, rendered in their language by whoever answers.
+    pub fn words(self) -> Words {
+        match self {
+            PlaylistError::NotFound => Words::new(key!("family.playlists.not_found")),
+            PlaylistError::NotAllowed(barred) => barred.words(),
+            PlaylistError::BlankName => Words::new(key!("family.playlists.needs_name")),
+            PlaylistError::Changed => Words::new(key!("family.playlists.changed")),
+            PlaylistError::Refused(refused) => refused.words(),
+        }
+    }
+
+    /// The words in English, for answers that are not translated yet.
+    pub fn message(self) -> String {
+        self.words().render(Lang::En)
+    }
+}
 
 /// Whether the caller sees family playlists: the owner and members.
 pub fn may_view(caller: &FamilyCaller) -> bool {
@@ -236,7 +262,7 @@ pub fn set_shared_with(
 ) -> Result<FamilyPlaylist, PlaylistError> {
     let playlist = find(store, caller, id).ok_or(PlaylistError::NotFound)?;
     if !may_share(caller, &playlist) {
-        return Err(PlaylistError::NotAllowed(CANNOT_SHARE));
+        return Err(PlaylistError::NotAllowed(Barred::Share));
     }
     let mut kept: Vec<String> = Vec::new();
     for person in people.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
@@ -257,10 +283,10 @@ pub fn create(
     now: DateTime<Utc>,
 ) -> Result<FamilyPlaylist, PlaylistError> {
     if !may_edit(caller) {
-        return Err(PlaylistError::NotAllowed(CANNOT_EDIT));
+        return Err(PlaylistError::NotAllowed(Barred::Edit));
     }
     if approve_additions && !may_set_approval(caller) {
-        return Err(PlaylistError::NotAllowed(CANNOT_APPROVE));
+        return Err(PlaylistError::NotAllowed(Barred::Approve));
     }
     if name.trim().is_empty() {
         return Err(PlaylistError::BlankName);
@@ -281,7 +307,7 @@ pub fn rename(
 ) -> Result<FamilyPlaylist, PlaylistError> {
     let playlist = find(store, caller, id).ok_or(PlaylistError::NotFound)?;
     if !may_rename(caller, &playlist) {
-        return Err(PlaylistError::NotAllowed(CANNOT_RENAME));
+        return Err(PlaylistError::NotAllowed(Barred::Rename));
     }
     if name.trim().is_empty() {
         return Err(PlaylistError::BlankName);
@@ -299,7 +325,7 @@ pub fn set_approve(
 ) -> Result<FamilyPlaylist, PlaylistError> {
     find(store, caller, id).ok_or(PlaylistError::NotFound)?;
     if !may_set_approval(caller) {
-        return Err(PlaylistError::NotAllowed(CANNOT_APPROVE));
+        return Err(PlaylistError::NotAllowed(Barred::Approve));
     }
     store.set_approve(id, approve_additions);
     store.get(id).ok_or(PlaylistError::NotFound)
@@ -309,7 +335,7 @@ pub fn set_approve(
 pub fn delete(store: &FamilyPlaylistStore, caller: &FamilyCaller, id: &str) -> Result<(), PlaylistError> {
     find(store, caller, id).ok_or(PlaylistError::NotFound)?;
     if !may_delete(caller) {
-        return Err(PlaylistError::NotAllowed(CANNOT_DELETE));
+        return Err(PlaylistError::NotAllowed(Barred::Delete));
     }
     if store.delete(id) {
         Ok(())
@@ -341,7 +367,7 @@ pub fn add(
 ) -> Result<usize, PlaylistError> {
     let playlist = find(store, caller, id).ok_or(PlaylistError::NotFound)?;
     if !may_edit(caller) {
-        return Err(PlaylistError::NotAllowed(CANNOT_EDIT));
+        return Err(PlaylistError::NotAllowed(Barred::Edit));
     }
     let pending = playlist.approve_additions && !is_approver(caller);
     let entries: Vec<FamilyPlaylistEntry> = songs
@@ -388,7 +414,7 @@ pub fn remove_shown(
 ) -> Result<usize, PlaylistError> {
     let playlist = find(store, caller, id).ok_or(PlaylistError::NotFound)?;
     if !may_edit(caller) {
-        return Err(PlaylistError::NotAllowed(CANNOT_EDIT));
+        return Err(PlaylistError::NotAllowed(Barred::Edit));
     }
     let shown = shown_entries(&playlist, caller);
     let stored: Vec<usize> = shown_indexes
@@ -442,7 +468,7 @@ pub fn remove_stored(
 ) -> Result<usize, PlaylistError> {
     let playlist = find(store, caller, id).ok_or(PlaylistError::NotFound)?;
     if !may_edit(caller) {
-        return Err(PlaylistError::NotAllowed(CANNOT_EDIT));
+        return Err(PlaylistError::NotAllowed(Barred::Edit));
     }
     let mut places: Vec<usize> = stored
         .iter()
@@ -517,7 +543,7 @@ mod tests {
         // Sam may not choose; Alex, who made it, may. Alex is left off their own list.
         assert_eq!(
             set_shared_with(&store, &sam, &list.id, &["sam".into()]),
-            Err(PlaylistError::NotAllowed(CANNOT_SHARE))
+            Err(PlaylistError::NotAllowed(Barred::Share))
         );
         let shared = set_shared_with(
             &store,
@@ -654,11 +680,11 @@ mod tests {
                 vec![outside("x")],
                 now()
             ),
-            Err(PlaylistError::NotAllowed(CANNOT_EDIT))
+            Err(PlaylistError::NotAllowed(Barred::Edit))
         );
         assert_eq!(
             create(&store, &kid, "Mine", false, now()),
-            Err(PlaylistError::NotAllowed(CANNOT_EDIT))
+            Err(PlaylistError::NotAllowed(Barred::Edit))
         );
         assert!(visible_count(&list, &kid) == 0);
         let guest = FamilyCaller::unmanaged("guest", false);
@@ -679,7 +705,7 @@ mod tests {
         assert_eq!(list.created_by, "alex");
         assert_eq!(
             rename(&store, &sam, &list.id, "Mine"),
-            Err(PlaylistError::NotAllowed(CANNOT_RENAME))
+            Err(PlaylistError::NotAllowed(Barred::Rename))
         );
         assert_eq!(
             rename(&store, &alex, &list.id, " ").map(|p| p.name),
@@ -695,7 +721,7 @@ mod tests {
         );
         assert_eq!(
             delete(&store, &alex, &list.id),
-            Err(PlaylistError::NotAllowed(CANNOT_DELETE))
+            Err(PlaylistError::NotAllowed(Barred::Delete))
         );
         assert_eq!(delete(&store, &owner(), &list.id), Ok(()));
         assert_eq!(delete(&store, &owner(), &list.id), Err(PlaylistError::NotFound));
@@ -750,7 +776,7 @@ mod tests {
         let current = store.get(&list.id).expect("there").entries;
         assert_eq!(
             remove_stored(&store, &kid, &list.id, &current, &[0]),
-            Err(PlaylistError::NotAllowed(CANNOT_EDIT))
+            Err(PlaylistError::NotAllowed(Barred::Edit))
         );
         assert_eq!(
             remove_stored(&store, &alex, &list.id, &current, &[2, 2, 9]),

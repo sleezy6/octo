@@ -21,6 +21,7 @@
 //! changed file is read before the songs read again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -34,6 +35,7 @@ use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use serde::Serialize;
+#[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -42,10 +44,10 @@ use super::sonic_client::{ISonicClient, SonicAnswer, SonicParts};
 use super::sonic_store::{SonicFailure, SonicSong, SonicStore};
 use super::transition_store::{FIRST_REVISION, RevisionProgress, TransitionEntry, TransitionStore};
 use crate::services::common::{AcquisitionTracker, DownloadArrivals, IAcquisitionActivity};
-use crate::services::library::navidrome_song_path_resolver::{Candidate, PathSource};
+use crate::services::gate::library_read::open_tags;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
-use crate::services::library::{NavidromePlaylistApi, NavidromeSongPathResolver};
 
 /// A local file of a library song, as the analysis stamps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +82,7 @@ pub trait ISonicLibrary: Send + Sync {
     async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)>;
     async fn arrived(&self, id: &str) -> Option<LibrarySongRow>;
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile>;
+    fn allows_outside_profiles(&self) -> bool;
 }
 
 /// A song's published tempo by its ISRCs. A trait so the worker can be tested without a
@@ -93,7 +96,7 @@ pub trait IPublishedTempo: Send + Sync {
 
 /// The tempo in a file's BPM tag and its ISRC, read from the file itself.
 pub fn file_tempo_tags(path: &str) -> (Option<i32>, Vec<String>) {
-    match octo_media::tags::TagFile::open(path) {
+    match open_tags(path) {
         Ok(mut file) => (
             i32::try_from(file.bpm()).ok().filter(|&bpm| bpm > 0),
             file.isrc().into_iter().collect(),
@@ -104,13 +107,22 @@ pub fn file_tempo_tags(path: &str) -> (Option<i32>, Vec<String>) {
 
 /// The library as Navidrome lists it, with each file checked where Octo can read it.
 pub struct NavidromeSonicLibrary {
-    api: Arc<NavidromePlaylistApi>,
-    resolver: Arc<NavidromeSongPathResolver>,
+    api: Arc<dyn LibraryApi>,
+    resolver: Arc<dyn LibraryApi>,
+    analysis_root: Option<PathBuf>,
 }
 
 impl NavidromeSonicLibrary {
-    pub fn new(api: Arc<NavidromePlaylistApi>, resolver: Arc<NavidromeSongPathResolver>) -> Self {
-        NavidromeSonicLibrary { api, resolver }
+    pub fn new(
+        api: Arc<dyn LibraryApi>,
+        resolver: Arc<dyn LibraryApi>,
+        analysis_root: Option<PathBuf>,
+    ) -> Self {
+        NavidromeSonicLibrary {
+            api,
+            resolver,
+            analysis_root,
+        }
     }
 }
 
@@ -121,8 +133,11 @@ impl ISonicLibrary for NavidromeSonicLibrary {
     }
 
     /// A song that just arrived, with the BPM tag and ISRC from its file, which the resolver
-    /// does not carry.
+    /// does not carry. Skipped in split-root mode so staging files are never probed.
     async fn arrived(&self, id: &str) -> Option<LibrarySongRow> {
+        if self.analysis_root.is_some() {
+            return None;
+        }
         let file = self.resolver.resolve(id).await?;
         let path = file.absolute_path.clone();
         let (bpm, isrcs) = tokio::task::spawn_blocking(move || file_tempo_tags(&path))
@@ -145,27 +160,17 @@ impl ISonicLibrary for NavidromeSonicLibrary {
         })
     }
 
+    fn allows_outside_profiles(&self) -> bool {
+        self.analysis_root.is_none()
+    }
+
     /// The verified local file of a song from Navidrome's song list; None when Octo cannot read
     /// it here (Sounds alike sends only files it can name to octo-sonic).
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile> {
-        let candidate = Candidate {
-            id: row.id.clone(),
-            raw_path: Some(row.path.clone()),
-            library_path: row.library_path.clone(),
-            size: row.size,
-            title: row.title.clone(),
-            artist: row.artist.clone(),
-            album: row.album.clone().unwrap_or_default(),
-            suffix: row.suffix.clone(),
-            duration: row.duration,
-            source: PathSource::NativeApi,
-            missing: false,
-            album_artist: row.album_artist.clone(),
-            library_id: row.library_id,
-        };
-        let resolved = self
-            .resolver
-            .verify(&candidate, &self.resolver.music_root(), true)?;
+        let resolved = match &self.analysis_root {
+            Some(root) => self.resolver.verify_row_at_root(row, root),
+            None => self.resolver.verify_row(row),
+        }?;
         SonicFile::stat(&resolved.absolute_path)
     }
 }
@@ -311,6 +316,7 @@ pub struct SonicAnalysisWorker {
     published: OnceLock<Arc<dyn IPublishedTempo>>,
     /// Fired once when profiles are read again after a pause or after octo-sonic was off; a
     /// signal nobody waits for is kept for the next wait.
+    #[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
     resumed: Arc<Notify>,
     /// What tests count and hold of the looks for outside songs whose file is gone.
     #[cfg(test)]
@@ -345,6 +351,11 @@ impl SonicAnalysisWorker {
             reads_sound: AtomicBool::new(true),
             revision: AtomicI32::new(0),
             published: OnceLock::new(),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's own round or resume signal"
+            )]
             resumed: Arc::new(Notify::new()),
             status: Mutex::new((
                 "Waiting".to_string(),
@@ -383,6 +394,7 @@ impl SonicAnalysisWorker {
 
     /// Fired when profiles are read again: unpaused from the dashboard, or octo-sonic back from
     /// off while not paused.
+    #[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
     pub fn resumed(&self) -> Arc<Notify> {
         Arc::clone(&self.resumed)
     }
@@ -398,6 +410,9 @@ impl SonicAnalysisWorker {
     /// the newest file. Once [`OUTSIDE_PRUNE_AT`] wait, or twice what the last look left, the
     /// ones whose file is gone are looked for on the blocking pool.
     pub fn arrived_outside(&self, key: &str, path: &str) {
+        if !self.library.allows_outside_profiles() {
+            return;
+        }
         let waiting = {
             let mut line = self.outside.lock();
             match line.waiting.iter().position(|(k, _)| k == key) {
@@ -436,6 +451,10 @@ impl SonicAnalysisWorker {
             #[cfg(test)]
             {
                 if let Some(hold) = hold {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "test harness hold points; the test body holds no gate guard at these waits"
+                    )]
                     hold.notified().await;
                 }
             }
@@ -482,18 +501,29 @@ impl SonicAnalysisWorker {
 
     /// Told once at the end of each look for gone outside files.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     fn outside_looked(&self) -> Arc<Notify> {
         Arc::clone(&self.outside_look.done)
     }
 
     /// Holds every later look before its file checks until `hold` is told.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     fn hold_outside_looks(&self, hold: Arc<Notify>) {
         *self.outside_look.hold.lock() = Some(hold);
     }
 
-    /// Hears every song from outside the library that lands in the music folder.
+    /// Hears new downloads when Octo and Sonic share a music root.
     pub fn listen_to(self: &Arc<Self>, arrivals: &DownloadArrivals) {
+        if !self.library.allows_outside_profiles() {
+            return;
+        }
         let weak: Weak<SonicAnalysisWorker> = Arc::downgrade(self);
         arrivals.subscribe(Arc::new(move |key, path| {
             if let Some(worker) = weak.upgrade() {
@@ -619,10 +649,15 @@ impl SonicAnalysisWorker {
                 return Duration::ZERO;
             }
             // Songs from outside the library reach the worker as their files land; those with a
-            // profile of a lower revision are listed here, once a pass.
-            let outside = revision
-                .map(|r| self.transitions.outside_below(r))
-                .unwrap_or_default();
+            // profile of a lower revision are listed here, once a pass, when outside profiles are
+            // allowed (shared root).
+            let outside = if self.library.allows_outside_profiles() {
+                revision
+                    .map(|r| self.transitions.outside_below(r))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut pass = self.pass.lock();
             pass.rows = Some(rows);
             pass.complete = true;
@@ -902,7 +937,7 @@ impl SonicAnalysisWorker {
                 return Some(found);
             }
         }
-        if let Some(transition) = transition {
+        if let Some(transition) = transition.filter(|_| self.library.allows_outside_profiles()) {
             loop {
                 let Some((key, path)) = self.outside.lock().waiting.pop_front() else {
                     break;
@@ -943,7 +978,7 @@ impl SonicAnalysisWorker {
             }
             again_from
         };
-        if let Some(transition) = transition {
+        if let Some(transition) = transition.filter(|_| self.library.allows_outside_profiles()) {
             loop {
                 let Some((key, path)) = self.pass.lock().outside.pop_front() else {
                     break;
@@ -1412,6 +1447,10 @@ impl Default for OutsideLine {
 /// What tests count and hold of the looks for outside songs whose file is gone.
 #[cfg(test)]
 #[derive(Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 struct OutsideLook {
     passes: std::sync::atomic::AtomicUsize,
     done: Arc<Notify>,

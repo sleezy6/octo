@@ -23,7 +23,12 @@ use octo_core::common::Clock;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[allow(
+    clippy::disallowed_types,
+    reason = "internal ffmpeg build and seek permit notifications, never under a gated lock"
+)]
 use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::convert_rules::{
@@ -31,6 +36,8 @@ use super::convert_rules::{
 };
 use super::preview_copies::CopyFeed;
 use super::store::free_bytes;
+use crate::services::gate::file_lock::{FileKey, file_locks, streams};
+use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 
 /// The folder of converted copies, inside the copies' own folder.
 pub const FOLDER: &str = "converted";
@@ -84,6 +91,10 @@ impl Runner for FfmpegRunner {
                 text
             })
         });
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "internal ffmpeg child kill signal, never under a gated lock"
+        )]
         let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
         let killed = async move {
             if kill_rx.await.is_err() {
@@ -138,6 +149,25 @@ pub struct Timings {
     pub recent_use: Duration,
     /// A copy unused for this long is swept.
     pub unused_for: chrono::Duration,
+    /// Whether the store sweeps itself after every build, so it is never over its cap for longer
+    /// than a build takes.
+    pub sweep_each_build: bool,
+}
+
+impl Timings {
+    /// The times of the library's store. Nothing is kept for having been used lately: a copy that
+    /// went is made again byte for byte, and a whole album list read for offline must not fill
+    /// the disk.
+    pub fn for_library() -> Self {
+        Timings {
+            first_output: Duration::from_secs(3),
+            others: Duration::from_secs(10),
+            recent_use: Duration::ZERO,
+            unused_for: chrono::Duration::days(7),
+            sweep_each_build: true,
+            ..Timings::default()
+        }
+    }
 }
 
 impl Default for Timings {
@@ -150,6 +180,7 @@ impl Default for Timings {
             seek_input: Duration::from_secs(12),
             recent_use: Duration::from_secs(3600),
             unused_for: chrono::Duration::hours(24),
+            sweep_each_build: false,
         }
     }
 }
@@ -159,10 +190,27 @@ fn on_clock(wait: Duration) -> chrono::Duration {
     chrono::Duration::from_std(wait).unwrap_or(chrono::Duration::MAX)
 }
 
+/// Whether a finished build at this path is worth keeping.
+pub type KeepCheck = Box<dyn FnOnce(PathBuf) -> BoxFuture<'static, bool> + Send>;
+
 /// What a build reads: a file, or a copy of a video (still filling, or complete).
 pub enum BuildInput {
     File(PathBuf),
     Copy(CopyFeed),
+    /// A song of the library, made by ffmpeg with `args`. A damaged frame in it never stops the
+    /// build; `keep` decides once ffmpeg is done whether the result is the whole song. One that is
+    /// not still reaches everyone reading it, and is then let go.
+    Library {
+        path: PathBuf,
+        args: Vec<String>,
+        keep: KeepCheck,
+    },
+}
+
+/// What a build made: its length, and whether the store kept it.
+struct Made {
+    bytes: u64,
+    kept: bool,
 }
 
 /// How far a build has got: the bytes written, and how it ended (its length, or why not).
@@ -175,6 +223,10 @@ pub struct BuildState {
 #[derive(Default)]
 struct StoreState {
     /// The running builds, each watched by the requests that wait on it.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+    )]
     claims: HashMap<String, watch::Receiver<BuildState>>,
     /// The file each running build writes.
     parts: HashMap<String, PathBuf>,
@@ -240,6 +292,7 @@ impl Drop for PermitWait<'_> {
 /// The converted copies, in a folder of their own.
 pub struct ConvertedCopies {
     folder: PathBuf,
+    _unrooted: UnrootedGuard<'static>,
     clock: Clock,
     /// No build starts while the disk has less free than this.
     min_free: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -248,10 +301,18 @@ pub struct ConvertedCopies {
     timings: Timings,
     state: Mutex<StoreState>,
     permits: Mutex<Permits>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "internal ffmpeg build permit notification, never under a gated lock"
+    )]
     permit_freed: Notify,
     /// Time seeks that re-encode, which run at the pace their listener reads, have their own
     /// permits, as many as the builds', so a seek never keeps a build from starting.
     seek_permits: Mutex<Permits>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "internal seek permit notification, never under a gated lock"
+    )]
     seek_freed: Notify,
     /// Numbers each build's part file, so two builds never share one.
     counter: AtomicU64,
@@ -343,6 +404,11 @@ fn failed_in(state: &mut StoreState, key: &str, now: DateTime<Utc>, memory: Dura
 }
 
 /// A receiver that has already ended.
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+)]
 fn ended(state: BuildState) -> watch::Receiver<BuildState> {
     let (tx, rx) = watch::channel(state);
     drop(tx);
@@ -377,6 +443,36 @@ impl ConvertedCopies {
         copies
     }
 
+    /// The library's store in `folder`: the same cap and permits, and [`Timings::for_library`].
+    pub fn for_library(
+        folder: PathBuf,
+        clock: Clock,
+        min_free: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        Self::with(
+            folder,
+            clock,
+            min_free,
+            Arc::new(FfmpegRunner),
+            (cores / 2).max(1),
+            CAP_BYTES,
+            Timings::for_library(),
+        )
+    }
+
+    /// Whether a build started now would wait for another to end.
+    pub fn busy(&self) -> bool {
+        let permits = self.permits.lock();
+        permits.free == 0 || permits.waiting > 0
+    }
+
+    /// Whether a build still runs.
+    #[cfg(test)]
+    pub(crate) fn busy_or_building(&self) -> bool {
+        self.busy() || !self.state.lock().claims.is_empty()
+    }
+
     /// Whether the encoders this ffmpeg has are known yet.
     #[cfg(test)]
     pub(crate) fn encoders_known(&self) -> bool {
@@ -393,8 +489,16 @@ impl ConvertedCopies {
         cap: u64,
         timings: Timings,
     ) -> Arc<Self> {
+        let unrooted = UNROOTED.allow(&folder);
+        #[allow(
+            clippy::disallowed_types,
+            clippy::disallowed_methods,
+            reason = "internal ffmpeg build and seek permit notifications, never under a gated lock"
+        )]
+        let (permit_freed, seek_freed) = (Notify::new(), Notify::new());
         let copies = ConvertedCopies {
             folder,
+            _unrooted: unrooted,
             clock,
             min_free: Box::new(min_free),
             runner,
@@ -406,13 +510,13 @@ impl ConvertedCopies {
                 plays_waiting: 0,
                 waiting: 0,
             }),
-            permit_freed: Notify::new(),
+            permit_freed,
             seek_permits: Mutex::new(Permits {
                 free: permits.max(1),
                 plays_waiting: 0,
                 waiting: 0,
             }),
-            seek_freed: Notify::new(),
+            seek_freed,
             counter: AtomicU64::new(0),
         };
         copies.load();
@@ -422,7 +526,7 @@ impl ConvertedCopies {
     /// Clears what a stopped run left (part files, names no copy has) and notes when each copy
     /// was last changed, as its last use.
     fn load(&self) {
-        let _ = std::fs::create_dir_all(&self.folder);
+        let _ = gated_fs::unrooted_create_dir_all(&self.folder);
         let now = self.clock.now();
         let Ok(dir) = std::fs::read_dir(&self.folder) else {
             return;
@@ -441,7 +545,7 @@ impl ConvertedCopies {
                     used.insert(key, changed.min(now));
                 }
                 _ => {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = gated_fs::unrooted_remove_file(&path);
                 }
             }
         }
@@ -502,9 +606,7 @@ impl ConvertedCopies {
         }
         let now = self.clock.now();
         self.state.lock().used.insert(key.to_string(), now);
-        if let Ok(touch) = std::fs::File::options().append(true).open(&path) {
-            let _ = touch.set_modified(SystemTime::now());
-        }
+        let _ = gated_fs::unrooted_set_modified(&path, SystemTime::now());
         Some(path)
     }
 
@@ -526,9 +628,13 @@ impl ConvertedCopies {
             return Some((key, known));
         }
         let owned = path.to_path_buf();
-        let mut source = tokio::task::spawn_blocking(move || describe_file(&owned))
-            .await
-            .ok()?;
+        let lock_key = FileKey::of_path(path, &meta);
+        let mut source = tokio::task::spawn_blocking(move || {
+            let _header = file_locks().shared_blocking(lock_key);
+            describe_file(&owned)
+        })
+        .await
+        .ok()?;
         if source.kbps.is_none() && !matches!(source.codec, SourceCodec::Lossless | SourceCodec::Unknown) {
             source.kbps = probe_rate(path).await;
         }
@@ -573,13 +679,15 @@ impl ConvertedCopies {
         }
         let now = self.clock.now();
         self.state.lock().used.insert(key.to_string(), now);
-        if let Ok(touch) = std::fs::File::options().append(true).open(&path) {
-            let _ = touch.set_modified(SystemTime::now());
-        }
+        let _ = gated_fs::unrooted_set_modified(&path, SystemTime::now());
         Some((tokio::fs::File::from_std(file), len))
     }
 
     /// The key's running build, to wait on, when one runs.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+    )]
     pub fn building(&self, key: &str) -> Option<watch::Receiver<BuildState>> {
         self.state.lock().claims.get(key).cloned()
     }
@@ -588,6 +696,11 @@ impl ConvertedCopies {
     /// build (owned by its own task), a key remembered as failed included: whether a failed
     /// key is built again is the caller's call (`failed`). `first_byte_play` builds take a free
     /// permit ahead of the others.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+    )]
     pub fn join_or_start(
         self: &Arc<Self>,
         key: &str,
@@ -625,6 +738,10 @@ impl ConvertedCopies {
     }
 
     /// One more build of a key whose build failed: its failure is forgotten first.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+    )]
     pub fn retry(
         self: &Arc<Self>,
         key: &str,
@@ -644,31 +761,75 @@ impl ConvertedCopies {
         play: bool,
         tx: watch::Sender<BuildState>,
     ) {
+        struct BuildGuard {
+            copies: Arc<ConvertedCopies>,
+            key: String,
+            tx: watch::Sender<BuildState>,
+            finished: bool,
+        }
+        impl Drop for BuildGuard {
+            fn drop(&mut self) {
+                if self.finished {
+                    return;
+                }
+                let part = {
+                    let now = self.copies.clock.now();
+                    let mut state = self.copies.state.lock();
+                    state.claims.remove(&self.key);
+                    let part = state.parts.remove(&self.key);
+                    state.failures.insert(self.key.clone(), now);
+                    part
+                };
+                if let Some(part) = part {
+                    let _ = gated_fs::unrooted_remove_file(&part);
+                }
+                warn!("Converted copy of {} stopped unexpectedly", self.key);
+                self.tx.send_modify(|state| {
+                    if state.ended.is_none() {
+                        state.ended = Some(Err("the build stopped unexpectedly".to_string()));
+                    }
+                });
+            }
+        }
+        let mut guard = BuildGuard {
+            copies: Arc::clone(&self),
+            key: key.clone(),
+            tx,
+            finished: false,
+        };
         let began = std::time::Instant::now();
-        let outcome = self.run(&key, input, &plan, play, &tx).await;
+        let outcome = self.run(&key, input, &plan, play, &guard.tx).await;
         {
             let now = self.clock.now();
             let mut state = self.state.lock();
             state.claims.remove(&key);
             state.parts.remove(&key);
             match &outcome {
-                Ok(_) => {
+                Ok(made) if made.kept => {
                     state.used.insert(key.clone(), now);
                     state.failures.remove(&key);
                 }
-                Err(_) => {
+                _ => {
                     state.failures.insert(key.clone(), now);
                 }
             }
         }
         match &outcome {
-            Ok(bytes) => info!(
-                "Converted copy of {key} ready ({bytes} bytes, {} ms)",
+            Ok(made) if made.kept => info!(
+                "Converted copy of {key} ready ({} bytes, {} ms)",
+                made.bytes,
                 began.elapsed().as_millis()
             ),
+            Ok(_) => info!("Converted copy of {key} played but not kept: it is not the whole song"),
             Err(why) => warn!("Converted copy of {key} given up: {why}"),
         }
-        tx.send_modify(|state| state.ended = Some(outcome));
+        guard
+            .tx
+            .send_modify(|state| state.ended = Some(outcome.map(|made| made.bytes)));
+        guard.finished = true;
+        if self.timings.sweep_each_build {
+            let _ = tokio::task::spawn_blocking(move || self.sweep()).await;
+        }
     }
 
     /// Waits for a permit: builds for a play from the first byte go before the others.
@@ -681,6 +842,10 @@ impl ConvertedCopies {
             }
         }
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "internal ffmpeg build permit notification, never under a gated lock"
+            )]
             let freed = self.permit_freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
@@ -715,6 +880,10 @@ impl ConvertedCopies {
             taken: false,
         };
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "internal seek permit notification, never under a gated lock"
+            )]
             let freed = self.seek_freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
@@ -744,7 +913,7 @@ impl ConvertedCopies {
         plan: &Plan,
         play: bool,
         tx: &watch::Sender<BuildState>,
-    ) -> Result<u64, String> {
+    ) -> Result<Made, String> {
         let final_path = self.file_path(key).ok_or("not a converted copy's name")?;
         if free_bytes(&self.folder).is_some_and(|free| free < (self.min_free)()) {
             return Err("the disk is nearly full".to_string());
@@ -752,8 +921,18 @@ impl ConvertedCopies {
         // A copy still filling is read from its feed and needs no permit: its pace is the
         // download's. A complete copy (held by its feed for the build) and a file are read by
         // path, under a permit.
+        let mut read_from: Option<FileKey> = None;
+        let mut library: Option<(Vec<String>, KeepCheck)> = None;
         let (input_arg, feed, _kept) = match input {
-            BuildInput::File(path) => (path.to_string_lossy().into_owned(), None, None),
+            BuildInput::File(path) => {
+                read_from = file_key(&path).await;
+                (path.to_string_lossy().into_owned(), None, None)
+            }
+            BuildInput::Library { path, args, keep } => {
+                read_from = file_key(&path).await;
+                library = Some((args, keep));
+                (String::new(), None, None)
+            }
             BuildInput::Copy(feed) => match feed.complete_path.clone() {
                 Some(path) => (path.to_string_lossy().into_owned(), None, Some(feed)),
                 None => ("pipe:0".to_string(), Some(feed), None),
@@ -764,10 +943,21 @@ impl ConvertedCopies {
         } else {
             None
         };
-        let args = build_args(plan, &input_arg);
+        let (args, keep) = match library {
+            Some((args, keep)) => (args, Some(keep)),
+            None => (build_args(plan, &input_arg), None),
+        };
         if args.is_empty() {
             return Err("nothing to build".to_string());
         }
+        // A build from a file counts as a stream of it until the build ends, and ffmpeg opens the
+        // file by its path and reads it until it exits, so the shared side is held until this
+        // function returns: after ffmpeg was waited on, or after `give_up` killed it.
+        let _counted = read_from.map(|file| streams().begin(file));
+        let _header = match read_from {
+            Some(file) => Some(file_locks().shared(file).await),
+            None => None,
+        };
         let job = self
             .runner
             .spawn(args)
@@ -779,9 +969,22 @@ impl ConvertedCopies {
             done,
             kill,
         } = job;
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let feed_cancel = CancellationToken::new();
+        let _feed_cancel_guard = CancelOnDrop(feed_cancel.clone());
+        let kill_cancel = feed_cancel.clone();
+        let kill: Box<dyn FnOnce() + Send> = Box::new(move || {
+            kill_cancel.cancel();
+            kill();
+        });
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
         let part = self.folder.join(format!("{key}.{n}.part"));
-        let mut file = match tokio::fs::File::create(&part).await {
+        let mut file = match gated_fs::unrooted_create_file_async(&part).await {
             Ok(file) => file,
             Err(e) => return give_up(kill, &part, format!("the copy could not be made: {e}")).await,
         };
@@ -793,20 +996,32 @@ impl ConvertedCopies {
         let mut feeder = match (feed, stdin) {
             (Some(feed), Some(mut stdin)) => {
                 let (fed, waiting) = (Arc::clone(&fed), Arc::clone(&waiting));
+                let cancel = feed_cancel.clone();
                 let mut body = feed.body;
                 Some(tokio::spawn(async move {
                     loop {
                         waiting.store(true, Ordering::SeqCst);
-                        let next = body.next().await;
+                        let next = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                waiting.store(false, Ordering::SeqCst);
+                                return Err("the build stopped".to_string());
+                            }
+                            next = body.next() => next,
+                        };
                         waiting.store(false, Ordering::SeqCst);
                         match next {
                             None => break,
                             Some(Err(e)) => return Err(format!("the copy stopped: {e}")),
                             Some(Ok(chunk)) => {
-                                stdin
-                                    .write_all(&chunk)
-                                    .await
-                                    .map_err(|e| format!("ffmpeg stopped reading: {e}"))?;
+                                let wrote = tokio::select! {
+                                    biased;
+                                    () = cancel.cancelled() => {
+                                        return Err("the build stopped".to_string());
+                                    }
+                                    res = stdin.write_all(&chunk) => res,
+                                };
+                                wrote.map_err(|e| format!("ffmpeg stopped reading: {e}"))?;
                                 fed.fetch_add(chunk.len() as u64, Ordering::SeqCst);
                             }
                         }
@@ -902,33 +1117,45 @@ impl ConvertedCopies {
             return give_up(kill, &part, format!("the copy could not be kept: {e}")).await;
         }
         drop(file);
-        if let Err(e) = tokio::fs::rename(&part, &final_path).await {
+        if let Some(keep) = keep
+            && !keep(part.clone()).await
+        {
+            let _ = gated_fs::unrooted_remove_file_async(&part).await;
+            return Ok(Made {
+                bytes: written,
+                kept: false,
+            });
+        }
+        if let Err(e) = gated_fs::unrooted_rename_async(&part, &final_path).await {
             return give_up(kill, &part, format!("the copy could not be kept: {e}")).await;
         }
-        Ok(written)
+        Ok(Made {
+            bytes: written,
+            kept: true,
+        })
+    }
+
+    /// As [`growing`](Self::growing) with the build's file already open, so the answer reads to
+    /// its end even when the copy is not kept; None when there is no file to open.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+    )]
+    pub fn growing_opened(self: &Arc<Self>, key: &str, rx: watch::Receiver<BuildState>) -> Option<Body> {
+        let mut reader = Growing::new(self, key, rx);
+        reader.file = Some(reader.open()?);
+        Some(reader.into_body())
     }
 
     /// The growing copy's bytes for one answer, as the build writes them: from the part file
     /// while it builds, its own file once done. The body ends with an error when the build
     /// fails, so a client sees a cut transfer, never a clean end.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+    )]
     pub fn growing(self: &Arc<Self>, key: &str, rx: watch::Receiver<BuildState>) -> Body {
-        let reader = Growing {
-            copies: Arc::clone(self),
-            key: key.to_string(),
-            rx,
-            file: None,
-            pos: 0,
-            closed: false,
-        };
-        let body = futures::stream::unfold(Some(reader), |reader| async move {
-            let mut reader = reader?;
-            match reader.next().await {
-                Ok(Some(bytes)) => Some((Ok(bytes), Some(reader))),
-                Ok(None) => None,
-                Err(e) => Some((Err(e), None)),
-            }
-        });
-        Body::from_stream(body)
+        Growing::new(self, key, rx).into_body()
     }
 
     /// Removes the copies unused for a day, then the ones used longest ago while the folder
@@ -983,7 +1210,7 @@ impl ConvertedCopies {
             gone.push((key.clone(), path.clone()));
         }
         for (_, path) in &gone {
-            let _ = std::fs::remove_file(path);
+            let _ = gated_fs::unrooted_remove_file(path);
         }
         let mut state = self.state.lock();
         for (key, _) in &gone {
@@ -1012,10 +1239,15 @@ impl ConvertedCopies {
     }
 }
 
+async fn file_key(path: &Path) -> Option<FileKey> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    Some(FileKey::of_path(path, &meta))
+}
+
 /// Stops a build: ffmpeg is stopped and its part file goes.
-async fn give_up(kill: Box<dyn FnOnce() + Send>, part: &Path, why: String) -> Result<u64, String> {
+async fn give_up(kill: Box<dyn FnOnce() + Send>, part: &Path, why: String) -> Result<Made, String> {
     kill();
-    let _ = tokio::fs::remove_file(part).await;
+    let _ = gated_fs::unrooted_remove_file_async(part).await;
     Err(why)
 }
 
@@ -1028,7 +1260,10 @@ async fn read_chunk(stdout: &mut Box<dyn AsyncRead + Send + Unpin>) -> std::io::
 }
 
 /// A file's average bit rate in kbps by ffprobe, for a file whose headers lofty cannot read.
-async fn probe_rate(path: &Path) -> Option<u32> {
+/// ffprobe opens the file by its path, so the file's shared lock is held until it exits.
+pub(crate) async fn probe_rate(path: &Path) -> Option<u32> {
+    let lock_key = FileKey::of_path(path, &tokio::fs::metadata(path).await.ok()?);
+    let _header = file_locks().shared(lock_key).await;
     let output = tokio::process::Command::new("ffprobe")
         .args([
             "-v",
@@ -1071,6 +1306,10 @@ fn parse_encoders(text: &str) -> HashSet<Codec> {
 struct Growing {
     copies: Arc<ConvertedCopies>,
     key: String,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+    )]
     rx: watch::Receiver<BuildState>,
     file: Option<tokio::fs::File>,
     pos: u64,
@@ -1078,6 +1317,32 @@ struct Growing {
 }
 
 impl Growing {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+    )]
+    fn new(copies: &Arc<ConvertedCopies>, key: &str, rx: watch::Receiver<BuildState>) -> Self {
+        Growing {
+            copies: Arc::clone(copies),
+            key: key.to_string(),
+            rx,
+            file: None,
+            pos: 0,
+            closed: false,
+        }
+    }
+
+    fn into_body(self) -> Body {
+        Body::from_stream(futures::stream::unfold(Some(self), |reader| async move {
+            let mut reader = reader?;
+            match reader.next().await {
+                Ok(Some(bytes)) => Some((Ok(bytes), Some(reader))),
+                Ok(None) => None,
+                Err(e) => Some((Err(e), None)),
+            }
+        }))
+    }
+
     /// The build's file: its part while it builds, its own name once done.
     fn open(&self) -> Option<tokio::fs::File> {
         let part = self.copies.state.lock().parts.get(&self.key).cloned();
@@ -1118,7 +1383,12 @@ impl Growing {
             if self.closed {
                 return Err(std::io::Error::other("the converted copy's build stopped"));
             }
-            if self.rx.changed().await.is_err() {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unrooted ffmpeg build progress watch, never under a gated lock"
+            )]
+            let changed = self.rx.changed().await;
+            if changed.is_err() {
                 // The build is over: what it last said stands.
                 self.closed = true;
             }

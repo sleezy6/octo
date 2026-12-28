@@ -36,7 +36,7 @@ const LIBRARY_AUDIO: &str = "library-audio-bytes";
 
 struct Family {
     server: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     dir: tempfile::TempDir,
 }
@@ -90,6 +90,7 @@ fn d_sub() -> String {
 async fn family(enabled: bool, alex: Alex, configure: impl FnOnce(&mut AppSettings)) -> Family {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir_all(dir.path().join("members")).expect("members dir");
     let mut settings = AppSettings {
         subsonic: SubsonicSettings {
             url: Some(server.uri()),
@@ -147,7 +148,7 @@ async fn family(enabled: bool, alex: Alex, configure: impl FnOnce(&mut AppSettin
         });
     }
     navidrome(&server).await;
-    let app = build_with(state.clone(), crate::controllers::subsonic::routes());
+    let app = build_with((*state).clone(), crate::controllers::subsonic::routes());
     Family {
         server,
         state,
@@ -1936,7 +1937,13 @@ async fn imports_are_refused_when_the_import_ability_is_off() {
     }
     let r = import_file(&f, ALEX).await;
     assert_eq!(r.error_code(), Some(50), "{}", r.body);
-    assert!(f.state.imports.overview("alex").lists.is_empty());
+    assert!(
+        f.state
+            .imports
+            .overview("alex", octo_core::i18n::Lang::En)
+            .lists
+            .is_empty()
+    );
     // Reading the lists already there stays open.
     let lists = get(&f, &format!("/rest/getImports?{ALEX}"), HOME).await;
     assert_eq!(
@@ -1964,7 +1971,7 @@ async fn a_member_with_the_import_ability_imports_from_a_file_and_pasted_text() 
         answer["subsonic-response"]["importServices"]["services"]
             .as_array()
             .map(Vec::len),
-        Some(10),
+        Some(11),
         "{}",
         services.body
     );
@@ -1991,7 +1998,7 @@ async fn a_member_with_the_import_ability_imports_from_a_file_and_pasted_text() 
     let names: Vec<String> = f
         .state
         .imports
-        .overview("alex")
+        .overview("alex", octo_core::i18n::Lang::En)
         .lists
         .iter()
         .map(|l| l.name.clone())

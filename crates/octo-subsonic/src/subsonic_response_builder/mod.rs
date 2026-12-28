@@ -14,6 +14,7 @@ mod lyrics;
 mod places;
 mod reply;
 pub mod row_writer;
+pub mod song_fix;
 mod top_songs;
 mod transition_plan;
 mod transition_profile;
@@ -59,6 +60,10 @@ pub use library_actions::{
 pub use lyrics::{CueLineOut, CueWord, LYRICS_EXTENSION, LYRICS_EXTENSION_VERSION};
 pub use places::{PLACES_EXTENSION, PLACES_EXTENSION_VERSION};
 pub use reply::{ReplyKind, SubsonicReply};
+pub use song_fix::{
+    MetadataPathsWire, PutBackInfoWire, SONG_FIX_EXTENSION, SONG_FIX_EXTENSION_VERSION, SongFixOptionsWire,
+    SongFixSnapshotWire, with_song_fix_extension,
+};
 pub use top_songs::{
     ChartChoiceRow, ChartsHeader, POPULAR_COMMENT, RankedRow, TopSongRow, TopSongsHeader,
     chart_playlist_comment, json_as_xml, library_song_xml,
@@ -110,8 +115,10 @@ pub const OWN_EXTENSIONS: &[(&str, &[i32])] = &[
     ("songLyrics", &[1, 2]),
     // Listed after songLyrics.
     (TOP_SONGS_EXTENSION, &[1, 2, TOP_SONGS_EXTENSION_VERSION]),
-    (IMPORTS_EXTENSION, &[1, IMPORTS_EXTENSION_VERSION]),
+    (IMPORTS_EXTENSION, &[1, 2, IMPORTS_EXTENSION_VERSION]),
     (RADIO_SOURCES_EXTENSION, &[RADIO_SOURCES_EXTENSION_VERSION]),
+    (RADIO_DISCOVERY_EXTENSION, &[RADIO_DISCOVERY_EXTENSION_VERSION]),
+    (RADIO_FOLLOW_UP_EXTENSION, &[RADIO_FOLLOW_UP_EXTENSION_VERSION]),
     (LISTS_EXTENSION, &[1, LISTS_EXTENSION_VERSION]),
     (TRANSITIONS_EXTENSION, &[TRANSITIONS_EXTENSION_VERSION]),
     (STATIONS_EXTENSION, &[STATIONS_EXTENSION_VERSION]),
@@ -120,14 +127,30 @@ pub const OWN_EXTENSIONS: &[(&str, &[i32])] = &[
 ];
 
 /// The OpenSubsonic extension a client checks for before it offers imports (getImports,
-/// getImport, importAction). Version 2: getImportServices, importFile and importText.
+/// getImport, importAction). Version 2: getImportServices, importFile and importText. Version 3:
+/// importAction streamAll and fetchAll, getImports `totals`, getImport `songId`, and the
+/// answers' `listIds` and `etaHours`.
 pub const IMPORTS_EXTENSION: &str = "octoImports";
-pub const IMPORTS_EXTENSION_VERSION: i32 = 2;
+pub const IMPORTS_EXTENSION_VERSION: i32 = 3;
 
 /// Octo's radio answers name the source of each song (`octoSuggestedBy`): Last.fm, YouTube
 /// Music, ListenBrainz, Sounds alike or Your library.
 pub const RADIO_SOURCES_EXTENSION: &str = "octoRadioSources";
 pub const RADIO_SOURCES_EXTENSION_VERSION: i32 = 1;
+
+/// Octo's song radio honors `octoDiscovery` (0..100) and `octoOutsideOnly=true` on
+/// `getSimilarSongs` and `getSimilarSongs2`.
+pub const RADIO_DISCOVERY_EXTENSION: &str = "octoRadioDiscovery";
+pub const RADIO_DISCOVERY_EXTENSION_VERSION: i32 = 1;
+
+/// Octo's song radio in two parts: on `getSimilarSongs` and `getSimilarSongs2` with
+/// `octoMix=client`, `octoProgressive=true` may answer with the radio's first songs and an
+/// `octoFollowUp` token on the song list; the same call with `octoFollowUp=<token>` in place of
+/// `id`, signed in as the same listener, answers the rest once every source has answered, as
+/// often as asked for two minutes. Error 70 for a token that is unknown, older or another
+/// listener's. Listed whenever radio can answer, whatever the outside music setting.
+pub const RADIO_FOLLOW_UP_EXTENSION: &str = "octoRadioFollowUp";
+pub const RADIO_FOLLOW_UP_EXTENSION_VERSION: i32 = 1;
 
 /// octoLists v1: Made for you (New Releases, Rediscover, Deep Cuts) are read-only playlists whose
 /// entry in getPlaylists and getPlaylist carries `octoList`, the list's kind (and Liked Songs
@@ -239,9 +262,127 @@ pub fn with_stream_versions_extensions(reply: SubsonicReply, format: &str, may_p
     }
 }
 
-/// Fields only a file in the library can truthfully have: an outside row never carries `path`
-/// or `created`, and carries `size` only when the stream's exact size is known.
+/// octoLibrary: getLibraryList, the smart playlist actions and libraryBulk over Octo's own
+/// library. Listed for every caller while Octo runs its own library.
+pub const LIBRARY_EXTENSION: &str = "octoLibrary";
+pub const LIBRARY_EXTENSION_VERSION: i32 = 1;
+
+/// octoWanted: the wanted list, watched artists and release requests. Listed for every caller.
+pub const WANTED_EXTENSION: &str = "octoWanted";
+pub const WANTED_EXTENSION_VERSION: i32 = 1;
+
+/// octoManage: the library manager's edits, runs, merges, lookups and art. Listed only for an
+/// admin whose credentials were checked, while Octo runs its own library.
+pub const MANAGE_EXTENSION: &str = "octoManage";
+pub const MANAGE_EXTENSION_VERSION: i32 = 1;
+
+/// A getOpenSubsonicExtensions answer with [`WANTED_EXTENSION`] added, plus
+/// [`LIBRARY_EXTENSION`] when `octo`, and [`MANAGE_EXTENSION`] when `octo` and `manage`. A failed
+/// or unreadable answer goes out as it came.
+pub fn with_library_extensions(
+    reply: SubsonicReply,
+    format: &str,
+    octo: bool,
+    manage: bool,
+) -> SubsonicReply {
+    let mut own: Vec<(&str, &[i32])> = vec![(WANTED_EXTENSION, &[WANTED_EXTENSION_VERSION])];
+    if octo {
+        own.push((LIBRARY_EXTENSION, &[LIBRARY_EXTENSION_VERSION]));
+        if manage {
+            own.push((MANAGE_EXTENSION, &[MANAGE_EXTENSION_VERSION]));
+        }
+    }
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, &own)
+    } else {
+        merge_extensions_xml(&reply.body, &own)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
+/// octoConnect: a person's open devices, remote control and moving playback between them
+/// (`/rest/octoConnect*`). Listed for every caller. Version 2 adds each install's place
+/// (`places`) and taking the music here (`octoConnectResume`); version 1 stays listed for the
+/// apps that check it.
+pub const CONNECT_EXTENSION: &str = "octoConnect";
+pub const CONNECT_EXTENSION_VERSIONS: &[i32] = &[1, 2];
+
+/// A getOpenSubsonicExtensions answer with [`CONNECT_EXTENSION`] added. A failed or unreadable
+/// answer goes out as it came.
+pub fn with_connect_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    const OWN: &[(&str, &[i32])] = &[(CONNECT_EXTENSION, CONNECT_EXTENSION_VERSIONS)];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, OWN)
+    } else {
+        merge_extensions_xml(&reply.body, OWN)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
+/// octoPlaybackReport: marks stream requests (`octoBeats=1`) and answers marked `reportPlayback`
+/// calls with `octoListening` so Listen first counts real playing time. Listed for every caller.
+pub const PLAYBACK_REPORT_EXTENSION: &str = "octoPlaybackReport";
+pub const PLAYBACK_REPORT_EXTENSION_VERSION: i32 = 1;
+
+/// A getOpenSubsonicExtensions answer (already merged with Octo's own) with
+/// [`PLAYBACK_REPORT_EXTENSION`] added. A failed or unreadable answer goes out as it came.
+pub fn with_playback_report_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    const OWN: &[(&str, &[i32])] = &[(PLAYBACK_REPORT_EXTENSION, &[PLAYBACK_REPORT_EXTENSION_VERSION])];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, OWN)
+    } else {
+        merge_extensions_xml(&reply.body, OWN)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
+/// octoOutsideMusic: the server's Outside music mode as its one version, 1 Off, 2 Stream only,
+/// 3 Stream and save. Listed for every caller.
+pub const OUTSIDE_MUSIC_EXTENSION: &str = "octoOutsideMusic";
+
+pub fn with_outside_music_extension(reply: SubsonicReply, format: &str, version: i32) -> SubsonicReply {
+    let versions = [version];
+    let own: &[(&str, &[i32])] = &[(OUTSIDE_MUSIC_EXTENSION, &versions)];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, own)
+    } else {
+        merge_extensions_xml(&reply.body, own)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
+/// Fields only a file in the library can truthfully have: an outside row carries `path` and
+/// `created` only for a client that cannot list a song without them ([`ServeShape::FileFacts`]),
+/// and `size` only when the stream's exact size is known.
 pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];
+
+/// The `created` a [`ServeShape::FileFacts`] client gets on an outside row: the Unix epoch, the
+/// same on every answer and older than anything really added.
+const NEVER_ADDED: &str = "1970-01-01T00:00:00.000Z";
 
 /// The private key a row made for this answer carries until it is written, so a stored-rows
 /// answer that also holds it leaves it as it is. Never sent.
@@ -374,6 +515,44 @@ impl SubsonicResponseBuilder {
             return self.create_json_response(json!({ "status": "ok", "version": SUBSONIC_VERSION }));
         }
         SubsonicReply::xml(&envelope("ok").child(subsonic_element(element_name)))
+    }
+
+    /// Creates an empty `getSimilarSongs` / `getSimilarSongs2` response, optionally carrying an
+    /// additive `octoRadioNotice` explaining when radio is off, unconfigured, or degraded.
+    pub fn create_empty_radio_response(
+        &self,
+        format: &str,
+        element_name: &str,
+        notice: Option<&str>,
+    ) -> SubsonicReply {
+        let Some(notice) = notice else {
+            return self.create_response(format, element_name);
+        };
+        if format.eq_ignore_ascii_case("json") {
+            return self.create_json_response(json!({
+                "status": "ok",
+                "version": SUBSONIC_VERSION,
+                "octoRadioNotice": notice
+            }));
+        }
+        SubsonicReply::xml(
+            &envelope("ok").child(subsonic_element(element_name).attr("octoRadioNotice", notice)),
+        )
+    }
+
+    /// Creates an ok answer to an Octo-marked `reportPlayback` call, telling the app whether the
+    /// server is still counting playing time for that song (`octoListening`).
+    pub fn create_playback_report_response(&self, format: &str, listening: bool) -> SubsonicReply {
+        if format.eq_ignore_ascii_case("json") {
+            return self.create_json_response(json!({
+                "status": "ok",
+                "version": SUBSONIC_VERSION,
+                "octoListening": listening
+            }));
+        }
+        SubsonicReply::xml(
+            &envelope("ok").child(subsonic_element("reportPlayback").attr("octoListening", listening)),
+        )
     }
 
     /// Creates an ok response with a single element carrying string child fields,
@@ -814,7 +993,7 @@ impl SubsonicResponseBuilder {
         fields.insert("coverArt".into(), album.id.clone().into());
         fields.insert("songCount".into(), song_count.into());
         fields.insert("duration".into(), self.album_seconds(album).into());
-        fields.insert("created".into(), millis(&self.clock.now()).into());
+        fields.insert("created".into(), self.album_created(album).into());
         if let Some(year) = album.year {
             fields.insert("year".into(), year.into());
         }
@@ -871,7 +1050,7 @@ impl SubsonicResponseBuilder {
         fields.insert("genre".into(), genre.into());
         fields.insert("coverArt".into(), album.id.clone().into());
         fields.insert("duration".into(), self.album_seconds(album).into());
-        fields.insert("created".into(), millis(&self.clock.now()).into());
+        fields.insert("created".into(), self.album_created(album).into());
         fields.insert("artistId".into(), artist_id.into());
         fields.insert("songCount".into(), album.song_count.unwrap_or(0).into());
         fields.insert("bpm".into(), 0.into());
@@ -970,22 +1149,44 @@ impl SubsonicResponseBuilder {
 
     /// Creates a Subsonic response containing an artist with albums.
     pub fn create_artist_response(&self, format: &str, artist: &Artist, albums: &[Album]) -> SubsonicReply {
+        self.create_artist_page_response(format, artist, albums, false)
+    }
+
+    /// [`Self::create_artist_response`], saying (`octoAlbumsPending`) when more of the artist's
+    /// albums are still being looked up, so a client may ask again in a moment.
+    pub fn create_artist_page_response(
+        &self,
+        format: &str,
+        artist: &Artist,
+        albums: &[Album],
+        more_coming: bool,
+    ) -> SubsonicReply {
         if format == "json" {
+            let mut page = json!({
+                "id": artist.id,
+                "name": artist.name,
+                "coverArt": artist.id,
+                "albumCount": albums.len(),
+            });
+            if let Some(url) = artist.image_url.as_deref().filter(|u| !u.is_empty()) {
+                page["artistImageUrl"] = url.into();
+            }
+            page["album"] = albums
+                .iter()
+                .map(|a| Value::Object(self.convert_album_to_json(a)))
+                .collect::<Vec<_>>()
+                .into();
+            if more_coming {
+                page["octoAlbumsPending"] = true.into();
+            }
             return self.create_json_response(json!({
                 "status": "ok",
                 "version": SUBSONIC_VERSION,
-                "artist": {
-                    "id": artist.id,
-                    "name": artist.name,
-                    "coverArt": artist.id,
-                    "albumCount": albums.len(),
-                    "artistImageUrl": artist.image_url,
-                    "album": albums.iter().map(|a| Value::Object(self.convert_album_to_json(a))).collect::<Vec<_>>(),
-                }
+                "artist": page,
             }));
         }
 
-        let element = subsonic_element("artist")
+        let mut element = subsonic_element("artist")
             .attr("id", &artist.id)
             .attr("name", &artist.name)
             .attr("coverArt", &artist.id)
@@ -995,6 +1196,9 @@ impl SubsonicResponseBuilder {
                     .iter()
                     .map(|a| self.convert_album_to_xml(a, Some(SUBSONIC_NAMESPACE))),
             );
+        if more_coming {
+            element = element.attr("octoAlbumsPending", true);
+        }
         SubsonicReply::xml(&envelope("ok").child(element))
     }
 
@@ -1129,7 +1333,12 @@ impl SubsonicResponseBuilder {
             .filter(|(name, _)| lyrics_choices || *name != LYRICS_EXTENSION)
             .filter(|(name, _)| library_actions || *name != LIBRARY_ACTIONS_EXTENSION)
             .filter(|(name, _)| top_songs || *name != TOP_SONGS_EXTENSION)
-            .filter(|(name, _)| radio_sources || *name != RADIO_SOURCES_EXTENSION)
+            .filter(|(name, _)| {
+                radio_sources
+                    || (*name != RADIO_SOURCES_EXTENSION
+                        && *name != RADIO_DISCOVERY_EXTENSION
+                        && *name != RADIO_FOLLOW_UP_EXTENSION)
+            })
             .filter(|(name, _)| transitions || *name != TRANSITIONS_EXTENSION)
             .filter(|(name, _)| stations || *name != STATIONS_EXTENSION)
             .filter(|(name, _)| places || *name != PLACES_EXTENSION)
@@ -1360,7 +1569,7 @@ impl SubsonicResponseBuilder {
         // Avoid empty path segments: clients that lex on '/' (Arpeggio in particular) treat a
         // double slash as malformed and quietly drop the entry.
         let path = format!("{}/{}/{}.{}", song.artist, album_name, song.title, suffix);
-        let artist_list = json!([{ "id": artist_id, "name": song.artist }]);
+        let artists = self.artist_entries(song, &artist_id);
         let track = song.track.unwrap_or(1);
         let genres = match song.genre.as_deref().map(str::trim) {
             Some(genre) if outside && !genre.is_empty() => json!([{ "name": genre }]),
@@ -1395,7 +1604,7 @@ impl SubsonicResponseBuilder {
             fields.insert("created".into(), millis(&self.clock.now()).into());
         }
         fields.insert("albumId".into(), album_id.into());
-        fields.insert("artistId".into(), artist_id.into());
+        fields.insert("artistId".into(), artist_id.clone().into());
         fields.insert("type".into(), "music".into());
         fields.insert("isVideo".into(), false.into());
         fields.insert("mediaType".into(), "song".into());
@@ -1408,9 +1617,12 @@ impl SubsonicResponseBuilder {
             fields.insert("comment".into(), "".into());
             fields.insert("musicBrainzId".into(), "".into());
         }
-        fields.insert("artists".into(), artist_list.clone());
+        fields.insert("artists".into(), artists);
         fields.insert("displayArtist".into(), song.artist.clone().into());
-        fields.insert("albumArtists".into(), artist_list);
+        fields.insert(
+            "albumArtists".into(),
+            json!([{ "id": artist_id, "name": song.artist }]),
+        );
         fields.insert("displayAlbumArtist".into(), song.artist.clone().into());
         fields.insert("contributors".into(), Value::Array(Vec::new()));
         if outside {
@@ -1451,6 +1663,27 @@ impl SubsonicResponseBuilder {
             fields.insert("octoSuggestedBy".into(), by.into());
         }
         fields
+    }
+
+    /// The `artists` entries of a song row: one per name when the source listed several apart,
+    /// each with the id its own artist routing mints; else the one joined artist, `joined_id`.
+    fn artist_entries(&self, song: &Song, joined_id: &str) -> Value {
+        if song.credited_artists.len() < 2 {
+            return json!([{ "id": joined_id, "name": song.artist }]);
+        }
+        let entries = song
+            .credited_artists
+            .iter()
+            .map(|name| {
+                let id = self.id_registry.register(SoulseekRouting {
+                    kind: RoutingKind::Artist,
+                    artist: Some(name.clone()),
+                    ..Default::default()
+                });
+                json!({ "id": id, "name": name })
+            })
+            .collect();
+        Value::Array(entries)
     }
 
     /// The one writer of what is learned about an outside song after its row is made, for a row
@@ -1529,10 +1762,72 @@ impl SubsonicResponseBuilder {
         for key in ["played", "path", "created"] {
             fields.shift_remove(key);
         }
+        if self.id_registry.serve_shape() == ServeShape::FileFacts {
+            self.write_file_facts(fields);
+        }
         fields.insert("isExternal".into(), true.into());
 
         if wanted.size || wanted.seconds || wanted.loudness {
             self.id_registry.facts_wanted(song_id, wanted);
+        }
+    }
+
+    /// An outside row's `path` and `created` for a [`ServeShape::FileFacts`] client, placed where
+    /// Navidrome writes them. The path reads as a library file's: artist and album folders, then
+    /// the disc (past the first), the two-digit track and the title, each part with no slash and
+    /// none empty, so two songs of one album never share it. `created` is [`NEVER_ADDED`] on every
+    /// answer, so an outside song never lists as newer than the songs really added, and a genre
+    /// the catalog does not know is `""` on a row made now and a stored one alike.
+    fn write_file_facts(&self, fields: &mut Fields) {
+        let part = |key: &str, fallback: &str| {
+            let text = fields
+                .get(key)
+                .and_then(Value::as_str)
+                .map(|text| text.replace(['/', '\\'], "_"))
+                .unwrap_or_default();
+            let text = text.trim().trim_start_matches('.').trim();
+            if text.is_empty() {
+                fallback.to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        let number = |key: &str| fields.get(key).and_then(Value::as_i64).filter(|n| *n > 0);
+        let disc = number("discNumber")
+            .filter(|disc| *disc > 1)
+            .map(|disc| format!("{disc}-"))
+            .unwrap_or_default();
+        let track = number("track").unwrap_or(1);
+        let path = format!(
+            "{}/{}/{disc}{track:02} {}.{}",
+            part("artist", "Unknown Artist"),
+            part("album", "Unknown Album"),
+            part("title", "Unknown Title"),
+            part("suffix", "m4a"),
+        );
+        if !fields.get("genre").is_some_and(Value::is_string) {
+            put_after(fields, "track", "genre", "".into());
+        }
+        let after = ["bitRate", "duration", "suffix"]
+            .into_iter()
+            .find(|key| fields.contains_key(*key))
+            .unwrap_or("suffix");
+        put_after(fields, after, "path", path.into());
+        let after = if fields.contains_key("discNumber") {
+            "discNumber"
+        } else {
+            "path"
+        };
+        put_after(fields, after, "created", NEVER_ADDED.into());
+    }
+
+    /// An album row's `created` for this answer's client: [`NEVER_ADDED`] for an outside album
+    /// and a [`ServeShape::FileFacts`] client, now otherwise.
+    fn album_created(&self, album: &Album) -> String {
+        if !album.is_local && self.id_registry.album_shape() == ServeShape::FileFacts {
+            NEVER_ADDED.to_string()
+        } else {
+            millis(&self.clock.now())
         }
     }
 

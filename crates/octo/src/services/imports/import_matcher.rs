@@ -11,6 +11,8 @@ use octo_core::common::romanize::{has_non_ascii_letters, romanized_key};
 use octo_core::common::song_identity::{SongIdentity, SongRef};
 use octo_core::common::version_gap::{self, Against};
 use octo_core::common::{live_version, version_variant};
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use parking_lot::Mutex;
 use tracing::{debug, warn};
 
@@ -20,13 +22,17 @@ use super::text_list::{Orientation, TextLine, choose_orientation};
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::fingerprint::IsrcLookup;
-use crate::services::library::NavidromePlaylistApi;
 use crate::services::library::duplicate_scan_worker::is_lossless_file;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_ownership::LibraryOwnership;
 use crate::services::library::navidrome_song_walk::{
-    PageSink, ReadAll, WalkFailure, WalkStep, read_all_over, read_all_over_pages,
+    FailureKind, PageSink, ReadAll, SongSort, WalkFailure, WalkStep, read_all_over, read_all_over_pages,
 };
+
+/// The Navidrome setting that lets Octo read past its depth bug, as people type it.
+const DEPTH_SETTING: &str = "ND_DEVOFFSETOPTIMIZE=1073741824";
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
+use crate::services::local::ILocalLibraryService;
 
 /// One page of the library; None when Navidrome could not be read. Tests answer from a list.
 pub type ReadPage =
@@ -99,15 +105,20 @@ pub struct KnownIsrcs {
 pub struct ImportMatcher {
     gate: tokio::sync::Mutex<()>,
     index: Mutex<Option<(Arc<LibraryIndex>, DateTime<Utc>)>>,
-    problem: Mutex<Option<String>>,
+    problem: Mutex<Option<Words>>,
     read_all: Mutex<ReadAll>,
     clock: Mutex<Clock>,
     scope: Option<ScopeResolver>,
+    /// Where Octo keeps which songs it filed under names of their own language.
+    filed: Option<Arc<dyn ILocalLibraryService>>,
     /// The music database's recordings for each ISRC asked about; the answers that name recordings are kept in the answers file across restarts.
     isrc_recordings: Arc<Mutex<HashMap<String, Vec<IsrcRecording>>>>,
     ask_isrc: Mutex<Option<IsrcRecordings>>,
     /// The ISRCs whose last ask came back with nothing, each with the turn it failed on: asked after the others, the oldest failure first.
     isrc_failed: Mutex<HashMap<String, u64>>,
+    /// Consecutive unanswered outage rounds; once this reaches [`Self::MAX_ISRC_OUTAGE_ROUNDS`],
+    /// queued songs are released from the outage hold until MusicBrainz answers again.
+    outage_rounds: std::sync::atomic::AtomicU32,
     /// Counts the failed asks, so the oldest failure is asked first.
     failures: std::sync::atomic::AtomicU64,
     /// How many entries of the failed set the pending read has looked at.
@@ -125,16 +136,159 @@ pub struct ImportMatcher {
 impl ImportMatcher {
     pub const KEEP_INDEX_FOR: TimeDelta = TimeDelta::minutes(10);
 
-    /// The problem for a library that could not be read with no admin sign-in to blame.
-    pub const CANNOT_READ_LIBRARY: &str = "Octo could not read your Navidrome library, so it cannot tell which songs you have. Octo needs a Navidrome admin sign-in, set under Music server.";
-
-    /// How every other problem with reading the library begins; what Octo knows of why follows.
-    pub const CANNOT_READ_LIBRARY_BASE: &str =
-        "Octo could not read your Navidrome library, so it cannot tell which songs you have.";
-
     /// Over Navidrome's song list.
-    pub fn new(navidrome: Arc<NavidromePlaylistApi>) -> Self {
+    pub fn new(navidrome: Arc<dyn LibraryApi>) -> Self {
         Self::with_reader(read_all_over(navidrome))
+    }
+
+    /// Attaches Octo's own `library.db` so `ServerMode::Octo` reads owned songs directly from
+    /// SQLite in a single pass instead of calling Navidrome over HTTP.
+    pub fn attach_own_library(
+        &self,
+        own: Arc<crate::services::own_library::service::OwnLibraryService>,
+        settings: Arc<octo_core::settings::SettingsStore>,
+    ) {
+        let fallback = self.read_all.lock().clone();
+        let own_reader: ReadAll = Arc::new(move |mut sink| {
+            let own = Arc::clone(&own);
+            let settings = Arc::clone(&settings);
+            let fallback = Arc::clone(&fallback);
+            Box::pin(async move {
+                if !settings.startup_mode().is_octo() {
+                    return fallback(sink).await;
+                }
+                own.wait_while_opening(crate::services::own_library::service::IMPORT_OPEN_WAIT)
+                    .await;
+                let Some(store) = own.live_store() else {
+                    return Ok(crate::services::library::navidrome_song_walk::WalkEnd {
+                        rows: 0,
+                        deep: false,
+                    });
+                };
+                let rows_res = store
+                    .read(|conn| {
+                        let mut stmt = conn.prepare(
+                            "SELECT s.id, COALESCE(s.rel_path, s.last_rel_path), l.root,
+                                    s.size, s.suffix, s.bit_rate, s.title, s.artist, s.duration,
+                                    s.album, s.album_id, s.album_artist, s.tags, s.mbz_recording_id,
+                                    s.lib
+                             FROM song s
+                             JOIN library l ON l.lib = s.lib
+                             WHERE s.rel_path IS NOT NULL AND s.outside_root = 0",
+                        )?;
+                        let mapped = stmt.query_map([], |r| {
+                            let blob_or_text = |col: usize| -> rusqlite::Result<String> {
+                                Ok(match r.get_ref(col)? {
+                                    rusqlite::types::ValueRef::Blob(b) => {
+                                        String::from_utf8_lossy(b).into_owned()
+                                    }
+                                    rusqlite::types::ValueRef::Text(t) => {
+                                        String::from_utf8_lossy(t).into_owned()
+                                    }
+                                    _ => String::new(),
+                                })
+                            };
+                            let rel_path = blob_or_text(1)?;
+                            let lib_root = blob_or_text(2)?;
+                            let tags_json: String = r.get(12)?;
+                            let mut isrcs = Vec::new();
+                            if let Ok(serde_json::Value::Object(map)) =
+                                serde_json::from_str::<serde_json::Value>(&tags_json)
+                                && let Some(vals) = map.get("isrc").and_then(|v| v.as_array())
+                            {
+                                for v in vals {
+                                    if let Some(s) = v.as_str()
+                                        && !s.trim().is_empty()
+                                    {
+                                        isrcs.push(s.trim().to_string());
+                                    }
+                                }
+                            }
+                            let dur_f: f64 = r.get(8)?;
+                            let dur_sec = if dur_f > 0.0 {
+                                Some(dur_f.round() as i32)
+                            } else {
+                                None
+                            };
+                            let non_empty = |s: String| if s.is_empty() { None } else { Some(s) };
+                            Ok(LibrarySongRow {
+                                id: r.get(0)?,
+                                path: rel_path,
+                                library_path: non_empty(lib_root),
+                                size: r.get(3)?,
+                                suffix: r.get(4)?,
+                                bit_rate: r.get(5)?,
+                                title: r.get(6)?,
+                                artist: r.get(7)?,
+                                duration: dur_sec,
+                                album: non_empty(r.get::<_, String>(9)?),
+                                album_id: non_empty(r.get::<_, String>(10)?),
+                                album_artist: non_empty(r.get::<_, String>(11)?),
+                                isrcs,
+                                seconds: if dur_f > 0.0 { Some(dur_f) } else { None },
+                                genres: Vec::new(),
+                                year: None,
+                                track: None,
+                                disc: None,
+                                bit_depth: None,
+                                sample_rate: None,
+                                has_cover: false,
+                                recording_id: non_empty(r.get::<_, String>(13)?),
+                                release_id: None,
+                                release_group_id: None,
+                                barcode: None,
+                                labels: Vec::new(),
+                                artists: Vec::new(),
+                                album_artists: Vec::new(),
+                                added_utc: None,
+                                bpm: None,
+                                library_id: Some(r.get::<_, i64>(14)?),
+                                release_date: None,
+                                album_version: None,
+                                updated_at: None,
+                                album_level: Arc::default(),
+                                disc_total: None,
+                            })
+                        })?;
+                        mapped.collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .await;
+                match rows_res {
+                    Ok(rows) => {
+                        let total = rows.len();
+                        if !rows.is_empty()
+                            && let Err(msg) = sink(WalkStep::Page(rows))
+                        {
+                            return Err((
+                                WalkFailure {
+                                    kind:
+                                        crate::services::library::navidrome_song_walk::FailureKind::Unreadable(
+                                            msg,
+                                        ),
+                                    sort: crate::services::library::navidrome_song_walk::SongSort::Id,
+                                },
+                                false,
+                            ));
+                        }
+                        Ok(crate::services::library::navidrome_song_walk::WalkEnd {
+                            rows: total,
+                            deep: false,
+                        })
+                    }
+                    Err(e) => Err((
+                        WalkFailure {
+                            kind: crate::services::library::navidrome_song_walk::FailureKind::Unreadable(
+                                e.to_string(),
+                            ),
+                            sort: crate::services::library::navidrome_song_walk::SongSort::Id,
+                        },
+                        false,
+                    )),
+                }
+            })
+        });
+        *self.read_all.lock() = own_reader;
+        *self.index.lock() = None;
     }
 
     /// Over any source of pages (the pages are walked by the same code as Navidrome's, so a page
@@ -152,9 +306,11 @@ impl ImportMatcher {
             read_all: Mutex::new(read_all),
             clock: Mutex::new(Clock::system()),
             scope: None,
+            filed: None,
             isrc_recordings: Arc::new(Mutex::new(HashMap::new())),
             ask_isrc: Mutex::new(None),
             isrc_failed: Mutex::new(HashMap::new()),
+            outage_rounds: std::sync::atomic::AtomicU32::new(0),
             failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             failed_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -239,12 +395,17 @@ impl ImportMatcher {
     #[cfg(test)]
     pub fn answer_for_tests(&self, isrc: &str, recordings: Vec<IsrcRecording>) {
         self.isrc_failed.lock().remove(isrc);
+        self.outage_rounds.store(0, std::sync::atomic::Ordering::Relaxed);
         self.isrc_recordings.lock().insert(isrc.to_string(), recordings);
     }
 
     /// How many ISRCs one round of learning asks the music database about, one a second: a
     /// long list is asked about over several rounds.
     pub const ISRC_ASKS_PER_MATCH: usize = 20;
+
+    /// Consecutive unanswered background probe rounds before an ISRC is released from the
+    /// MusicBrainz outage hold so the import queue moves forward.
+    pub const MAX_ISRC_OUTAGE_ROUNDS: u32 = 3;
 
     /// The turn `isrc`'s last ask failed on, one hashed read of the failed set.
     fn failed_turn(&self, isrc: &str) -> Option<u64> {
@@ -322,6 +483,7 @@ impl ImportMatcher {
                 Some(recordings) => {
                     self.music_database_out
                         .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.outage_rounds.store(0, std::sync::atomic::Ordering::Relaxed);
                     self.isrc_failed.lock().remove(&isrc);
                     learning.settled += 1;
                     learned.push(recordings.clone());
@@ -330,6 +492,11 @@ impl ImportMatcher {
                 None => {
                     self.music_database_out
                         .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = self.outage_rounds.try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |n| Some(n.saturating_add(1)),
+                    );
                     let turn = self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.isrc_failed.lock().insert(isrc, turn);
                     learning.failed = true;
@@ -372,12 +539,16 @@ impl ImportMatcher {
         self.music_database_out.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn outage_released(&self) -> bool {
+        self.outage_rounds.load(std::sync::atomic::Ordering::Relaxed) >= Self::MAX_ISRC_OUTAGE_ROUNDS
+    }
+
     /// Which of these tracks wait for the music database while it is out, by their place in
     /// `tracks`: an ISRC of theirs has no answer yet. Empty while it answers, so nothing waits.
     /// Reads only the library index already kept, never the library itself: without one, a
     /// song the library carries an ISRC for waits too, and its last look still finds it.
     pub fn waiting_on_music_database(&self, tracks: &[ImportTrack]) -> HashSet<usize> {
-        if !self.music_database_out() {
+        if !self.music_database_out() || self.outage_released() {
             return HashSet::new();
         }
         let index = self.index.lock().as_ref().map(|(index, _)| Arc::clone(index));
@@ -410,14 +581,15 @@ impl ImportMatcher {
         if isrcs.is_empty() {
             return IsrcOwnership::Missing;
         }
-        self.learn_isrcs(std::slice::from_ref(track)).await;
+        if !self.outage_released() {
+            self.learn_isrcs(std::slice::from_ref(track)).await;
+        }
         let Some(index) = self.library_index().await else {
             return IsrcOwnership::LibraryUnread;
         };
         let recordings = self.known_recordings(track);
         let found = self.within(owner, |visible| {
-            index
-                .find_known(track, &recordings, visible)
+            self.find_known_or_filed(&index, track, &recordings, visible)
                 .map(|row| row.id.clone())
         });
         if let Some(id) = found {
@@ -425,9 +597,10 @@ impl ImportMatcher {
         }
         // A code the library already answers, or one with no music database to ask, is as good
         // as answered; only a code still waiting for its answer holds the song.
-        if self
-            .pending_isrcs(Some(&index), std::slice::from_ref(track), 1)
-            .is_empty()
+        if self.outage_released()
+            || self
+                .pending_isrcs(Some(&index), std::slice::from_ref(track), 1)
+                .is_empty()
         {
             IsrcOwnership::Missing
         } else {
@@ -450,6 +623,37 @@ impl ImportMatcher {
             .collect()
     }
 
+    /// Looks for a list's song by the names Octo filed it under, when those are its own
+    /// language's and not the list's.
+    pub fn with_filed_names(mut self, library: Arc<dyn ILocalLibraryService>) -> Self {
+        self.filed = Some(library);
+        self
+    }
+
+    fn find_known_or_filed<'i>(
+        &self,
+        index: &'i LibraryIndex,
+        track: &ImportTrack,
+        recordings: &[IsrcRecording],
+        visible: &dyn Fn(&LibrarySongRow) -> bool,
+    ) -> Option<&'i LibrarySongRow> {
+        if let Some(library) = &self.filed {
+            for filed in library.filed_in_its_own_language(&track.artist, &track.title) {
+                let as_filed = ImportTrack {
+                    key: ImportKeys::for_words(Some(&filed.artist), Some(&filed.title)),
+                    artist: filed.artist,
+                    title: filed.title,
+                    album: track.album.as_ref().map(|_| filed.album),
+                    ..track.clone()
+                };
+                if let Some(hit) = index.find_known(&as_filed, recordings, visible) {
+                    return Some(hit);
+                }
+            }
+        }
+        index.find_known(track, recordings, visible)
+    }
+
     /// Matches each person's lists against their own scope of the library.
     pub fn with_library_scope(mut self, scope: ScopeResolver) -> Self {
         self.scope = Some(scope);
@@ -462,13 +666,24 @@ impl ImportMatcher {
 
     /// The problem to show for a library that could not be read: the sign-in sentence for a
     /// missing admin sign-in, else the plain one and what Octo knows of why.
-    fn problem_of(failure: &WalkFailure) -> String {
+    fn problem_of(failure: &WalkFailure) -> Words {
         if failure.is_sign_in() {
-            return Self::CANNOT_READ_LIBRARY.to_string();
+            return Words::new(key!("imports.library.no_sign_in"));
         }
-        match failure.detail() {
-            Some(detail) => format!("{} {detail}", Self::CANNOT_READ_LIBRARY_BASE),
-            None => Self::CANNOT_READ_LIBRARY_BASE.to_string(),
+        match &failure.kind {
+            FailureKind::Refused { .. } if failure.kind.is_depth_bug() => {
+                Words::new(key!("imports.library.too_deep")).arg("setting", DEPTH_SETTING)
+            }
+            FailureKind::Refused { .. } => Words::new(key!("imports.library.navidrome_error")),
+            FailureKind::Repeated { .. } | FailureKind::Moved { .. } | FailureKind::Miscounted { .. } => {
+                match failure.sort {
+                    SongSort::RecentlyAdded => {
+                        Words::new(key!("imports.library.changing_by_date")).arg("setting", DEPTH_SETTING)
+                    }
+                    SongSort::Id => Words::new(key!("imports.library.changing")),
+                }
+            }
+            _ => Words::new(key!("imports.library.unread")),
         }
     }
 
@@ -481,7 +696,7 @@ impl ImportMatcher {
     }
 
     /// Why the last match could not read the library, in words, or None when it could.
-    pub fn problem(&self) -> Option<String> {
+    pub fn problem(&self) -> Option<Words> {
         self.problem.lock().clone()
     }
 
@@ -504,8 +719,8 @@ impl ImportMatcher {
         };
         for track in tracks.iter_mut() {
             let recordings = self.known_recordings(track);
-            track.library_id = index
-                .find_known(track, &recordings, &|_| true)
+            track.library_id = self
+                .find_known_or_filed(&index, track, &recordings, &|_| true)
                 .map(|row| row.id.clone());
         }
         true
@@ -521,8 +736,8 @@ impl ImportMatcher {
             tracks.iter().map(|track| self.known_recordings(track)).collect();
         self.within(owner, |visible| {
             for (track, recordings) in tracks.iter_mut().zip(&known) {
-                track.library_id = index
-                    .find_known(track, recordings, visible)
+                track.library_id = self
+                    .find_known_or_filed(&index, track, recordings, visible)
                     .map(|row| row.id.clone());
             }
         });
@@ -555,8 +770,8 @@ impl ImportMatcher {
         };
         self.within(owner, |visible| {
             for track in tracks {
-                track.library_id = index
-                    .find_known(track, &self.known_recordings(track), visible)
+                track.library_id = self
+                    .find_known_or_filed(&index, track, &self.known_recordings(track), visible)
                     .map(|row| row.id.clone());
             }
         });
@@ -754,7 +969,7 @@ impl LibraryIndex {
                 .iter()
                 .all(|length| (length - first).abs() <= LibraryOwnership::DURATION_TOLERANCE_SECONDS)
         });
-        let seconds = track.seconds.filter(|s| *s > 0).or(agreed);
+        let seconds = track.catalog_seconds().or(agreed);
         let mut by_recording: Vec<usize> = Vec::new();
         for recording in recordings {
             if let Some(found) = self.by_recording.get(&recording.id.trim().to_ascii_lowercase()) {
@@ -776,7 +991,7 @@ impl LibraryIndex {
                                 .is_some_and(|id| id.trim().eq_ignore_ascii_case(recording.id.trim()))
                         })
                         .and_then(|recording| recording.seconds);
-                    length_fits(track.seconds.filter(|s| *s > 0).or(named), row.duration)
+                    length_fits(track.catalog_seconds().or(named), row.duration)
                 }),
             track,
             None,
@@ -980,10 +1195,8 @@ fn best<'a>(
         .collect();
     // Stable, as OrderBy and its ThenBys are.
     rows.sort_by(|(a, fit_a), (b, fit_b)| {
-        let distance = |row: &LibrarySongRow| match (
-            track.seconds.filter(|s| *s > 0),
-            row.duration.filter(|d| *d > 0),
-        ) {
+        let distance = |row: &LibrarySongRow| match (track.catalog_seconds(), row.duration.filter(|d| *d > 0))
+        {
             (Some(wanted), Some(found)) => (wanted - found).abs(),
             _ => 0,
         };
@@ -1016,9 +1229,8 @@ pub fn isrc_recordings_from(
         Box::pin(async move {
             match music_brainz.isrc_recordings_in_background(&isrc).await.ok()? {
                 IsrcLookup::Found(doc) => Some(isrc_recordings_of(&doc)),
-                IsrcLookup::NotKnown => Some(Vec::new()),
-                IsrcLookup::Refused => Some(Vec::new()),
-                IsrcLookup::Unanswered | IsrcLookup::GaveUp => None,
+                IsrcLookup::NotKnown | IsrcLookup::Refused | IsrcLookup::GaveUp => Some(Vec::new()),
+                IsrcLookup::Unanswered => None,
             }
         })
     })

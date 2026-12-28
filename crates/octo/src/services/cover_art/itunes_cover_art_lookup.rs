@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::i_cover_art_source::ICoverArtSource;
-use crate::services::apple::{AppleClass, ApplePace, PaceConfig};
+use crate::services::apple::{AppleCatalog, AppleClass, ApplePace, PaceConfig};
 use crate::services::framework::HttpAnswer;
 use crate::services::framework::http::client_builder;
 use crate::services::metadata::deezer_metadata_service::recording_matches;
@@ -120,6 +120,8 @@ pub struct ITunesCoverArtLookup {
     clock: Clock,
     pace: Arc<ApplePace>,
     retry_wait: Duration,
+    apple_catalog: OnceLock<Arc<AppleCatalog>>,
+    fixed_store: Option<String>,
     /// The matched master URLs (`None` is a remembered miss) and when each was found, in the
     /// order they were added.
     master_urls: Mutex<IndexMap<String, (Option<String>, DateTime<Utc>)>>,
@@ -213,6 +215,8 @@ impl ITunesCoverArtLookup {
             clock,
             pace: Arc::new(ApplePace::new(PaceConfig::unpaced())),
             retry_wait: Duration::ZERO,
+            apple_catalog: OnceLock::new(),
+            fixed_store: None,
             master_urls: Mutex::new(IndexMap::new()),
             cache_path: cache_path.filter(|p| !dotnet::is_blank(&p.to_string_lossy())),
             dirty: AtomicBool::new(false),
@@ -226,6 +230,44 @@ impl ITunesCoverArtLookup {
     /// Sets where an album's barcodes come from when a caller knows none. Once.
     pub fn set_barcode_source(&self, source: Arc<dyn BarcodeSource>) {
         let _ = self.barcodes.set(source);
+    }
+
+    /// Wires the active Apple catalog so searches query the server's storefront first.
+    pub fn set_apple_catalog(&self, apple: Arc<AppleCatalog>) {
+        let _ = self.apple_catalog.set(apple);
+    }
+
+    /// Pins a storefront country code (for tests).
+    pub fn with_store(mut self, store: impl Into<String>) -> Self {
+        self.fixed_store = Some(store.into());
+        self
+    }
+
+    async fn active_store(&self) -> Option<String> {
+        let raw = if let Some(store) = &self.fixed_store {
+            Some(store.clone())
+        } else if let Some(apple) = self.apple_catalog.get() {
+            Some(apple.store().await)
+        } else {
+            None
+        };
+        raw.map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the search URLs to try in order: `&country={store}` first when a storefront is
+    /// active, followed by the un-scoped default US endpoint only when `store` is non-empty and
+    /// not `"US"` (case-insensitive).
+    async fn storefront_urls(&self, base_url: &str) -> Vec<String> {
+        let Some(store) = self.active_store().await else {
+            return vec![base_url.to_string()];
+        };
+        let scoped = format!("{base_url}&country={}", dotnet::escape_data_string(&store));
+        if store.eq_ignore_ascii_case("us") {
+            vec![scoped]
+        } else {
+            vec![scoped, base_url.to_string()]
+        }
     }
 
     /// The same lookup taking its turns on `pace`.
@@ -422,15 +464,40 @@ impl ITunesCoverArtLookup {
             self.base,
             dotnet::escape_data_string(&format!("{artist} {album}"))
         );
+        let stripped = RELEASE_SUFFIX.replace(album, "");
+        let stripped = stripped.trim();
+        let has_stripped = !stripped.is_empty() && stripped != album;
+
+        let mut urls: Vec<(String, &str)> = by_code.into_iter().map(|url| (url, album)).collect();
+        urls.extend(
+            self.storefront_urls(&by_name)
+                .await
+                .into_iter()
+                .map(|url| (url, album)),
+        );
+        if has_stripped {
+            let by_stripped = format!(
+                "{}/search?term={}&entity=album&limit=15",
+                self.base,
+                dotnet::escape_data_string(&format!("{artist} {stripped}"))
+            );
+            urls.extend(
+                self.storefront_urls(&by_stripped)
+                    .await
+                    .into_iter()
+                    .map(|url| (url, stripped)),
+            );
+        }
         let mut answered = false;
         let mut editions = Editions::default();
         // The next ask is made only while no explicit release is found: a barcode's lookup
         // lists the clean edition beside it, and so does a search that lists the explicit one.
-        for url in by_code.into_iter().chain([by_name]) {
-            if editions.has_explicit() {
+        // The title without its Single or EP ending is asked only when the whole one found nothing.
+        for (url, title) in urls {
+            if editions.has_explicit() || (title != album && !editions.is_empty()) {
                 break;
             }
-            match self.album_ids_at(&url, artist, album).await {
+            match self.album_ids_at(&url, artist, album, title).await {
                 Ask::Found(found) => editions.add(found),
                 Ask::NoMatch => answered = true,
                 Ask::Unanswered => {}
@@ -453,7 +520,7 @@ impl ITunesCoverArtLookup {
                 .collect();
             if !codes.is_empty() {
                 match self
-                    .album_ids_at(&self.upc_lookup_url(&codes), artist, album)
+                    .album_ids_at(&self.upc_lookup_url(&codes), artist, album, album)
                     .await
                 {
                     Ask::Found(found) => {
@@ -492,8 +559,8 @@ impl ITunesCoverArtLookup {
     }
 
     /// The ids of the very album among the collections `url` lists, with whether each is the
-    /// clean edition.
-    async fn album_ids_at(&self, url: &str, artist: &str, album: &str) -> Ask {
+    /// clean edition. `other_title`: another way its title may be written there.
+    async fn album_ids_at(&self, url: &str, artist: &str, album: &str, other_title: &str) -> Ask {
         let answer = match self.apple_get(url).await {
             Ok(Some(answer)) if answer.is_success() => answer,
             Ok(_) => return Ask::Unanswered,
@@ -511,14 +578,11 @@ impl ITunesCoverArtLookup {
         let found: Vec<(u64, bool)> = collections
             .iter()
             .filter(|c| {
-                SongIdentity::same_text(
-                    album,
-                    artist,
-                    &c.name,
-                    c.by.as_deref().unwrap_or(""),
-                    Some(&album_titles()),
-                )
-                .is_same()
+                let by = c.by.as_deref().unwrap_or("");
+                let same = |title: &str| {
+                    SongIdentity::same_text(title, artist, &c.name, by, Some(&album_titles())).is_same()
+                };
+                same(album) || (other_title != album && same(other_title))
             })
             .filter_map(|c| Some((c.id?, c.clean)))
             .collect();
@@ -714,66 +778,98 @@ impl ITunesCoverArtLookup {
     async fn find_master_url(&self, artist: &str, release: &str, single: bool) -> Option<String> {
         // An album by its name; a single by its song, whose release iTunes names "Song - Single".
         let entity = if single { "song" } else { "album" };
-        let attempt = async {
-            let url = format!(
+        let stripped = RELEASE_SUFFIX.replace(release, "");
+        let stripped = stripped.trim();
+        let has_stripped = !stripped.is_empty() && stripped != release;
+        let mut queries = vec![release];
+        if has_stripped {
+            queries.push(stripped);
+        }
+        let mut urls = Vec::new();
+        for q in queries {
+            let base_url = format!(
                 "{}/search?term={}&entity={entity}&limit=15",
                 self.base,
-                dotnet::escape_data_string(&format!("{artist} {release}"))
+                dotnet::escape_data_string(&format!("{artist} {q}"))
             );
-            let Some(resp) = self.apple_get(&url).await?.filter(HttpAnswer::is_success) else {
-                return anyhow::Ok(None);
-            };
-            let doc: Value = serde_json::from_str(&resp.text())?;
-            let Some(results) = try_get_property(&doc, "results")? else {
-                return Ok(None);
-            };
+            urls.extend(self.storefront_urls(&base_url).await);
+        }
 
-            let mut clean: Option<String> = None;
-            for item in enumerate_array(results)? {
-                let art = str_prop(item, "artworkUrl100")?;
-                let by = str_prop(item, "artistName")?;
-                let collection = RELEASE_SUFFIX
-                    .replace(str_prop(item, "collectionName")?.unwrap_or(""), "")
-                    .into_owned();
-                let (Some(art), Some(by)) = (art, by) else {
-                    continue;
+        for url in urls {
+            let attempt = async {
+                let Some(resp) = self.apple_get(&url).await?.filter(HttpAnswer::is_success) else {
+                    return anyhow::Ok(None);
                 };
-                if art.is_empty() || !art.contains("100x100bb") || by.is_empty() {
-                    continue;
+                let doc: Value = serde_json::from_str(&resp.text())?;
+                let Some(results) = try_get_property(&doc, "results")? else {
+                    return Ok(None);
+                };
+
+                let mut clean: Option<String> = None;
+                for item in enumerate_array(results)? {
+                    let art = str_prop(item, "artworkUrl100")?;
+                    let by = str_prop(item, "artistName")?;
+                    let collection = RELEASE_SUFFIX
+                        .replace(str_prop(item, "collectionName")?.unwrap_or(""), "")
+                        .into_owned();
+                    let (Some(art), Some(by)) = (art, by) else {
+                        continue;
+                    };
+                    if art.is_empty() || !art.contains("100x100bb") || by.is_empty() {
+                        continue;
+                    }
+                    let collection_matches =
+                        SongIdentity::same_text(release, artist, &collection, by, Some(&album_titles()))
+                            .is_same()
+                            || (has_stripped
+                                && SongIdentity::same_text(
+                                    stripped,
+                                    artist,
+                                    &collection,
+                                    by,
+                                    Some(&album_titles()),
+                                )
+                                .is_same());
+                    if !collection_matches {
+                        continue;
+                    }
+                    if single {
+                        let track = str_prop(item, "trackName")?.unwrap_or("");
+                        let track_matches =
+                            SongIdentity::same_text(release, artist, track, by, Some(&album_titles()))
+                                .is_same()
+                                || (has_stripped
+                                    && SongIdentity::same_text(
+                                        stripped,
+                                        artist,
+                                        track,
+                                        by,
+                                        Some(&album_titles()),
+                                    )
+                                    .is_same());
+                        if !track_matches {
+                            continue;
+                        }
+                    }
+                    // The explicit and clean releases share a cover almost always; the explicit one
+                    // first, since that is the one a library usually holds.
+                    if str_prop(item, "collectionExplicitness")? == Some("cleaned") {
+                        clean.get_or_insert_with(|| art.to_string());
+                        continue;
+                    }
+                    return Ok(Some(art.to_string()));
                 }
-                if !SongIdentity::same_text(release, artist, &collection, by, Some(&album_titles())).is_same()
-                {
-                    continue;
+                Ok(clean)
+            };
+            match attempt.await {
+                Ok(Some(found)) => return Some(found),
+                Ok(None) => {}
+                Err(e) => {
+                    debug!("iTunes master search failed for {artist} - {release}: {e}");
                 }
-                if single
-                    && !SongIdentity::same_text(
-                        release,
-                        artist,
-                        str_prop(item, "trackName")?.unwrap_or(""),
-                        by,
-                        Some(&album_titles()),
-                    )
-                    .is_same()
-                {
-                    continue;
-                }
-                // The explicit and clean releases share a cover almost always; the explicit one
-                // first, since that is the one a library usually holds.
-                if str_prop(item, "collectionExplicitness")? == Some("cleaned") {
-                    clean.get_or_insert_with(|| art.to_string());
-                    continue;
-                }
-                return Ok(Some(art.to_string()));
-            }
-            Ok(clean)
-        };
-        match attempt.await {
-            Ok(url) => url,
-            Err(e) => {
-                debug!("iTunes master search failed for {artist} - {release}: {e}");
-                None
             }
         }
+        None
     }
 
     /// Issue a search and rank the up-to-5 results by closeness of the artist
@@ -789,12 +885,30 @@ impl ITunesCoverArtLookup {
         expected_artist: &str,
         release: Option<&str>,
     ) -> Option<String> {
+        let base_url = format!(
+            "{}/search?term={}&entity={entity}&limit=5",
+            self.base,
+            dotnet::escape_data_string(term)
+        );
+        for url in self.storefront_urls(&base_url).await {
+            if let Some(hit) = self
+                .search_and_score_url(&url, term, expected_artist, release)
+                .await
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    async fn search_and_score_url(
+        &self,
+        url: &str,
+        term: &str,
+        expected_artist: &str,
+        release: Option<&str>,
+    ) -> Option<String> {
         let attempt = async {
-            let url = format!(
-                "{}/search?term={}&entity={entity}&limit=5",
-                self.base,
-                dotnet::escape_data_string(term)
-            );
             // Unpaced while Deezer answers Octo's searches; while Apple answers them, this search
             // takes its turn with them so the whole of Octo stays within Apple's rate.
             let pace = &self.pace;
@@ -802,7 +916,7 @@ impl ITunesCoverArtLookup {
             if paced {
                 let _ = pace.turn(AppleClass::Cover).await;
             }
-            let resp = self.get(&url).await?;
+            let resp = self.get(url).await?;
             if paced {
                 if matches!(resp.status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
                     pace.refused_by_apple();
@@ -911,6 +1025,7 @@ impl ICoverArtSource for ITunesCoverArtLookup {
                 let album = routing
                     .album
                     .as_deref()
+                    .filter(|s| !s.trim().is_empty())
                     .or(routing.title.as_deref())
                     .unwrap_or("")
                     .trim();
@@ -926,6 +1041,19 @@ impl ICoverArtSource for ITunesCoverArtLookup {
                     .await
                 {
                     return self.download_hi_res(&hit).await;
+                }
+                let stripped = RELEASE_SUFFIX.replace(album, "");
+                let stripped = stripped.trim();
+                if !stripped.is_empty() && stripped != album {
+                    if let Some(hit) = self
+                        .search_and_score(&format!("{artist} {stripped}"), "album", artist, Some(stripped))
+                        .await
+                    {
+                        return self.download_hi_res(&hit).await;
+                    }
+                    if let Some(bytes) = self.search_song_fallback(artist, stripped).await {
+                        return Some(bytes);
+                    }
                 }
                 self.search_song_fallback(artist, album).await
             }

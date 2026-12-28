@@ -1,3 +1,9 @@
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -1397,4 +1403,54 @@ async fn a_joined_background_build_turns_urgent() {
     assert!(build.await.is_ok());
     assert!(asked.await.is_ok());
     assert!(charts.service.inner.urgent.lock().is_empty());
+}
+
+#[tokio::test]
+async fn match_library_falls_back_to_catalog_names_when_own_language_lookup_misses() {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::library::LibraryMatchCache;
+    use crate::services::local::LocalSongMapping;
+    use crate::services::local::test_support::FakeLocalLibrary;
+
+    let library = FakeLocalLibrary::default();
+    library.own_named.lock().push(LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let cache = LibraryMatchCache::new().with_filed_names(Arc::new(library));
+    let session = cache.session_for_tests("alice", "top");
+    let rows = vec![top(1, "Jay Chou", "Rice Field")];
+
+    let found = TopSongsService::match_library_with(
+        &rows,
+        |query, _| async move {
+            if query == "Jay Chou Rice Field" {
+                Some(vec![json!({
+                    "id": "cat-rice",
+                    "artist": "Jay Chou",
+                    "title": "Rice Field",
+                    "album": "Capricorn",
+                    "duration": 223
+                })])
+            } else {
+                Some(Vec::new())
+            }
+        },
+        &session,
+    )
+    .await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].as_ref().and_then(|song| song["id"].as_str()),
+        Some("cat-rice")
+    );
 }

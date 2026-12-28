@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use octo_core::i18n::Lang;
+
 use super::super::import_keys::ImportKeys;
 use super::super::test_support::row;
 use super::*;
@@ -157,8 +159,8 @@ async fn a_library_that_cannot_be_read_keeps_what_the_last_match_found() {
     assert!(!matcher.match_tracks(&mut tracks).await);
     assert_eq!(tracks[0].library_id.as_deref(), Some("kept"));
     assert_eq!(
-        matcher.problem().as_deref(),
-        Some(ImportMatcher::CANNOT_READ_LIBRARY_BASE)
+        matcher.problem().map(|words| words.render(Lang::En)).as_deref(),
+        Some("Octo could not read your Navidrome library, so it cannot tell which songs you have.")
     );
 }
 
@@ -181,6 +183,17 @@ fn failing(kind: FailureKind, deep: bool) -> ReadAll {
     })
 }
 
+/// A walk that fails with `kind` while reading in `sort` order.
+fn failing_by(kind: FailureKind, sort: SongSort) -> ReadAll {
+    Arc::new(move |_sink: PageSink| {
+        let kind = kind.clone();
+        Box::pin(async move {
+            let failure: Result<WalkEnd, (WalkFailure, bool)> = Err((WalkFailure { kind, sort }, false));
+            failure
+        })
+    })
+}
+
 /// The problem keeps its clause and adds what Octo knows of why; a missing sign-in keeps the
 /// sentence that names it.
 /// Fails without: `import_matcher.rs`.
@@ -197,7 +210,7 @@ async fn a_library_that_cannot_be_read_says_why_after_its_clause() {
     assert!(!matcher.match_tracks(&mut tracks).await);
 
     assert_eq!(
-        matcher.problem().as_deref(),
+        matcher.problem().map(|words| words.render(Lang::En)).as_deref(),
         Some(
             "Octo could not read your Navidrome library, so it cannot tell which songs you have. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it."
         )
@@ -206,9 +219,53 @@ async fn a_library_that_cannot_be_read_says_why_after_its_clause() {
     let signed_out = ImportMatcher::with_reader(failing(FailureKind::NoSignIn, false));
     assert!(!signed_out.match_tracks(&mut tracks).await);
     assert_eq!(
-        signed_out.problem().as_deref(),
-        Some(ImportMatcher::CANNOT_READ_LIBRARY)
+        signed_out
+            .problem()
+            .map(|words| words.render(Lang::En))
+            .as_deref(),
+        Some(
+            "Octo could not read your Navidrome library, so it cannot tell which songs you have. Octo needs a Navidrome admin sign-in, set under Music server."
+        )
     );
+}
+
+/// Every reason the library could not be read says the same in English as the walk's own
+/// words after the clause, and in Russian with no Latin outside names and the setting.
+/// Fails without: `import_matcher.rs`.
+#[tokio::test]
+async fn every_library_problem_reads_as_the_walk_says_and_in_russian() {
+    let refused = |line: &str, start: usize| FailureKind::Refused {
+        start,
+        status: 500,
+        line: line.to_string(),
+    };
+    let mut allowed = octo_core::i18n::brands();
+    allowed.push("ND_DEVOFFSETOPTIMIZE".to_string());
+    for (kind, sort) in [
+        (refused("ambiguous column name: id", 0), SongSort::RecentlyAdded),
+        (refused("boom", 10), SongSort::Id),
+        (FailureKind::Repeated { start: 3 }, SongSort::RecentlyAdded),
+        (FailureKind::Moved { start: 3 }, SongSort::Id),
+        (FailureKind::Network("down".to_string()), SongSort::Id),
+    ] {
+        let failure = WalkFailure {
+            kind: kind.clone(),
+            sort,
+        };
+        let matcher = ImportMatcher::with_reader(failing_by(kind, sort));
+        let mut tracks = vec![track("A", "B", Some(200), None)];
+        assert!(!matcher.match_tracks(&mut tracks).await);
+        let problem = matcher.problem().expect("a problem");
+        let walk_says = failure.detail().map_or(
+            "Octo could not read your Navidrome library, so it cannot tell which songs you have.".to_string(),
+            |detail| {
+                format!("Octo could not read your Navidrome library, so it cannot tell which songs you have. {detail}")
+            },
+        );
+        assert_eq!(problem.render(Lang::En), walk_says, "{failure:?}");
+        let russian = problem.render(Lang::Ru);
+        assert_eq!(octo_core::i18n::latin_left(&russian, &allowed), None, "{russian}");
+    }
 }
 
 /// A walk that restarts hands the matcher a library with no song twice.
@@ -1358,4 +1415,220 @@ async fn learning_reads_an_unreadable_library_again_only_after_an_answer() {
     );
     matcher.learn_isrcs(std::slice::from_ref(&b)).await;
     assert_eq!(reads.load(Ordering::SeqCst), 2, "nothing learned, no read");
+}
+
+#[test]
+fn video_length_only_youtube_entry_still_matches_owned_studio_track() {
+    let index = LibraryIndex::new([r("lib-1", "JAEGER", "Overdue", 203)]);
+    let mut yt_video = track("JAEGER", "Overdue", Some(255), None);
+    yt_video.video_id = Some("dQw4w9WgXcQ".into());
+    yt_video.video_length_only = true;
+    assert_eq!(
+        found(&index, &yt_video),
+        Some("lib-1"),
+        "an official video with a 52s intro must still match the owned studio copy"
+    );
+}
+
+#[tokio::test]
+async fn a_song_filed_in_its_own_language_is_found_by_a_lists_names() {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::local::LocalSongMapping;
+    use crate::services::local::test_support::FakeLocalLibrary;
+
+    let filed = LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let library = FakeLocalLibrary::default();
+    library.own_named.lock().push(filed);
+    let rows = || vec![r("rice", "周杰倫", "稻香", 223)];
+    let listed = || vec![track("Jay Chou", "Rice Field", Some(223), Some("Capricorn"))];
+
+    let mut tracks = listed();
+    let matcher = matcher_over(rows()).with_filed_names(Arc::new(library));
+    assert!(matcher.match_tracks(&mut tracks).await);
+    assert_eq!(tracks[0].library_id.as_deref(), Some("rice"));
+
+    let mut tracks = listed();
+    assert!(matcher_over(rows()).match_tracks(&mut tracks).await);
+    assert_eq!(tracks[0].library_id, None);
+}
+
+#[tokio::test]
+async fn a_list_row_still_matches_catalog_library_copy_when_own_language_mapping_misses() {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::local::LocalSongMapping;
+    use crate::services::local::test_support::FakeLocalLibrary;
+
+    let filed = LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let library = FakeLocalLibrary::default();
+    library.own_named.lock().push(filed);
+
+    let catalog_rows = vec![r("cat-rice", "Jay Chou", "Rice Field", 223)];
+    let mut tracks = vec![track("Jay Chou", "Rice Field", Some(223), Some("Capricorn"))];
+    let matcher = matcher_over(catalog_rows).with_filed_names(Arc::new(library));
+    assert!(matcher.match_tracks(&mut tracks).await);
+    assert_eq!(tracks[0].library_id.as_deref(), Some("cat-rice"));
+}
+
+#[tokio::test]
+async fn outage_hold_releases_isrc_after_max_outage_rounds_without_deadlocking() {
+    let matcher =
+        matcher_over(vec![]).with_isrc_recordings(Arc::new(|_isrc: String| Box::pin(async { None })));
+    let song = with_isrc(track("Portishead", "Roads", Some(305), None), "GBAAA9400010");
+
+    // Rounds 1 and 2 hold the song in waiting_on_music_database and answer Unanswered.
+    for round in 1..ImportMatcher::MAX_ISRC_OUTAGE_ROUNDS {
+        assert_eq!(
+            matcher.owned_by_isrc("alice", &song).await,
+            IsrcOwnership::Unanswered,
+            "round {round} still holds"
+        );
+        assert_eq!(
+            matcher.waiting_on_music_database(std::slice::from_ref(&song)),
+            HashSet::from([0]),
+            "round {round} stays in waiting_on_music_database"
+        );
+    }
+
+    // Round 3 reaches MAX_ISRC_OUTAGE_ROUNDS: released from outage hold and returns Missing.
+    assert_eq!(
+        matcher.owned_by_isrc("alice", &song).await,
+        IsrcOwnership::Missing,
+        "round 3 releases the ISRC so the import queue moves forward"
+    );
+    assert!(
+        matcher
+            .waiting_on_music_database(std::slice::from_ref(&song))
+            .is_empty(),
+        "released ISRC is no longer held in waiting_on_music_database"
+    );
+}
+
+#[tokio::test]
+async fn isrc_lookup_gave_up_resolves_as_empty_instead_of_unanswered() {
+    use crate::services::fingerprint::music_brainz_client::{MusicBrainzClient, code_question};
+
+    let client = Arc::new(MusicBrainzClient::with_base_url(
+        url::Url::parse("http://127.0.0.1:9/ws/2/").expect("parses"),
+    ));
+    let question = code_question("GBAAA9999999").expect("valid isrc");
+    client.leave_settled(&question, None, std::time::Duration::from_secs(1));
+    let ask = isrc_recordings_from(client);
+    assert_eq!(
+        ask("GBAAA9999999".into()).await,
+        Some(Vec::new()),
+        "GaveUp from MusicBrainz must resolve as empty, never None"
+    );
+}
+
+#[tokio::test]
+async fn multi_song_outage_releases_entire_playlist_after_three_rounds_and_recovers_when_mb_answers() {
+    let answers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let on = answers.clone();
+    let asks = Arc::new(AtomicUsize::new(0));
+    let counted = asks.clone();
+    // Seed library with song 5 tagged ONLY by MusicBrainz recording ID (different title, no ISRC),
+    // proving ISRC->recording identification works immediately upon recovery.
+    let lib_song_5 = tagged_with(r("lib-song-5", "Band", "Track 06", 200), "rec-song-5");
+    let matcher = matcher_over(vec![lib_song_5]).with_isrc_recordings(Arc::new(move |isrc: String| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let answer = on.load(Ordering::SeqCst).then(|| {
+            if isrc == "GBAAA9400005" {
+                vec![IsrcRecording {
+                    id: "rec-song-5".into(),
+                    title: "Song 5".into(),
+                    seconds: Some(200),
+                }]
+            } else {
+                Vec::new()
+            }
+        });
+        Box::pin(async move { answer })
+    }));
+    let songs: Vec<ImportTrack> = (0..30)
+        .map(|i| {
+            with_isrc(
+                track("Band", &format!("Song {i}"), Some(200), None),
+                &format!("GBAAA94{i:05}"),
+            )
+        })
+        .collect();
+    let all_indices: HashSet<usize> = (0..30).collect();
+
+    // Rounds 1 and 2: each learn_isrcs probe fails once and holds all 30 songs.
+    for round in 1..ImportMatcher::MAX_ISRC_OUTAGE_ROUNDS {
+        assert!(matcher.learn_isrcs(&songs).await.failed);
+        assert_eq!(
+            matcher.waiting_on_music_database(&songs),
+            all_indices,
+            "round {round} holds all 30 songs"
+        );
+    }
+
+    // Round 3: releases ALL 30 songs immediately in O(1) outage rounds, not O(N).
+    assert!(matcher.learn_isrcs(&songs).await.failed);
+    assert!(
+        matcher.waiting_on_music_database(&songs).is_empty(),
+        "round 3 releases all 30 songs"
+    );
+    let asks_before = asks.load(Ordering::SeqCst);
+    for song in &songs {
+        assert_eq!(matcher.owned_by_isrc("alice", song).await, IsrcOwnership::Missing);
+    }
+    assert_eq!(
+        asks.load(Ordering::SeqCst),
+        asks_before,
+        "released owned_by_isrc must not fire doomed MusicBrainz probes per song"
+    );
+    assert!(
+        matcher.has_pending_isrcs(&songs),
+        "pending_isrcs still allows background probes to detect MusicBrainz recovery"
+    );
+
+    // When MusicBrainz answers again, recovery resets outage_rounds = 0 and resolves ISRC ownership accurately.
+    answers.store(true, Ordering::SeqCst);
+    let recovered = matcher.learn_isrcs(&songs).await;
+    assert!(recovered.settled > 0);
+    assert!(!matcher.music_database_out());
+    assert_eq!(
+        matcher.owned_by_isrc("alice", &songs[5]).await,
+        IsrcOwnership::Owned("lib-song-5".into()),
+        "recovered MusicBrainz ISRC lookup must match library track by recording ID"
+    );
+
+    // A later outage starts fresh from round 0 (holds again on rounds 1..2).
+    answers.store(false, Ordering::SeqCst);
+    let fresh_song = with_isrc(track("Band", "Fresh Song", Some(200), None), "GBAAA9999001");
+    assert_eq!(
+        matcher.owned_by_isrc("alice", &fresh_song).await,
+        IsrcOwnership::Unanswered,
+        "after recovery reset, a new outage holds on round 1"
+    );
+    assert_eq!(
+        matcher.waiting_on_music_database(std::slice::from_ref(&fresh_song)),
+        HashSet::from([0])
+    );
 }

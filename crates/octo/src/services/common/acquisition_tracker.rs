@@ -17,6 +17,8 @@ use octo_core::common::Clock;
 use octo_core::common::acquisition_tracker::{fraction_of, user_safe};
 use octo_core::common::dotnet::{self, compare_ordinal_ignore_case, eq_ignore_case, to_lower_invariant};
 use octo_core::models::download::{AcquisitionCandidate, AcquisitionEvent, AcquisitionHeard};
+use octo_core::settings::SettingsStore;
+#[cfg(test)]
 use octo_media::tags::TagFile;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -24,8 +26,10 @@ use tracing::{debug, info};
 
 use super::SoulseekHoldStore;
 use crate::services::framework::DotnetDictionary;
-use crate::services::library::NavidromeSongPathResolver;
+use crate::services::gate::library_read::open_tags;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::local::ILocalLibraryService;
+use crate::services::outside_music::{SAVES_OFF_WAITING, outside_saves};
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// Where one acquisition has got to. Sent to clients in lower case.
@@ -129,6 +133,9 @@ pub struct AcquisitionSnapshot {
     /// The row's copy plays from where it waits aside for Lidarr's download of its artist: it is
     /// still waiting, whatever its state says.
     pub waits_aside: bool,
+    /// The row is parked waiting for a closed music or members folder: it is never pruned while
+    /// parked and renders as waiting on activity views.
+    pub parked: bool,
     /// Some heart of the person asking can be taken back on this row (what the Remove control
     /// reads). A person's list sets it for them alone; the dashboard's list sets it when anyone's
     /// heart of the row can be taken back.
@@ -144,6 +151,16 @@ pub struct OpenRow {
     pub owners: Vec<String>,
     /// A hold record of it is live.
     pub held: bool,
+}
+
+/// Facts of an in-progress row cancelled by an admin, returned so the coordinator can cancel
+/// child tracks and release every owner's holds/follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledRow {
+    pub kind: String,
+    pub owners: Vec<String>,
+    /// Child `(provider, external_id)` keys belonging to an album claim (empty for songs).
+    pub album_songs: Vec<(String, String)>,
 }
 
 /// A song of a hearted album whose row has not ended.
@@ -267,7 +284,7 @@ pub type LoggedAfterEndListener = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Clone)]
 pub struct TrackerServices {
     pub identity: NavidromeIdentityService,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub library: Arc<dyn ILocalLibraryService>,
 }
 
@@ -377,6 +394,10 @@ struct Entry {
     /// The row's copy waits aside: the row never expires and never falls to the cap meanwhile.
     aside: bool,
 
+    /// The row is parked waiting for a closed folder: the row never expires and never falls to
+    /// the cap meanwhile.
+    parked: bool,
+
     /// What the shim's round says over the row's own line while YouTube cannot be asked: shown
     /// only while the row is held and unfinished, never kept by a hold record.
     shim_note: Option<String>,
@@ -450,9 +471,10 @@ impl Entry {
         matches!(self.state, AcquisitionState::Done | AcquisitionState::Failed)
     }
 
-    /// The row waits for work, so time never takes it: a hold, or a copy waiting aside.
+    /// The row waits for work, so time never takes it: a hold, a copy waiting aside, or a parked
+    /// request waiting on a closed folder.
     fn waits(&self) -> bool {
-        self.held || self.aside
+        self.held || self.aside || self.parked
     }
 }
 
@@ -482,6 +504,9 @@ struct State {
     albums: DotnetDictionary<AlbumClaim>,
     /// Rows a taken-back heart hides from its person until its cleanup: (row key, lower-case name).
     taken_back: std::collections::HashSet<(String, String)>,
+    /// Row keys explicitly cancelled by an admin with cancellation timestamp, cleared when the row
+    /// is newly started again or pruned after `STALLED_RETENTION`.
+    cancelled_keys: std::collections::HashMap<String, DateTime<Utc>>,
 }
 
 /// Live progress of every hearted download, from the moment the star is accepted until a while
@@ -514,6 +539,7 @@ pub struct AcquisitionTracker {
     /// Whether anything still fetches a song for a person, asked when a withdrawn turn lets go of
     /// the last claim on a want whose failure was left unheard; None answers no.
     fetches: Mutex<Option<Fetches>>,
+    saves: Mutex<Option<Arc<SettingsStore>>>,
 }
 
 thread_local! {
@@ -621,7 +647,7 @@ fn blank(value: &str) -> bool {
 async fn own_names(path: &str) -> Option<(String, String)> {
     let path = path.to_string();
     tokio::task::spawn_blocking(move || {
-        let file = TagFile::open(&path).ok()?;
+        let file = open_tags(&path).ok()?;
         let artist = file
             .first_performer()
             .filter(|a| !blank(a))
@@ -706,6 +732,7 @@ impl AcquisitionTracker {
             stamp: std::sync::atomic::AtomicI64::new(0),
             visibility: Mutex::new(None),
             fetches: Mutex::new(None),
+            saves: Mutex::new(None),
         }
     }
 
@@ -713,6 +740,19 @@ impl AcquisitionTracker {
     /// after the chain that failed has gone asks it, so the want it held does not wait for nothing.
     pub fn use_fetches(&self, fetches: Fetches) {
         *self.fetches.lock() = Some(fetches);
+    }
+
+    /// The settings whose Outside music mode the rows read: while this server does not save songs
+    /// found online, a row still waiting says so.
+    pub fn use_settings(&self, settings: Arc<SettingsStore>) {
+        *self.saves.lock() = Some(settings);
+    }
+
+    fn saves_off(&self) -> bool {
+        self.saves
+            .lock()
+            .as_ref()
+            .is_some_and(|settings| outside_saves(&settings.current()).is_err())
     }
 
     /// Which libraries a person sees. A file that landed in a library shows up as that person's
@@ -918,6 +958,7 @@ impl AcquisitionTracker {
         let stamp = self.tick();
         let mut state = self.state.lock();
         let key = key_of(provider, external_id);
+        state.cancelled_keys.remove(&key);
         if fresh_ask && let Some(asker) = requested_by.filter(|user| !blank(user)) {
             state
                 .taken_back
@@ -1072,11 +1113,59 @@ impl AcquisitionTracker {
         if still_held {
             return;
         }
+        self.let_row_go(provider, external_id);
+    }
+
+    /// Lets a held row go back to the usual rules: what kept it has ended.
+    pub fn let_row_go(&self, provider: &str, external_id: &str) {
         let mut state = self.state.lock();
         if let Some(entry) = state.entries.get_mut(&key_of(provider, external_id)) {
             entry.held = false;
             entry.keep_anyway = false;
             entry.shim_note = None;
+        }
+    }
+
+    /// Marks the row as parked waiting on a closed folder so retention and capacity pruning keep
+    /// it until the folder reopens, and sets its waiting line.
+    pub fn park_row(&self, provider: &str, external_id: &str, note: &str) {
+        if blank(provider) || blank(external_id) {
+            return;
+        }
+        let now = self.now();
+        let mut state = self.state.lock();
+        let entry = open(&mut state, provider, external_id, false, now);
+        if entry.finished() {
+            return;
+        }
+        entry.parked = true;
+        entry.state = AcquisitionState::Queued;
+        entry.progress = None;
+        let note = Some(note.trim().to_string()).filter(|n| !n.is_empty());
+        if entry.note != note {
+            add(
+                entry,
+                now,
+                acquisition_event_kinds::NOTE,
+                note.as_deref().unwrap_or("Waiting"),
+                None,
+                None,
+            );
+        }
+        entry.note = note;
+        entry.updated_at = now;
+        prune(&mut state, now);
+    }
+
+    /// Clears the parked flag on an acquisition row once its request resumes, ends, or is taken
+    /// back.
+    pub fn unpark_row(&self, provider: &str, external_id: &str) {
+        if blank(provider) || blank(external_id) {
+            return;
+        }
+        let mut state = self.state.lock();
+        if let Some(entry) = state.entries.get_mut(&key_of(provider, external_id)) {
+            entry.parked = false;
         }
     }
 
@@ -1118,6 +1207,101 @@ impl AcquisitionTracker {
             owners: entry.owners.clone(),
             held: entry.held,
         })
+    }
+
+    /// Whether `provider:external_id` was explicitly cancelled by an admin and not restarted since.
+    pub fn was_cancelled(&self, provider: &str, external_id: &str) -> bool {
+        if blank(provider) || blank(external_id) {
+            return false;
+        }
+        self.state
+            .lock()
+            .cancelled_keys
+            .contains_key(&key_of(provider, external_id))
+    }
+
+    /// Cancels and removes an in-progress row (or album claim) identified by `key` (`provider:id`).
+    /// Finished rows (`Done` or `Failed`) are never cancelled here and return `None`.
+    pub fn cancel_row(&self, key: &str) -> Option<CancelledRow> {
+        let (provider, external_id) = key.trim().split_once(':')?;
+        if blank(provider) || blank(external_id) {
+            return None;
+        }
+        let now = self.now();
+        let normalized = key_of(provider, external_id);
+        let (cancelled, ended) = {
+            let mut state = self.state.lock();
+            let open_entry = state
+                .entries
+                .get(&normalized)
+                .is_some_and(|entry| !entry.finished());
+            let has_album_claim = state.albums.contains_key(&normalized);
+            if !open_entry && !has_album_claim {
+                return None;
+            }
+            state.cancelled_keys.insert(normalized.clone(), now);
+            state.taken_back.retain(|(k, _)| k != &normalized);
+            let album_keys: Vec<String> = state
+                .albums
+                .iter()
+                .filter(|(_, claim)| claim.track_keys.iter().any(|k| k == &normalized))
+                .map(|(album, _)| album.clone())
+                .collect();
+            let removed = open_entry.then(|| state.entries.remove(&normalized)).flatten();
+            let claim = state.albums.remove(&normalized);
+            let kind = removed
+                .as_ref()
+                .map(|entry| entry.kind.clone())
+                .unwrap_or_else(|| acquisition_kinds::ALBUM.to_string());
+            let mut owners: Vec<String> = Vec::new();
+            if let Some(entry) = &removed {
+                for owner in &entry.owners {
+                    add_owner(&mut owners, Some(owner));
+                }
+            }
+            let mut album_songs = Vec::new();
+            if let Some(claim) = claim {
+                for owner in &claim.owners {
+                    add_owner(&mut owners, Some(owner));
+                }
+                for child_key in claim.track_keys {
+                    if let Some((cp, cid)) = child_key.split_once(':') {
+                        album_songs.push((cp.to_string(), cid.to_string()));
+                    }
+                }
+            }
+            let ended = removed.map(|entry| {
+                let wants = entry
+                    .wants
+                    .iter()
+                    .map(|want| WantEnd {
+                        person: want.person.clone(),
+                        outcome: WantOutcome::Left,
+                    })
+                    .collect();
+                AcquisitionEnd {
+                    key: normalized.clone(),
+                    artist: entry.artist.clone(),
+                    title: entry.title.clone(),
+                    done: false,
+                    library_id: None,
+                    album_keys,
+                    path: None,
+                    already_there: false,
+                    wants,
+                }
+            });
+            (
+                CancelledRow {
+                    kind,
+                    owners,
+                    album_songs,
+                },
+                ended,
+            )
+        };
+        self.raise(ended);
+        Some(cancelled)
     }
 
     /// `user` took back their heart of an acquisition whose row stays held for someone else: they
@@ -1419,6 +1603,7 @@ impl AcquisitionTracker {
         let now = self.now();
         let mut state = self.state.lock();
         let key = key_of(provider, album_id);
+        state.cancelled_keys.remove(&key);
         if !state.albums.contains_key(&key) {
             state.albums.set(
                 key.clone(),
@@ -1592,14 +1777,27 @@ impl AcquisitionTracker {
         let now = self.now();
         self.update(provider, external_id, true, |entry| {
             let was = entry.state;
+            let source = source.filter(|s| !blank(s));
+            let source_changed = source.is_some_and(|next| {
+                entry
+                    .source
+                    .as_deref()
+                    .is_some_and(|prev| !blank(prev) && !eq_ignore_case(prev, next))
+            });
             // Back to looking means the last transfer is gone, whatever it had reached.
             if matches!(state, AcquisitionState::Queued | AcquisitionState::Searching) {
                 entry.bytes_done = None;
                 entry.bytes_total = None;
             }
+            let reentered_search = matches!(state, AcquisitionState::Queued | AcquisitionState::Searching)
+                && !matches!(was, AcquisitionState::Searching);
+            if source_changed || reentered_search {
+                entry.quality = None;
+                entry.peer = None;
+            }
             entry.state = state;
             entry.progress = None;
-            if let Some(source) = source.filter(|s| !blank(s)) {
+            if let Some(source) = source {
                 entry.source = Some(source.to_string());
             }
             if let Some(note) = note.filter(|n| !blank(n) && entry.note.as_deref() != Some(n.trim())) {
@@ -1676,11 +1874,19 @@ impl AcquisitionTracker {
     ) {
         let now = self.now();
         self.update(provider, external_id, true, |entry| {
+            let source = source.filter(|s| !blank(s));
+            let source_changed = source.is_some_and(|next| {
+                entry
+                    .source
+                    .as_deref()
+                    .is_some_and(|prev| !blank(prev) && !eq_ignore_case(prev, next))
+            });
+            if source_changed {
+                entry.quality = None;
+                entry.peer = None;
+            }
             if entry.state != AcquisitionState::Downloading {
-                let from = source
-                    .filter(|s| !blank(s))
-                    .map(str::to_string)
-                    .or_else(|| entry.source.clone());
+                let from = source.map(str::to_string).or_else(|| entry.source.clone());
                 let text = match (&from, &entry.peer) {
                     (None, _) => "Downloading".to_string(),
                     (Some(from), Some(who)) if from == "Soulseek" => {
@@ -1699,7 +1905,7 @@ impl AcquisitionTracker {
                 );
             }
             entry.state = AcquisitionState::Downloading;
-            if let Some(source) = source.filter(|s| !blank(s)) {
+            if let Some(source) = source {
                 entry.source = Some(source.to_string());
             }
             entry.bytes_done = bytes_done.filter(|b| *b >= 0);
@@ -2160,6 +2366,7 @@ impl AcquisitionTracker {
         }
         let line = newest_line(entry, false)?;
         entry.shim_note = None;
+        entry.parked = false;
         entry.state = AcquisitionState::Failed;
         entry.progress = None;
         entry.error = Some(line);
@@ -2353,6 +2560,12 @@ impl AcquisitionTracker {
         else {
             return;
         };
+        if entry.state != AcquisitionState::Searching {
+            entry.bytes_done = None;
+            entry.bytes_total = None;
+            entry.progress = None;
+        }
+        entry.state = AcquisitionState::Searching;
         entry.quality = candidate.quality();
         entry.peer = candidate.peer.clone();
         entry.updated_at = now;
@@ -2377,6 +2590,7 @@ impl AcquisitionTracker {
 
     /// One row with its whole log, when this user may see it (or anyone, for None).
     pub fn detail(&self, key: &str, username: Option<&str>) -> Option<AcquisitionSnapshot> {
+        let saves_off = self.saves_off();
         let state = self.state.lock();
         let entry = state.entries.get(key)?;
         if let Some(username) = username
@@ -2393,6 +2607,9 @@ impl AcquisitionTracker {
         let mut shown = snapshot(entry, ahead_of(entry, &running), true);
         if let Some(username) = username {
             as_wanted_by(&mut shown, entry, username);
+        }
+        if saves_off && waits_for_saves(entry, &shown) {
+            shown.note = Some(SAVES_OFF_WAITING.to_string());
         }
         Some(shown)
     }
@@ -2467,6 +2684,7 @@ impl AcquisitionTracker {
     }
 
     fn read(&self, username: Option<&str>) -> Vec<AcquisitionSnapshot> {
+        let saves_off = self.saves_off();
         let now = self.now();
         let mut state = self.state.lock();
         prune(&mut state, now);
@@ -2488,6 +2706,9 @@ impl AcquisitionTracker {
                 let mut shown = snapshot(entry, ahead_of(entry, &running), false);
                 if let Some(username) = username {
                     as_wanted_by(&mut shown, entry, username);
+                }
+                if saves_off && waits_for_saves(entry, &shown) {
+                    shown.note = Some(SAVES_OFF_WAITING.to_string());
                 }
                 shown
             })
@@ -2919,6 +3140,7 @@ fn open<'a>(
         entry.keep_anyway = false;
         entry.aside_line = None;
         entry.aside = false;
+        entry.parked = false;
         entry.shim_note = None;
         entry.settled = false;
         entry.moved_to = None;
@@ -2959,6 +3181,7 @@ fn open<'a>(
                 done_line: None,
                 aside_line: None,
                 aside: false,
+                parked: false,
                 shim_note: None,
                 wants: Vec::new(),
                 told: None,
@@ -3075,6 +3298,7 @@ fn mark_done(entry: &mut Entry, now: DateTime<Utc>, library_id: Option<&str>) {
     entry.state = AcquisitionState::Done;
     entry.progress = None;
     entry.error = None;
+    entry.parked = false;
     entry.shim_note = None;
     entry.note = entry.done_line.clone();
     entry.library_id = entry
@@ -3306,6 +3530,9 @@ fn prune(state: &mut State, now: DateTime<Utc>) {
     for key in stale {
         state.albums.remove(&key);
     }
+    state
+        .cancelled_keys
+        .retain(|_, cancelled_at| now - *cancelled_at < AcquisitionTracker::STALLED_RETENTION);
 
     if state.entries.len() <= AcquisitionTracker::CAPACITY {
         return;
@@ -3399,8 +3626,14 @@ fn snapshot(entry: &Entry, ahead: Option<i32>, with_events: bool) -> Acquisition
         keep_anyway: entry.held && entry.keep_anyway,
         held_tracks: None,
         waits_aside: entry.aside,
+        parked: entry.parked,
         removable: false,
     }
+}
+
+fn waits_for_saves(entry: &Entry, shown: &AcquisitionSnapshot) -> bool {
+    (entry.held || matches!(entry.state, AcquisitionState::Queued))
+        && !matches!(shown.state, AcquisitionState::Done | AcquisitionState::Failed)
 }
 
 /// The row as `person` sees it: where their own want stands, not the row's. A want that landed

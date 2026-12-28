@@ -6,9 +6,12 @@
 //! methods clamp at read time.
 
 pub mod admin;
+pub mod artist_info;
 pub mod audio_muse;
+pub mod backup;
 pub mod deezer;
 pub mod family;
+pub mod gate;
 pub mod generated_playlist;
 pub mod genre;
 pub mod import;
@@ -20,6 +23,7 @@ pub mod listening;
 pub mod metadata;
 pub mod mornye_place;
 pub mod notification;
+pub mod own_library;
 pub mod prefetch;
 pub mod radio_source;
 pub mod restart_tracker;
@@ -38,9 +42,12 @@ use serde::{Deserialize, Serialize};
 use crate::config::{BindWarning, ConfigTree, bind};
 
 pub use admin::AdminSettings;
+pub use artist_info::ArtistInfoSettings;
 pub use audio_muse::AudioMuseSettings;
+pub use backup::BackupSettings;
 pub use deezer::DeezerSettings;
 pub use family::FamilySettings;
+pub use gate::GateSettings;
 pub use generated_playlist::GeneratedPlaylistSettings;
 pub use genre::{
     GenreEmptyBehavior, GenreFallbackSource, GenreMappingSettings, GenreMatchMode, GenreSettings,
@@ -52,21 +59,22 @@ pub use library_action::{
     NoticeKind, UpgradeSourceChoice,
 };
 pub use lidarr::{LidarrCompletionMode, LidarrSettings};
-pub use listen_brainz::ListenBrainzSettings;
+pub use listen_brainz::{ListenBrainzSettings, ListenDestination, is_listen_brainz_itself};
 pub use listening::ListeningSettings;
 pub use metadata::{AnimatedArtMode, LyricsSaveTo, MetadataSettings};
 pub use mornye_place::{MornyePlace, MornyeWrite, finish_mornye_write, prepare_mornye_write};
 pub use notification::NotificationSettings;
+pub use own_library::OwnLibrarySettings;
 pub use prefetch::{PrefetchScope, PrefetchSettings};
 pub use radio_source::RadioSourceSettings;
 pub use restart_tracker::RestartTracker;
-pub use server::ServerSettings;
+pub use server::{ServerMode, ServerSettings, StartupMode};
 pub use soulseek::SoulseekSettings;
 pub use spotiflac::{SpotiflacHeartStep, SpotiflacPlacement, SpotiflacSettings};
 pub use store::{RawConfig, SettingsStore};
 pub use subsonic::{
     DownloadMode, DownloadSource, ExplicitFilter, FolderStructure, HeartDownloadSource, HeartDownloadStep,
-    StorageMode, StreamSource, SubsonicSettings, YouTubeDownloadFormat,
+    OutsideMusic, StorageMode, StreamSource, SubsonicSettings, YouTubeDownloadFormat,
 };
 pub use text::IgnoreCaseSet;
 pub use update::UpdateSettings;
@@ -99,6 +107,10 @@ pub struct AppSettings {
     pub listening: ListeningSettings,
     /// This fork: AudioMuse-AI's Smart Fade plans.
     pub audio_muse: AudioMuseSettings,
+    pub own_library: OwnLibrarySettings,
+    pub gate: GateSettings,
+    pub backup: BackupSettings,
+    pub artist_info: ArtistInfoSettings,
 }
 
 impl AppSettings {
@@ -122,7 +134,7 @@ impl AppSettings {
     }
 
     /// The configuration section names, in registration order.
-    pub const SECTIONS: [&'static str; 21] = [
+    pub const SECTIONS: [&'static str; 25] = [
         "Genre",
         "LibraryActions",
         "GeneratedPlaylists",
@@ -144,6 +156,10 @@ impl AppSettings {
         "Prefetch",
         "Listening",
         "AudioMuse",
+        "OwnLibrary",
+        "Gate",
+        "Backup",
+        "ArtistInfo",
     ];
 
     /// Binds every section from the merged configuration. A value that does not convert
@@ -173,6 +189,10 @@ impl AppSettings {
             prefetch: bind_section(tree, "Prefetch", &mut warnings),
             listening: bind_section(tree, "Listening", &mut warnings),
             audio_muse: bind_section(tree, "AudioMuse", &mut warnings),
+            own_library: bind_section(tree, "OwnLibrary", &mut warnings),
+            gate: bind_section(tree, "Gate", &mut warnings),
+            backup: bind_section(tree, "Backup", &mut warnings),
+            artist_info: bind_section(tree, "ArtistInfo", &mut warnings),
         };
         // Navidrome's address is read without the spaces and trailing slashes it may have been
         // typed with, so every upstream URL Octo builds from it has one slash (a trailing slash

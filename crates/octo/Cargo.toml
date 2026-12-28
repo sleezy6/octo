@@ -16,6 +16,10 @@ doctest = false
 octo-core.workspace = true
 octo-media.workspace = true
 octo-subsonic.workspace = true
+octo-library.workspace = true
+octo-store.workspace = true
+octo-gate-ticket.workspace = true
+octo-action-driver.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
@@ -39,16 +43,19 @@ indexmap.workspace = true
 ipnet.workspace = true
 md-5.workspace = true
 mime_guess.workspace = true
+notify.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
 regex.workspace = true
+rusqlite.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_repr.workspace = true
 sha2.workspace = true
 similar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -67,8 +74,12 @@ rustix.workspace = true
 [dev-dependencies]
 insta.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tempfile.workspace = true
+octo-core = { workspace = true, features = ["pseudo-lang"] }
+octo-media = { workspace = true, features = ["fixtures"] }
 wiremock.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

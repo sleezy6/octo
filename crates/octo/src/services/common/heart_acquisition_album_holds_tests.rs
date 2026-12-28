@@ -3,6 +3,12 @@
 //! is gone fails with its own words; a hearted album resumed from a hold taken before any song
 //! was fetched ends by what its chain brought.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use super::*;
 use crate::services::common::acquisition_tracker::{AcquisitionEnd, AcquisitionSnapshot};
 use crate::services::common::album_heart_store::{AlbumHeart, AlbumHeartStore};
@@ -84,6 +90,9 @@ async fn an_album_chain_that_ends_leaves_a_held_track_waiting_and_keep_anyway_en
                 files: vec![file.lock().clone()],
                 lidarr: Vec::new(),
                 users: Vec::new(),
+                origins: Vec::new(),
+                hold_refusals: 0,
+                mornye_refused: false,
             },
         );
         Ok(false)
@@ -398,6 +407,9 @@ async fn an_album_heart_taken_back_stops_its_chain_unless_another_person_waits_f
                         files: vec![file.lock().clone()],
                         lidarr: Vec::new(),
                         users: Vec::new(),
+                        origins: Vec::new(),
+                        hold_refusals: 0,
+                        mornye_refused: false,
                     },
                 );
             }
@@ -821,6 +833,9 @@ fn night_held(file: &str) -> AcquisitionHeld {
         files: vec![file.to_string()],
         lidarr: Vec::new(),
         users: Vec::new(),
+        origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
     }
 }
 
@@ -1907,6 +1922,9 @@ fn share_goes_then_lands(
                         files: request.place().held_files.clone(),
                         lidarr: Vec::new(),
                         users: Vec::new(),
+                        origins: Vec::new(),
+                        hold_refusals: 0,
+                        mornye_refused: false,
                     },
                 ));
                 continue;

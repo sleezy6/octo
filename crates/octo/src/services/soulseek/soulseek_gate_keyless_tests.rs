@@ -426,6 +426,10 @@ async fn a_keyless_play_gets_a_gate() {
         ahead: false,
         held_files: Vec::new(),
         held_lidarr: Vec::new(),
+        held_origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
+        held_progress: Default::default(),
         origin: Some(AcquisitionOrigin::Play),
         gates: Vec::new(),
         live_gates: Default::default(),
@@ -441,6 +445,10 @@ async fn a_keyless_play_gets_a_gate() {
         names_rerun: false,
         expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds::None,
         lengths: None,
+        judged: None,
+        passes: None,
+        source_state: None,
+        pending_candidate: false,
         lossless_member: None,
     };
     let (provable, _held) = g.walk.backend.own_play_gate(&mut download).await;

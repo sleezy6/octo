@@ -284,6 +284,66 @@ fn create_artist_response_json_format_returns_artist_data() {
     assert_eq!(data["id"], "artist123");
     assert_eq!(data["name"], "Test Artist");
     assert_eq!(data["albumCount"], 2);
+    assert!(
+        data.get("artistImageUrl").is_none(),
+        "missing artistImageUrl must be omitted instead of JSON null: {data}"
+    );
+
+    let mut with_empty = artist.clone();
+    with_empty.image_url = Some(String::new());
+    let empty_json = json_of(&builder().create_artist_response("json", &with_empty, &two_albums()));
+    assert!(
+        empty_json["subsonic-response"]["artist"]
+            .get("artistImageUrl")
+            .is_none()
+    );
+
+    let mut with_url = artist;
+    with_url.image_url = Some("https://cdn.example/artist.jpg".into());
+    let url_json = json_of(&builder().create_artist_response("json", &with_url, &two_albums()));
+    assert_eq!(
+        url_json["subsonic-response"]["artist"]["artistImageUrl"],
+        "https://cdn.example/artist.jpg"
+    );
+    let keys: Vec<&str> = url_json["subsonic-response"]["artist"]
+        .as_object()
+        .expect("an artist")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["id", "name", "coverArt", "albumCount", "artistImageUrl", "album"],
+        "the artist's keys keep the order the recorded answers have"
+    );
+}
+
+#[test]
+fn an_artist_page_says_when_more_albums_are_coming() {
+    let artist = Artist {
+        id: "artist123".into(),
+        name: "Test Artist".into(),
+        ..Default::default()
+    };
+    let page =
+        |format: &str, more| builder().create_artist_page_response(format, &artist, &two_albums(), more);
+
+    let json = json_of(&page("json", true));
+    assert_eq!(json["subsonic-response"]["artist"]["octoAlbumsPending"], true);
+    let root = xml_of(&page("xml", true));
+    assert_eq!(
+        child(&root, "artist").attribute("octoAlbumsPending"),
+        Some("true")
+    );
+
+    let json = json_of(&page("json", false));
+    assert!(
+        json["subsonic-response"]["artist"]
+            .get("octoAlbumsPending")
+            .is_none()
+    );
+    let root = xml_of(&page("xml", false));
+    assert_eq!(child(&root, "artist").attribute("octoAlbumsPending"), None);
 }
 
 #[test]
@@ -1188,6 +1248,46 @@ fn song_rows_keep_their_field_order_and_values() {
 }
 
 #[test]
+fn an_outside_song_with_several_credited_artists_lists_each_with_its_own_id() {
+    let builder = builder();
+    let duet = Song {
+        artist: "Phonk Lord, Missigno".into(),
+        credited_artists: vec!["Phonk Lord".into(), "Missigno".into()],
+        ..external_song()
+    };
+    let row = builder.convert_song_to_json(&duet);
+    assert_eq!(row["artist"], "Phonk Lord, Missigno");
+    assert_eq!(row["displayArtist"], "Phonk Lord, Missigno");
+    assert_eq!(
+        octo_core::json::to_string(&row["artists"]),
+        r#"[{"id":"Artist:Phonk Lord:","name":"Phonk Lord"},{"id":"Artist:Missigno:","name":"Missigno"}]"#
+    );
+    assert_eq!(
+        octo_core::json::to_string(&row["albumArtists"]),
+        r#"[{"id":"Artist:Phonk Lord, Missigno:","name":"Phonk Lord, Missigno"}]"#
+    );
+    assert_eq!(row["artistId"], "Artist:Phonk Lord, Missigno:");
+}
+
+#[test]
+fn an_outside_song_with_one_credited_artist_is_the_same_row_as_without_the_list() {
+    let builder = builder();
+    let plain = external_song();
+    let one = Song {
+        credited_artists: vec!["Massive Attack".into()],
+        ..external_song()
+    };
+    assert_eq!(
+        octo_core::json::to_string(&builder.convert_song_to_json(&one)),
+        octo_core::json::to_string(&builder.convert_song_to_json(&plain)),
+    );
+    assert_eq!(
+        octo_core::json::to_string(&builder.convert_song_to_json(&plain)["artists"]),
+        r#"[{"id":"Artist:Massive Attack:","name":"Massive Attack"}]"#
+    );
+}
+
+#[test]
 fn json_shape_to_xml_follows_opensubsonic_rules() {
     let data = json!({
         "id": "a1",
@@ -1420,6 +1520,7 @@ fn named_facts() -> LibraryActionsFacts<'static> {
         upgrade_sources: "Soulseek",
         album_rule: None,
         split_notes: None,
+        personal_edits: false,
     }
 }
 
@@ -1514,6 +1615,38 @@ fn library_actions_leave_the_album_rule_and_the_split_notes_out_until_there_is_o
     let bare = said(&named_facts());
     assert!(bare.get("albumRule").is_none());
     assert!(bare.get("splitNotes").is_none());
+    assert!(bare.get("personalEdits").is_none());
+
+    let personal = json_of(&builder().create_library_actions_response(
+        &LibraryActionsView {
+            enabled: true,
+            allowed: true,
+            dry_run: false,
+            actions: vec![octo_core::settings::LibraryActionDefinition {
+                action: octo_core::settings::LibraryAction::Delete,
+                enabled: true,
+                ..Default::default()
+            }],
+        },
+        keep,
+        1,
+        false,
+        "Soulseek",
+        false,
+        true,
+        true,
+        &LibraryActionsFacts {
+            personal_edits: true,
+            ..named_facts()
+        },
+    ))["subsonic-response"]["libraryActions"]
+        .clone();
+    assert_eq!(personal["admin"], json!(false));
+    assert_eq!(personal["personalEdits"], json!(true));
+    assert!(
+        personal["actions"].as_array().unwrap().contains(&json!("remove")),
+        "personalEdits caller gets remove offered for health duplicates"
+    );
 
     let note = |songs: &[&str]| SplitNote {
         songs: songs.iter().map(|id| id.to_string()).collect(),
@@ -1828,7 +1961,7 @@ fn extensions_json_adds_octos_own_and_missing_versions() {
     assert_eq!(reply.content_type, "application/json");
     assert_eq!(
         reply.text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2,3]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     // Lyrics choices off and library actions off leave those two out.
     let reply = builder().merge_open_subsonic_extensions(
@@ -1840,7 +1973,7 @@ fn extensions_json_adds_octos_own_and_missing_versions() {
     );
     assert_eq!(
         reply.text(),
-        r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2,3]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     // A failed answer is written back as it was read.
     let failed = r#"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"isn't"}}}"#;
@@ -1882,6 +2015,7 @@ fn extensions_xml_adds_octos_own_and_reindents() {
             "  <openSubsonicExtensions name=\"octoImports\">\n",
             "    <versions>1</versions>\n",
             "    <versions>2</versions>\n",
+            "    <versions>3</versions>\n",
             "  </openSubsonicExtensions>\n",
             "  <openSubsonicExtensions name=\"octoLists\">\n",
             "    <versions>1</versions>\n",
@@ -1914,7 +2048,7 @@ fn the_places_extension_is_listed_last_only_with_place_data() {
     };
     assert_eq!(
         listed(true),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]},{"name":"octoPlaces","versions":[1]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","openSubsonic":true,"openSubsonicExtensions":[{"name":"songLyrics","versions":[1,2]},{"name":"octoLyrics","versions":[1]},{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"octoImports","versions":[1,2,3]},{"name":"octoLists","versions":[1,2]},{"name":"octoPlaces","versions":[1]}]}}"#
     );
     assert!(!listed(false).contains("octoPlaces"));
     let own = builder()
@@ -1972,7 +2106,7 @@ fn extensions_without_an_answer_list_octos_own() {
         builder()
             .merge_open_subsonic_extensions("json", None, None, true, true)
             .text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLyrics","versions":[1]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}]}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"octo","openSubsonicExtensions":[{"name":"octoAcquisitions","versions":[1,2,3,4,5,6]},{"name":"octoLyrics","versions":[1]},{"name":"octoLibraryActions","versions":[1,2,3]},{"name":"songLyrics","versions":[1,2]},{"name":"octoImports","versions":[1,2,3]},{"name":"octoLists","versions":[1,2]}]}}"#
     );
     assert_eq!(
         builder()
@@ -1995,6 +2129,7 @@ fn extensions_without_an_answer_list_octos_own() {
             "  <openSubsonicExtensions name=\"octoImports\">\n",
             "    <versions>1</versions>\n",
             "    <versions>2</versions>\n",
+            "    <versions>3</versions>\n",
             "  </openSubsonicExtensions>\n",
             "  <openSubsonicExtensions name=\"octoLists\">\n",
             "    <versions>1</versions>\n",
@@ -2139,4 +2274,109 @@ fn station_songs_carry_the_station_and_its_entries_in_both_formats() {
     assert_eq!(entries[0].name, "entry");
     assert_eq!(entries[0].attribute("id"), Some("local-1"));
     assert_eq!(entries[0].attribute("title"), Some("Title"));
+}
+
+/// [`TestIds`] for a client of the file facts shape (play:Sub).
+struct FileFactsIds;
+
+impl IdRegistry for FileFactsIds {
+    fn register(&self, routing: SoulseekRouting) -> String {
+        TestIds.register(routing)
+    }
+
+    fn row_facts(&self, _song_id: &str) -> RowFacts {
+        RowFacts::default()
+    }
+
+    fn facts_wanted(&self, _song_id: &str, _wanted: FactsWanted) {}
+
+    fn outside_listed(&self, _song_id: &str) {}
+
+    fn serve_shape(&self) -> ServeShape {
+        ServeShape::FileFacts
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        ServeShape::FileFacts
+    }
+}
+
+fn file_facts_builder() -> SubsonicResponseBuilder {
+    SubsonicResponseBuilder::new(Arc::new(FileFactsIds), &SubsonicSettings::default())
+}
+
+fn outside_track(id: &str, title: &str, track: i32, disc: Option<i32>) -> Song {
+    Song {
+        id: id.into(),
+        title: title.into(),
+        artist: "AC/DC".into(),
+        album: "Live/Loud".into(),
+        track: Some(track),
+        disc_number: disc,
+        is_local: false,
+        ..Default::default()
+    }
+}
+
+/// play:Sub files every row under its path, date added and genre (issue #219): an outside song
+/// carries a path no other song of its album shares, with no slash inside a name, and the same
+/// date added on every answer, in JSON and XML; a genre the catalog does not know is `""`.
+#[test]
+fn a_file_facts_client_gets_a_unique_clean_path_a_stable_date_and_a_genre_on_outside_songs() {
+    let play_sub = file_facts_builder();
+    let first = play_sub.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None));
+    let second = play_sub.convert_song_to_json(&outside_track("ext-2", "Interlude", 7, Some(2)));
+    assert_eq!(first["path"], "AC_DC/Live_Loud/03 Interlude.m4a");
+    assert_eq!(second["path"], "AC_DC/Live_Loud/2-07 Interlude.m4a");
+    assert_eq!(first["created"], "1970-01-01T00:00:00.000Z");
+    assert_eq!(first["genre"], "");
+    assert_eq!(first["isExternal"], true);
+
+    let mut dated = outside_track("ext-3", "../Hidden", 1, None);
+    dated.year = Some(2019);
+    let dated = play_sub.convert_song_to_json(&dated);
+    assert_eq!(dated["path"], "AC_DC/Live_Loud/01 _Hidden.m4a");
+    assert_eq!(
+        dated["created"], "1970-01-01T00:00:00.000Z",
+        "never newer than a song really added"
+    );
+    assert_eq!(
+        play_sub.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None))["created"],
+        first["created"],
+        "the same on every answer"
+    );
+
+    let root = xml_of(&play_sub.create_song_response("xml", &outside_track("ext-1", "Interlude", 3, None)));
+    let song = child(&root, "song");
+    assert_eq!(song.attribute("path"), Some("AC_DC/Live_Loud/03 Interlude.m4a"));
+    assert_eq!(song.attribute("created"), Some("1970-01-01T00:00:00.000Z"));
+    assert_eq!(song.attribute("genre"), Some(""));
+
+    let plain = builder().convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None));
+    for key in ["path", "created", "genre"] {
+        assert!(
+            plain.get(key).is_none(),
+            "{key} stays off other clients' rows: {plain:?}"
+        );
+    }
+}
+
+/// An outside album a play:Sub artist page lists keeps its genre key (`""` when unknown) in
+/// JSON and XML; any other client's album row leaves an empty genre out, as Navidrome does.
+#[test]
+fn a_file_facts_client_gets_a_genre_key_on_outside_albums() {
+    let album = Album {
+        id: "ext-album".into(),
+        title: "Singles".into(),
+        artist: "Justice".into(),
+        is_local: false,
+        ..Default::default()
+    };
+    let row = file_facts_builder().convert_album_to_json(&album);
+    assert_eq!(row["genre"], "");
+    assert_eq!(row["created"], "1970-01-01T00:00:00.000Z");
+    let xml = file_facts_builder().convert_album_to_xml(&album, NS);
+    assert_eq!(xml.attribute("genre"), Some(""));
+    let plain = builder().convert_album_to_json(&album);
+    assert!(plain.get("genre").is_none(), "{plain:?}");
 }

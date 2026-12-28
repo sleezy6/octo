@@ -12,7 +12,8 @@ use octo_core::common::dotnet::{self, is_blank};
 use octo_core::common::playlist_id_helper;
 use octo_core::common::{AlbumFillIn, LibraryTrack, SongIdentity};
 use octo_core::fingerprint::heart_gate::AlbumContext;
-use octo_core::models::domain::Album;
+use octo_core::metadata::apple_as_deezer::code_apple_id;
+use octo_core::models::domain::{Album, Song};
 use serde_json::Value;
 use tracing::{debug, error};
 
@@ -21,8 +22,9 @@ use super::caller_checks::{SubsonicCall, as_json, file, listener_name};
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
-use crate::services::i_music_metadata_service::IMusicMetadataService;
-use crate::services::metadata::Reach;
+use crate::services::i_music_metadata_service::{ArtistPage, ArtistPageOf, IMusicMetadataService};
+use crate::services::metadata::album_fill_ins;
+use crate::services::metadata::{AlbumFillIns, FillIn, Reach};
 use crate::services::soulseek::next_up_lists::ListKind;
 
 /// The library album's ISRCs asked of the catalog for the album they are on.
@@ -33,6 +35,72 @@ fn album_holding(library: &[LibraryTrack], albums: Vec<Album>) -> Option<Album> 
     albums
         .into_iter()
         .find(|album| !album.songs.is_empty() && AlbumFillIn::holds(library, &album.songs))
+}
+
+/// The first catalog album by this name that holds the library's songs, known by ISRC or by
+/// title and length. A name alone can belong to another record: "Nightcore" by "Nightcore"
+/// (octo-player#1).
+///
+/// On a server Deezer does not serve, Deezer still answers a song by its ISRC, and that song's
+/// album is Deezer's with every song's ISRC: those albums are tried first. The name search,
+/// answered from Apple there, comes after.
+async fn catalog_album_holding(
+    state: &AppState,
+    library: &[LibraryTrack],
+    artist_name: &str,
+    album_name: &str,
+) -> Option<Album> {
+    let metadata = &state.music_metadata;
+    let isrcs = AlbumFillIn::isrcs(library, FILL_IN_ISRCS);
+    let closed = || {
+        state
+            .deezer_reach
+            .as_ref()
+            .is_some_and(|reach| matches!(reach.reach(), Reach::Closed { .. }))
+    };
+    let mut isrc_route_ran = false;
+    let mut found: Option<Album> = None;
+    if !isrcs.is_empty() && closed() {
+        isrc_route_ran = true;
+        found = album_holding(library, metadata.catalog_albums_by_isrc(&isrcs).await);
+    }
+    let search_query = format!("{artist_name} {album_name}");
+    let searched = if found.is_none() {
+        metadata.search_albums(&search_query, 5).await
+    } else {
+        Vec::new()
+    };
+    let library_songs = i32::try_from(AlbumFillIn::count_songs(library)).unwrap_or(i32::MAX);
+    let candidates = AlbumFillIn::candidates(&searched, artist_name, album_name, library_songs);
+    // The name search found Deezer closed (it then answers from Apple, whether or not Apple has
+    // the album): the ISRC albums first.
+    if found.is_none() && !isrc_route_ran && !isrcs.is_empty() && closed() {
+        found = album_holding(library, metadata.catalog_albums_by_isrc(&isrcs).await);
+    }
+    if found.is_some() {
+        return found;
+    }
+    for candidate in candidates {
+        // The provider must come from the candidate. A hardcoded "deezer" never
+        // matches the metadata service's provider name, so this always returned null.
+        let detail = metadata
+            .get_album(
+                candidate.external_provider.as_deref().unwrap_or_default(),
+                candidate.external_id.as_deref().unwrap_or_default(),
+            )
+            .await;
+        let Some(detail) = detail.filter(|d| !d.songs.is_empty()) else {
+            continue;
+        };
+        if AlbumFillIn::holds(library, &detail.songs) {
+            return Some(detail);
+        }
+        debug!(
+            "getAlbum '{artist_name} - {album_name}': catalog album {} shares the name but not the songs; not filled in from it",
+            candidate.external_id.as_deref().unwrap_or("")
+        );
+    }
+    None
 }
 
 pub fn routes() -> RouteSet {
@@ -185,7 +253,15 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
                 .into_response());
         };
 
-        let mut albums = metadata.get_artist_albums(&provider, &external_id).await;
+        let page = metadata
+            .get_artist_page(ArtistPageOf::Named {
+                provider: &provider,
+                id: &external_id,
+                library_titles: None,
+                strict: false,
+            })
+            .await;
+        let mut albums = page.albums;
 
         // Fill artist info for each album (Deezer API doesn't include it in artist/albums endpoint)
         for album in &mut albums {
@@ -202,7 +278,7 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         let albums = settle_artist_albums(&state, albums, &[], scope.clone()).await;
 
         return Ok(builder
-            .create_artist_response(&format, &artist, &albums)
+            .create_artist_page_response(&format, &artist, &albums, page.more_coming)
             .into_response());
     }
 
@@ -263,18 +339,30 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
     // When Navidrome gives a MusicBrainz artist id, use it to break namesake ties: first via
     // a direct Deezer URL relation, otherwise by combining MusicBrainz release-group titles
     // with the library's own albums and refusing to fall back to an unverified namesake.
-    let mb_links = if !artist_mbid.is_empty() {
+    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
+    let mb_links = if shows_outside && !artist_mbid.is_empty() {
         state.music_brainz.artist_catalog_links(&artist_mbid).await
     } else {
         None
     };
 
-    let mut deezer_albums: Vec<Album> = if let Some(deezer_id) = mb_links
+    if let Some(links) = mb_links.as_ref().filter(|links| links.one_deezer_artist)
+        && let (Some(deezer_id), Some(apple_id)) = (&links.deezer_artist_id, links.apple_artist_id)
+    {
+        metadata.link_catalog_artists(deezer_id, apple_id);
+    }
+
+    let mut outside: ArtistPage = if !shows_outside {
+        ArtistPage::default()
+    } else if let Some(deezer_id) = mb_links
         .as_ref()
         .and_then(|links| links.deezer_artist_id.as_deref())
     {
         metadata
-            .get_artist_albums_by_catalog_id(&artist_name, deezer_id)
+            .get_artist_page(ArtistPageOf::Catalog {
+                name: &artist_name,
+                catalog_id: deezer_id,
+            })
             .await
     } else {
         // The first hit is not reliably this artist: a bigger act whose name contains this one
@@ -297,20 +385,44 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
                 let mut known_titles = local_album_titles.clone();
                 known_titles.extend(links.release_titles.iter().cloned());
                 metadata
-                    .get_artist_albums_for_library_strict(provider, external_id, &known_titles)
+                    .get_artist_page(ArtistPageOf::Named {
+                        provider,
+                        id: external_id,
+                        library_titles: Some(&known_titles),
+                        strict: true,
+                    })
                     .await
             } else {
                 // The provider must come from the artist found, as for albums: a hardcoded
                 // "deezer" never matches the metadata service's name, so this was always empty.
                 // The library's own albums go along, to tell two artists of one name apart.
                 metadata
-                    .get_artist_albums_for_library(provider, external_id, Some(&local_album_titles))
+                    .get_artist_page(ArtistPageOf::Named {
+                        provider,
+                        id: external_id,
+                        library_titles: Some(&local_album_titles),
+                        strict: false,
+                    })
                     .await
             }
         } else {
-            Vec::new()
+            ArtistPage::default()
         }
     };
+    if outside.albums.is_empty()
+        && shows_outside
+        && let Some(links) = mb_links.as_ref().filter(|links| links.deezer_artist_id.is_none())
+        && let Some(apple_id) = links.apple_artist_id
+    {
+        outside = metadata
+            .get_artist_page(ArtistPageOf::Catalog {
+                name: &artist_name,
+                catalog_id: &code_apple_id(apple_id).to_string(),
+            })
+            .await;
+    }
+    let more_coming = outside.more_coming;
+    let mut deezer_albums = outside.albums;
 
     // Fill artist info for each album (Deezer API doesn't include it in artist/albums endpoint)
     // Use local artist ID and name so albums link back to the local artist
@@ -388,6 +500,9 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         let count = merged_albums.len();
         artist_dict.insert("album".into(), Value::Array(merged_albums));
         artist_dict.insert("albumCount".into(), count.into());
+        if more_coming {
+            artist_dict.insert("octoAlbumsPending".into(), true.into());
+        }
     }
 
     Ok(builder
@@ -562,77 +677,46 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
         .map(|song| AlbumFillIn::from_subsonic(Some(song)))
         .collect();
 
-    // The first catalog album by this name that holds the library's songs, known by ISRC
-    // or by title and length. A name alone can belong to another record: "Nightcore" by
-    // "Nightcore" (octo-player#1).
-    //
-    // On a server Deezer does not serve, Deezer still answers a song by its ISRC, and that
-    // song's album is Deezer's with every song's ISRC: those albums are tried first. The name
-    // search, answered from Apple there, comes after.
-    let isrcs = AlbumFillIn::isrcs(&library, FILL_IN_ISRCS);
-    let closed = || {
+    let album_id = album_data
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let key = AlbumFillIns::key(album_id.as_deref(), &artist_name, &album_name);
+    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
+    let fill_in = if shows_outside {
+        let (state, library) = (state.clone(), library.clone());
+        let (artist_name, album_name) = (artist_name.clone(), album_name.clone());
         state
-            .deezer_reach
-            .as_ref()
-            .is_some_and(|reach| matches!(reach.reach(), Reach::Closed { .. }))
-    };
-    let mut isrc_route_ran = false;
-    let mut deezer_album: Option<Album> = None;
-    if !isrcs.is_empty() && closed() {
-        isrc_route_ran = true;
-        deezer_album = album_holding(&library, metadata.catalog_albums_by_isrc(&isrcs).await);
-    }
-    let search_query = format!("{artist_name} {album_name}");
-    let deezer_albums = if deezer_album.is_none() {
-        metadata.search_albums(&search_query, 5).await
+            .album_fill_ins
+            .clone()
+            .get(key, album_fill_ins::WAIT, move || async move {
+                catalog_album_holding(&state, &library, &artist_name, &album_name).await
+            })
+            .await
     } else {
-        Vec::new()
+        FillIn::Ready(None)
     };
-    let library_songs = i32::try_from(AlbumFillIn::count_songs(&library)).unwrap_or(i32::MAX);
-    let candidates = AlbumFillIn::candidates(&deezer_albums, &artist_name, &album_name, library_songs);
-    // The name search found Deezer closed (it then answers from Apple, whether or not Apple has the
-    // album): the ISRC albums first.
-    if deezer_album.is_none() && !isrc_route_ran && !isrcs.is_empty() && closed() {
-        deezer_album = album_holding(&library, metadata.catalog_albums_by_isrc(&isrcs).await);
-    }
-    // Only when no ISRC album held the library's songs.
-    let candidates = if deezer_album.is_none() {
-        candidates
-    } else {
-        Vec::new()
+    let fill_in_pending = matches!(fill_in, FillIn::Pending);
+    let deezer_album = match fill_in {
+        FillIn::Ready(album) => album,
+        FillIn::Pending => None,
     };
-    for candidate in candidates {
-        // The provider must come from the candidate. A hardcoded "deezer" never
-        // matches the metadata service's provider name, so this always returned null.
-        let detail = metadata
-            .get_album(
-                candidate.external_provider.as_deref().unwrap_or_default(),
-                candidate.external_id.as_deref().unwrap_or_default(),
-            )
-            .await;
-        let Some(detail) = detail.filter(|d| !d.songs.is_empty()) else {
-            continue;
-        };
-        if AlbumFillIn::holds(&library, &detail.songs) {
-            deezer_album = Some(detail);
-            break;
-        }
-        debug!(
-            "getAlbum '{artist_name} - {album_name}': catalog album {} shares the name but not the songs; not filled in from it",
-            candidate.external_id.as_deref().unwrap_or("")
-        );
+    if fill_in_pending && let Some(album_dict) = album_data.as_object_mut() {
+        album_dict.insert("octoFillInPending".into(), true.into());
     }
 
     if let Some(deezer_album) = deezer_album {
         // Every song on the page is filed under the album it was opened as, so an app that
         // groups songs by their album lists the outside ones with the rest.
-        let album_id = album_data
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string);
         let mut merged_songs = local_songs;
-        let owned = AlbumFillIn::owned_rows(&library, &deezer_album.songs);
+        let local_count = merged_songs.len();
+        let (owned, paired) = AlbumFillIn::pair_rows(&library, &deezer_album.songs);
+        for (song, paired) in merged_songs.iter_mut().zip(&paired) {
+            if let (Some(row), Some(at)) = (song.as_object_mut(), paired) {
+                number_from_catalog(row, &deezer_album.songs[*at]);
+            }
+        }
         for (deezer_song, owned) in deezer_album.songs.iter().zip(owned) {
             if !owned {
                 let mut row = builder.convert_song_to_json(deezer_song);
@@ -648,18 +732,20 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
         }
 
         let mut keyed = Vec::with_capacity(merged_songs.len());
-        for song in merged_songs {
+        for (index, song) in merged_songs.into_iter().enumerate() {
             let disc = song
                 .get("discNumber")
-                .and_then(|value| match value {
-                    Value::String(text) => text.trim().parse().ok(),
-                    _ => value.as_i64().and_then(|disc| i32::try_from(disc).ok()),
-                })
+                .and_then(whole_number)
                 .filter(|&disc| disc > 0)
                 .unwrap_or(1);
             let track = match song.get("track") {
                 Some(track) => convert_to_int32(track)?,
                 None => 0,
+            };
+            let track = if track == 0 && index < local_count {
+                i32::MAX
+            } else {
+                track
             };
             keyed.push(((disc, track), song));
         }
@@ -690,6 +776,43 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
     Ok(builder
         .create_merged_response(&format, "album", &album_data)
         .into_response())
+}
+
+/// A track or disc number as written in Navidrome's JSON: a number, or a string holding one.
+fn whole_number(value: &Value) -> Option<i32> {
+    match value {
+        Value::String(text) => text.trim().parse().ok(),
+        _ => value.as_i64().and_then(|number| i32::try_from(number).ok()),
+    }
+}
+
+/// Gives a library song that has no track number the number of the catalog row it is, and its
+/// disc when it has none. A song with its own number, a catalog row with none, or a song on
+/// another disc than the row's is left as it is. Only this answer changes.
+fn number_from_catalog(row: &mut serde_json::Map<String, Value>, catalog: &Song) {
+    let unnumbered = match row.get("track") {
+        None | Some(Value::Null) => true,
+        Some(value) => whole_number(value) == Some(0),
+    };
+    let Some(track) = catalog.track.filter(|&track| track > 0) else {
+        return;
+    };
+    if !unnumbered {
+        return;
+    }
+    let own_disc = row
+        .get("discNumber")
+        .and_then(whole_number)
+        .filter(|&disc| disc > 0);
+    let catalog_disc = catalog.disc_number.filter(|&disc| disc > 0);
+    match (own_disc, catalog_disc) {
+        (Some(own), other) if own != other.unwrap_or(1) => return,
+        (None, Some(disc)) => {
+            row.insert("discNumber".into(), disc.into());
+        }
+        _ => {}
+    }
+    row.insert("track".into(), track.into());
 }
 
 /// Navidrome's answer untouched, when there is nothing to merge: the JSON already in hand

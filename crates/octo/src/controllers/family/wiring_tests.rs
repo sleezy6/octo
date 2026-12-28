@@ -53,7 +53,7 @@ fn app_password(user: &str) -> String {
 
 struct Wired {
     app: App,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     nd: FakeNavidrome,
     ntfy: MockServer,
     dir: tempfile::TempDir,
@@ -248,7 +248,7 @@ async fn wired(family_on: bool) -> Wired {
     }
     state.library_index.refresh().await.expect("the index is read");
     let app = build_with(
-        state.clone(),
+        (*state).clone(),
         app_routes(&StaticAssets::load(&StaticRoots::from_env())),
     );
     Wired {
@@ -472,8 +472,10 @@ async fn a_failed_flac_request_asked_again_as_mp3_is_tried_again() {
             decided: None,
             note: String::new(),
             library_song_id: None,
-            failure: Some("No real FLAC copy found".into()),
+            failure: Some(octo_core::family::failure::FailureKind::NoRealFlac.into()),
             outcome: None,
+            fix: None,
+            title_facts: None,
         },
         Utc::now(),
     );
@@ -724,6 +726,8 @@ async fn a_removed_members_waiting_requests_are_canceled_and_cannot_be_approved(
             library_song_id: None,
             failure: None,
             outcome: None,
+            fix: None,
+            title_facts: None,
         },
         Utc::now(),
     );
@@ -765,6 +769,7 @@ async fn turning_family_on_over_pool_records_whose_disk_is_missing_marks_nothing
         album: "Album".into(),
         refs: vec!["alex".into()],
         transcoded_from: None,
+        copied_for: Vec::new(),
     });
     let on = w
         .send(
@@ -836,12 +841,14 @@ async fn turning_family_on_probes_links_and_both_pages_show_them() {
     let members = w.state.family_pool_service.members_root();
     assert_eq!(
         message,
-        crate::services::family::members_place::link_hint(&members).message
+        crate::services::family::members_place::link_hint(&members).message(octo_core::i18n::Lang::En)
     );
     assert!(message.ends_with("Family works either way."), "{message}");
     assert_eq!(
         session["linksFix"],
-        crate::services::family::members_place::link_hint(&members).fix
+        crate::services::family::members_place::link_hint(&members)
+            .fix
+            .render(octo_core::i18n::Lang::En)
     );
     let summary = w
         .send(Method::GET, "/api/admin/family", Some(&admin), None)

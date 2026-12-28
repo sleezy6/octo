@@ -1116,12 +1116,14 @@ async fn get_artist_albums_async_says_so_when_the_catalog_has_more_than_the_list
     let (logs, _guard) = LogCapture::start();
 
     assert_eq!(h.service.get_artist_albums("9", "Long Career").await.len(), 1);
+    assert!(logs.at(Level::WARN).is_empty());
+    h.service.get_artist_albums_on("9", "Long Career", true, 2).await;
 
     let warnings = logs.at(Level::WARN);
     assert_eq!(
         warnings
             .iter()
-            .filter(|w| w.contains("has 250 releases; the page lists the first 1"))
+            .filter(|w| w.contains("has 250 releases; the page lists the first 2"))
             .count(),
         1
     );
@@ -2285,5 +2287,29 @@ async fn read_failure_album_detail_is_not_remembered_as_nothing() {
         second.detail.is_some(),
         "the next lookup asked again: {:?}",
         second.answer
+    );
+}
+
+/// A cover search Deezer never answers says so; one Deezer answers with nothing is an empty list.
+#[tokio::test]
+async fn a_cover_search_deezer_never_answers_is_not_an_empty_answer() {
+    let unreachable = service_on(format!("http://{}", refused_address()));
+    assert_eq!(unreachable.release_covers_checked("interstellar").await, None);
+    assert!(
+        unreachable.release_covers("interstellar").await.is_empty(),
+        "the old answer stays a list"
+    );
+
+    let server = MockServer::start().await;
+    for route in ["/search/album", "/search"] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[],"total":0}"#))
+            .mount(&server)
+            .await;
+    }
+    let answered = service_on(server.uri());
+    assert_eq!(
+        answered.release_covers_checked("interstellar").await,
+        Some(Vec::new())
     );
 }

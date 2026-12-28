@@ -24,6 +24,10 @@ pub(crate) struct FakeLocalLibrary {
     pub registered: Mutex<Vec<String>>,
     /// Every path dropped mappings were put back at, in order.
     pub restored: Mutex<Vec<String>>,
+    /// The `library.db` store the fake answers [`ILocalLibraryService::own_store`] with.
+    pub own: Mutex<Option<octo_store::Store>>,
+    /// The songs filed under names of their own language.
+    pub own_named: Mutex<Vec<LocalSongMapping>>,
 }
 
 impl FakeLocalLibrary {
@@ -35,6 +39,12 @@ impl FakeLocalLibrary {
         fake
     }
 
+    pub fn with_own_store(store: octo_store::Store) -> Self {
+        let fake = FakeLocalLibrary::default();
+        *fake.own.lock() = Some(store);
+        fake
+    }
+
     pub fn scans(&self) -> usize {
         self.scans.load(Ordering::SeqCst)
     }
@@ -42,6 +52,14 @@ impl FakeLocalLibrary {
 
 #[async_trait]
 impl ILocalLibraryService for FakeLocalLibrary {
+    fn own_store(&self) -> Option<octo_store::Store> {
+        self.own.lock().clone()
+    }
+
+    fn mappings_in_their_own_language(&self) -> Vec<LocalSongMapping> {
+        self.own_named.lock().clone()
+    }
+
     fn kept_version(
         &self,
         _user: Option<&str>,

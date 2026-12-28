@@ -18,10 +18,12 @@ use axum::middleware::Next;
 use axum::response::Response;
 use octo_core::family::endpoints::rest_endpoint_name;
 use octo_core::soulseek::row_facts::ServeShape;
+use octo_subsonic::SubsonicCredential;
 use octo_subsonic::subsonic_request_parser::{Parameters, RequestParts, read_request};
 
 use super::client_address::ClientAddress;
 use super::family_gate::{GateReading, body_limit, gate_path};
+use super::has_path_prefix;
 use crate::app::AppState;
 use crate::controllers::subsonic::action_helpers::native_username;
 use crate::services::family::{FamilyCaller, family_caller};
@@ -39,11 +41,24 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("scrobble", "answers with no rows"),
     ("importFile", "takes an upload"),
     ("importText", "takes an upload"),
+    ("setCover", "takes a picture upload"),
+    ("setArtistImage", "takes a picture upload"),
+    ("getArtistImage", "answers with a picture"),
+    ("getCoverCandidate", "answers with a picture"),
+    ("octoConnectEvents", "answers with an event stream"),
+    ("octoConnectDevices", "answers with devices, no song rows"),
+    ("octoConnectState", "takes a device's playback report"),
+    ("octoConnectCommand", "takes a command for another device"),
+    ("octoConnectAck", "takes a command's answer"),
+    ("octoConnectTransfer", "moves playback, no song rows"),
+    ("octoConnectLeave", "signs a device off"),
+    ("octoConnectResume", "takes playback here, no song rows"),
 ];
 
 /// Paths with no song rows, or a sign-in of their own.
 const LEFT_OUT: &[&str] = &[
     "/admin",
+    "/dashboard",
     "/api/admin",
     "/family",
     "/api/family",
@@ -103,7 +118,8 @@ impl ServeContext {
 
     /// The shape song rows take: Navidrome's minimal clients by exact name, its legacy clients
     /// by exact name, an app that needs a number for a song's length (by its `c` or its
-    /// User-Agent) every field with a length on every row.
+    /// User-Agent) every field with a length on every row, an app that files songs by their
+    /// path and date added (by its `c` or its User-Agent) every field with both on every row.
     pub fn song_shape(&self) -> ServeShape {
         if in_list(MINIMAL_CLIENTS, &self.client) {
             ServeShape::Minimal
@@ -111,16 +127,21 @@ impl ServeContext {
             ServeShape::Legacy
         } else if needs_numeric_length(&self.client, &self.user_agent) {
             ServeShape::NumericLength
+        } else if needs_file_facts(&self.client, &self.user_agent) {
+            ServeShape::FileFacts
         } else {
             ServeShape::Full
         }
     }
 
     /// The shape album and artist rows take: legacy when the client's name is inside the legacy
-    /// list (a request naming no client counts), as Navidrome reads it.
+    /// list (a request naming no client counts), as Navidrome reads it; file facts for an app
+    /// that files albums by their genre too.
     pub fn album_shape(&self) -> ServeShape {
         if LEGACY_CLIENTS.contains(self.client.as_str()) {
             ServeShape::Legacy
+        } else if needs_file_facts(&self.client, &self.user_agent) {
+            ServeShape::FileFacts
         } else {
             ServeShape::Full
         }
@@ -144,6 +165,25 @@ pub(crate) fn needs_numeric_length(client: &str, user_agent: &str) -> bool {
         let name = name.to_lowercase();
         client.trim().eq_ignore_ascii_case(&name) || user_agent.contains(&name)
     })
+}
+
+/// The apps that file every song they list under its `path` and `created`, and stop when a row
+/// has none: play:Sub, whose `c` is `play:Sub` or `playSub_<device>` and whose User-Agent starts
+/// `playSub/` (issue #219).
+const FILE_FACTS_CLIENTS: &[&str] = &["play:sub", "playsub"];
+
+/// Whether the caller is one of [`FILE_FACTS_CLIENTS`]: one of its `c` values (a repeated key
+/// reads as its values joined with commas) starts with the name, or its User-Agent does,
+/// ignoring case.
+pub(crate) fn needs_file_facts(client: &str, user_agent: &str) -> bool {
+    let user_agent = user_agent.trim().to_lowercase();
+    let clients: Vec<String> = client
+        .split(',')
+        .map(|value| value.trim().to_lowercase())
+        .collect();
+    FILE_FACTS_CLIENTS
+        .iter()
+        .any(|name| user_agent.starts_with(name) || clients.iter().any(|value| value.starts_with(name)))
 }
 
 /// The request's serve context, when it has one.
@@ -183,11 +223,10 @@ pub fn covered(path: &str) -> bool {
     })
 }
 
-/// Whether `path` is `prefix` or below it, ignoring case, at a segment boundary.
+/// Whether `path` is `prefix` or below it, ignoring case and repeated slashes, at a segment
+/// boundary.
 fn under(path: &str, prefix: &str) -> bool {
-    path.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_path_prefix(path, prefix)
 }
 
 /// Middleware: the request's serve context, inside the family gate. The parameters are the
@@ -223,14 +262,40 @@ pub async fn serve_context(State(state): State<AppState>, request: Request, next
         family,
         held: state.held_files(),
     };
+    let client = ClientAddress::of(&parts.extensions);
+    // Read as the family gate reads it, so `/rest/%70ing` and `/rest/x/../ping` count too.
+    let rest = rest_endpoint_name(&gate_path(parts.uri.path())).is_some();
     let request = Request::from_parts(parts, body);
     let mut response = SERVE.scope(context.clone(), next.run(request)).await;
+    let caller = context.user.get().cloned();
     // The family gate's answer rules run on this answer after this layer, and the rows they
     // write are decided for the same caller: the answer carries its context out to them.
     response.extensions_mut().insert(context);
     // The lists' `changed` this answer served is on disk before the answer goes out.
     state.list_changed.flush();
+    // Wanted's held "here" questions for this caller settle in the background with this call's
+    // sign-in (one map lookup when there are none).
+    if rest
+        && response.status().is_success()
+        && let Some(caller) = caller
+    {
+        crate::services::manage::wanted_live::settle_after_call(&state, &caller, &parameters, client);
+        favorite_what_lidarr_brought(&state, &caller, &parameters);
+    }
     response
+}
+
+/// Music Lidarr brought for a heart of the caller's becomes their favorite in the background, with
+/// this call's sign-in (one list lookup when nothing is owed).
+fn favorite_what_lidarr_brought(state: &AppState, caller: &str, parameters: &Parameters) {
+    if !state.lidarr_hearts.owes_favorite(caller) {
+        return;
+    }
+    let Some(sign_in) = SubsonicCredential::from(parameters) else {
+        return;
+    };
+    let (hearts, caller) = (state.lidarr_hearts.clone(), caller.to_string());
+    tokio::spawn(async move { hearts.give_favorites(&caller, &sign_in).await });
 }
 
 /// The query, and a url-encoded form body when its whole length is stated and within the gate's

@@ -274,6 +274,9 @@ impl HeartAcquisitionCoordinator {
     ) -> Taken {
         let who = who.trim();
         let mut taken = Taken::default();
+        let mut runs_to_drop: Vec<HeartRun> = Vec::new();
+        let mut songs_to_leave: Vec<(String, String)> = Vec::new();
+        let mut flush_parked_store = false;
         #[cfg(test)]
         let mut first = true;
         for (provider, external_id) in songs {
@@ -286,15 +289,26 @@ impl HeartAcquisitionCoordinator {
                 self.book.pause_in_take_back();
             }
             let plain = self.plain_take_back(provider, external_id, who);
-            if plain && book.starred_after(&pair, arrival.n) {
+            if book.starred_after(&pair, arrival.n) {
                 info!("{who} hearted {provider}:{external_id} again after this unstar; it stays");
                 taken.skipped.push(pair.0.clone());
                 taken.reached.push(pair.0);
                 continue;
             }
-            // Their heart ends, whatever else still fetches the song: no restart brings it back.
+            // Cancel any album-mode walk triggered by this song and person, and remove any loaded
+            // parked records for this person under the book lock (dropping removed HeartRuns only
+            // after the book lock is released).
+            // Their saved heart goes too, whatever else still fetches the song: no restart brings it
+            // back.
             if !book.starred_after(&pair, arrival.n) {
                 self.forget_song_heart(provider, external_id, who);
+                book.cancel_stops(&pair);
+                runs_to_drop.extend(self.take_pending_reentry_runs_for(&pair));
+                if let Some(store) = self.direct_queue.parked_store()
+                    && store.take_back_person(provider, external_id, who).is_some()
+                {
+                    flush_parked_store = true;
+                }
             }
             if plain && book.lists(&pair) {
                 self.ensure_cleaner();
@@ -317,6 +331,7 @@ impl HeartAcquisitionCoordinator {
                 );
                 taken.acted.push(pair.0.clone());
                 taken.reached.push(pair.0);
+                songs_to_leave.push((provider.clone(), external_id.clone()));
                 continue;
             }
             if plain {
@@ -326,7 +341,15 @@ impl HeartAcquisitionCoordinator {
                 self.release_waiting_favorite(provider, external_id, who);
                 book.raise_mark(&pair, arrival.n);
                 taken.reached.push(pair.0);
+                songs_to_leave.push((provider.clone(), external_id.clone()));
                 continue;
+            }
+            if !book.starred_after(&pair, arrival.n)
+                && self
+                    .direct_queue
+                    .has_parked_running_or_settling_heart(provider, external_id, who)
+            {
+                songs_to_leave.push((provider.clone(), external_id.clone()));
             }
             if in_holds
                 .iter()
@@ -342,6 +365,15 @@ impl HeartAcquisitionCoordinator {
             {
                 self.leave_holds(provider, external_id, who);
             }
+        }
+        // Drop collected pending re-entry runs and call queue.leave outside the book lock.
+        drop(runs_to_drop);
+        for (provider, external_id) in songs_to_leave {
+            let queue_runs = self.direct_queue.leave(&provider, &external_id, who);
+            drop(queue_runs);
+        }
+        if flush_parked_store && let Some(store) = self.direct_queue.parked_store() {
+            store.trigger_background_flush();
         }
         taken
     }
@@ -389,7 +421,7 @@ impl HeartAcquisitionCoordinator {
                 if mark.n > n {
                     return None;
                 }
-                book.marks.remove(&pair);
+                book.remove_mark(&pair);
             }
             if let Some(tracker) = self.tracker() {
                 tracker.unhide(provider, external_id, who, false);
@@ -412,7 +444,7 @@ impl HeartAcquisitionCoordinator {
             // An unstar that arrived after this star already took the heart back.
             return;
         }
-        book.marks.remove(&pair);
+        book.remove_mark(&pair);
         if let Some(tracker) = self.tracker() {
             tracker.unhide(provider, external_id, who, false);
         }
@@ -470,7 +502,7 @@ impl HeartAcquisitionCoordinator {
         if book.lists(pair) {
             return false;
         }
-        book.marks.remove(pair);
+        book.remove_mark(pair);
         book.leaving.remove(pair);
         let (provider, external_id, who) = (
             mark.provider.as_str(),
@@ -521,12 +553,24 @@ impl HeartAcquisitionCoordinator {
     /// Starts the cleaner the first time a heart is taken back.
     fn ensure_cleaner(&self) {
         self.book.cleaner.get_or_init(|| {
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Clean>();
             let me = self.me.clone();
             #[cfg(test)]
             let ended = self.book.seams.ended.clone();
             tokio::spawn(async move {
-                while let Some(message) = receiver.recv().await {
+                loop {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "a worker's inbox, received at the loop's top holding nothing"
+                    )]
+                    let Some(message) = receiver.recv().await else {
+                        break;
+                    };
                     match message {
                         Clean::Pair(pair) => {
                             let Some(coordinator) = me.upgrade() else {
@@ -639,7 +683,8 @@ impl HeartAcquisitionCoordinator {
     /// - a waiting favorite (a star of another app) on the song, or on an album whose row is held or
     ///   that lists them in a hold (one that downloads with nothing held is not taken back), or
     /// - for a song, a live run listing them that the take-back would mark (`plain_take_back`), or
-    /// - for a song, an open Lidarr follow with their heart on it, on a row they own.
+    /// - for a song, an open Lidarr follow with their heart on it, on a row they own, or
+    /// - for an album, a heart Lidarr was handed for good, on a row they own.
     ///
     /// A replacement, a copy picked in Find songs, a play, a request and an import are never
     /// removable.
@@ -716,7 +761,10 @@ impl HeartAcquisitionCoordinator {
         let followed = !album
             && open.owners.iter().any(|owner| me(owner))
             && self.lidarr.follows_for(&provider, &id, user);
-        (held || starred || running || followed).then_some(if album {
+        let kept = album
+            && open.owners.iter().any(|owner| me(owner))
+            && self.lidarr.keeps_heart_of(&provider, &id, user);
+        (held || starred || running || followed || kept).then_some(if album {
             RemoveKind::Album
         } else {
             RemoveKind::Song
@@ -829,5 +877,109 @@ impl HeartAcquisitionCoordinator {
         if hidden {
             self.ensure_cleaner();
         }
+    }
+
+    /// Force-cancels an in-progress row for an admin across all origins and holders: cancels live
+    /// runs, stops album walks, releases holds, removes Lidarr follows, clears waiting favorites,
+    /// and cancels queued/active transfers in `direct_queue`.
+    pub(crate) fn cancel_all_for_row(
+        &self,
+        provider: &str,
+        id: &str,
+        is_album: bool,
+        extra_owners: &[String],
+        child_songs: &[(String, String)],
+    ) {
+        let row = key_of(provider, id);
+        let read = self.remove_read();
+        let mut people: Vec<String> = Vec::new();
+        let mut add = |name: &str| {
+            let name = name.trim();
+            if !name.is_empty() && !people.iter().any(|known| eq_ignore_case(known, name)) {
+                people.push(name.to_string());
+            }
+        };
+        for owner in extra_owners {
+            add(owner);
+        }
+        for remover in self.removers_in(&read, &row) {
+            add(&remover);
+        }
+        for record in Self::records_of(&read, &row) {
+            for holder in &record.holders {
+                add(&holder.user);
+            }
+        }
+        if is_album {
+            for record in Self::album_route_records(&read, provider, id) {
+                for holder in &record.holders {
+                    add(&holder.user);
+                }
+            }
+        }
+        let runners = self.book.lock().people_of(&row);
+        for runner in &runners {
+            add(runner);
+        }
+
+        if is_album {
+            for started in self.cancel_album_runs(provider, id) {
+                add(&started);
+            }
+            for person in &people {
+                self.leave_album_holds(provider, id, person);
+                self.lidarr.unhearted(provider, id, person);
+            }
+            if let Some(stars) = &self.extras.stars {
+                stars.release_all_for_album(provider, id);
+            }
+            for (child_provider, child_id) in child_songs {
+                let mut child_owners = people.clone();
+                if let Some(tracker) = self.tracker()
+                    && let Some(cancelled_child) = tracker.cancel_row(&key_of(child_provider, child_id))
+                {
+                    for owner in cancelled_child.owners {
+                        if !child_owners.iter().any(|known| eq_ignore_case(known, &owner)) {
+                            child_owners.push(owner);
+                        }
+                    }
+                }
+                self.cancel_all_for_row(child_provider, child_id, false, &child_owners, &[]);
+            }
+            return;
+        }
+
+        // Raise take-back marks & cancel run stops under book lock, drop runs outside locks.
+        let mut runs_to_drop: Vec<HeartRun> = Vec::new();
+        self.without_locks(|| {
+            let mut book = self.book.lock();
+            let n = book.number();
+            for person in &people {
+                if let Some(pair) = pair_of(provider, id, person) {
+                    book.cancel_stops(&pair);
+                    runs_to_drop.extend(self.take_pending_reentry_runs_for(&pair));
+                    book.set_mark(
+                        pair,
+                        Mark {
+                            n,
+                            provider: provider.to_string(),
+                            external_id: id.to_string(),
+                            who: person.clone(),
+                        },
+                    );
+                }
+            }
+        });
+        drop(runs_to_drop);
+
+        self.release_all_song_holds(provider, id);
+        for person in &people {
+            self.lidarr.unhearted(provider, id, person);
+        }
+        if let Some(stars) = &self.extras.stars {
+            stars.release_all_for_song(provider, id);
+        }
+        let queue_runs = self.direct_queue.cancel_song(provider, id);
+        drop(queue_runs);
     }
 }

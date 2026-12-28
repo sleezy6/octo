@@ -15,6 +15,8 @@ use std::path::Path;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use octo_core::i18n::words::Words;
+use octo_core::key;
 
 /// The largest upload read: a phone photo, with room to spare.
 pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
@@ -52,30 +54,22 @@ pub enum CoverRefused {
 }
 
 impl CoverRefused {
-    /// The words an app shows.
-    pub fn message(&self) -> String {
+    /// The words an app shows, rendered in the person's language by whoever answers.
+    pub fn words(&self) -> Words {
         match self {
-            CoverRefused::NotFound => "Playlist not found.".to_string(),
-            CoverRefused::NowhereToKeep => {
-                "This server keeps no files, so it cannot keep a cover.".to_string()
-            }
-            CoverRefused::Empty => "Choose a picture first.".to_string(),
-            CoverRefused::TooLarge => format!(
-                "That picture is larger than {} MB.",
-                MAX_UPLOAD_BYTES / (1024 * 1024)
-            ),
-            CoverRefused::Unreadable => {
-                "That is not a picture Octo can read (JPEG, PNG, WebP, GIF or BMP).".to_string()
-            }
-            CoverRefused::TooManyPixels => {
-                "That picture has too many pixels; a photo of up to about 48 megapixels works.".to_string()
-            }
+            CoverRefused::NotFound => Words::new(key!("family.playlists.not_found")),
+            CoverRefused::NowhereToKeep => Words::new(key!("family.cover.nowhere_to_keep")),
+            CoverRefused::Empty => Words::new(key!("family.cover.empty")),
+            CoverRefused::TooLarge => Words::new(key!("family.cover.too_large"))
+                .arg("size", (MAX_UPLOAD_BYTES / (1024 * 1024)).to_string()),
+            CoverRefused::Unreadable => Words::new(key!("family.cover.unreadable")),
+            CoverRefused::TooManyPixels => Words::new(key!("family.cover.too_many_pixels")),
             CoverRefused::TooSmall => {
-                format!(
-                    "That picture is too small; it needs to be at least {SMALLEST_SIDE} pixels on each side."
-                )
+                Words::new(key!("family.cover.too_small")).arg("side", SMALLEST_SIDE.to_string())
             }
-            CoverRefused::NotWritten(why) => format!("The cover could not be saved: {why}"),
+            CoverRefused::NotWritten(why) => {
+                Words::new(key!("family.cover.not_written")).arg("why", why.clone())
+            }
         }
     }
 }

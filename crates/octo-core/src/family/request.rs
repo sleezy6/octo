@@ -6,8 +6,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::abilities::RequestQuality;
+use super::failure::FailureFacts;
 use crate::common::dotnet::eq_ignore_case;
+use crate::i18n::Lang;
+use crate::i18n::words::Words;
 use crate::json::datetime;
+use crate::key;
 
 /// What is being asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -20,6 +24,17 @@ pub enum RequestKind {
     Import,
     /// An addition to a family playlist that needs approval.
     PlaylistAdd,
+    Fix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FixRequestSpec {
+    pub issue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_id: Option<String>,
 }
 
 /// Where a request has got to.
@@ -75,16 +90,40 @@ pub struct FamilyRequest {
     pub note: String,
     #[serde(default)]
     pub library_song_id: Option<String>,
-    #[serde(default)]
-    pub failure: Option<String>,
+    /// Why it failed: `Failure` in English for older Octos, with `FailureKind` and
+    /// `FailureArgs` beside it.
+    #[serde(flatten, default)]
+    pub failure: Option<FailureFacts>,
     #[serde(default)]
     pub outcome: Option<RequestOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<FixRequestSpec>,
+    /// The numbers behind the title of an ask for every import list, shown in words as
+    /// `titleWords`; the title itself stays as it was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_facts: Option<TitleFacts>,
+}
+
+/// How many songs from how many lists an ask for every import list covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TitleFacts {
+    pub songs: u64,
+    pub lists: u64,
+}
+
+impl TitleFacts {
+    /// The title in words: the songs agree with the sentence, the lists follow a label.
+    pub fn words(&self) -> Words {
+        Words::plural(key!("family.request.all_lists_title"), self.songs).arg("lists", self.lists)
+    }
 }
 
 impl FamilyRequest {
-    /// The request as `getFamilyRequests` and `/api/family/*` answer it.
-    pub fn api_json(&self, display_name: &str) -> Value {
-        json!({
+    /// The request as `getFamilyRequests` and `/api/family/*` answer it, its words in `lang`:
+    /// `failure`, and `titleWords` for an ask for every import list. `title` is data, as written.
+    pub fn api_json(&self, display_name: &str, lang: Lang) -> Value {
+        let mut value = json!({
             "id": self.id,
             "username": self.username,
             "displayName": display_name,
@@ -100,10 +139,19 @@ impl FamilyRequest {
             "decided": self.decided.as_ref().map(datetime::format_utc),
             "decidedBy": self.decided_by,
             "note": self.note,
-            "failure": self.failure,
+            "failure": self.failure.as_ref().map(|failure| failure.render(lang)),
             "librarySongId": self.library_song_id,
             "outcome": self.outcome,
-        })
+        });
+        if let Value::Object(map) = &mut value {
+            if let Some(fix) = &self.fix {
+                map.insert("fix".to_string(), json!(fix));
+            }
+            if let Some(facts) = &self.title_facts {
+                map.insert("titleWords".to_string(), json!(facts.words().render(lang)));
+            }
+        }
+        value
     }
 
     /// Whether this request takes one of the member's weekly slots: asked for in the last 7
@@ -118,7 +166,7 @@ impl FamilyRequest {
             self.outcome,
             Some(RequestOutcome::AlreadyShared | RequestOutcome::AddedFromFamily)
         );
-        let copy = self.kind != RequestKind::PlaylistAdd;
+        let copy = !matches!(self.kind, RequestKind::PlaylistAdd | RequestKind::Fix);
         live && !free && copy && self.created > now - TimeDelta::days(7) && self.created <= now
     }
 }
@@ -160,6 +208,8 @@ mod tests {
             library_song_id: None,
             failure: None,
             outcome: None,
+            fix: None,
+            title_facts: None,
         }
     }
 
@@ -221,7 +271,7 @@ mod tests {
         let back: FamilyRequest = serde_json::from_value(stored).expect("reads back");
         assert_eq!(back, r);
 
-        let api = r.api_json("Alex");
+        let api = r.api_json("Alex", Lang::En);
         assert_eq!(api["displayName"], "Alex");
         assert_eq!(api["outcome"], "AddedFromFamily");
         assert_eq!(api["librarySongId"], "nd1");
@@ -255,5 +305,48 @@ mod tests {
                 "outcome"
             ]
         );
+    }
+
+    #[test]
+    fn fix_requests_do_not_count_toward_quota() {
+        let mut fix_req = request("alex", RequestState::Pending, 0);
+        fix_req.kind = RequestKind::Fix;
+        let mut fix_done = request("alex", RequestState::Done, 0);
+        fix_done.kind = RequestKind::Fix;
+        let song_req = request("alex", RequestState::Pending, 0);
+        assert!(!fix_req.counts_toward_quota(now()));
+        assert!(!fix_done.counts_toward_quota(now()));
+        assert_eq!(quota_used(&[fix_req, fix_done, song_req], "alex", now()), 1);
+    }
+
+    #[test]
+    fn fix_request_round_trips_and_serializes_api_json() {
+        let mut r = request("alex", RequestState::Pending, 0);
+        r.kind = RequestKind::Fix;
+        r.target = "song-42".into();
+        r.fix = Some(FixRequestSpec {
+            issue: "wrongVersion".into(),
+            mismatch: Some("clean".into()),
+            song_id: Some("song-42".into()),
+        });
+
+        let stored = serde_json::to_value(&r).expect("serializes");
+        assert_eq!(stored["Kind"], "Fix");
+        assert_eq!(stored["Fix"]["issue"], "wrongVersion");
+        assert_eq!(stored["Fix"]["mismatch"], "clean");
+        assert_eq!(stored["Fix"]["songId"], "song-42");
+        let back: FamilyRequest = serde_json::from_value(stored).expect("reads back");
+        assert_eq!(back, r);
+
+        let api = r.api_json("Alex", Lang::En);
+        assert_eq!(api["kind"], "Fix");
+        assert_eq!(api["fix"]["issue"], "wrongVersion");
+        assert_eq!(api["fix"]["mismatch"], "clean");
+        assert_eq!(api["fix"]["songId"], "song-42");
+
+        let legacy_stored = serde_json::to_value(request("alex", RequestState::Pending, 0)).expect("legacy");
+        assert!(legacy_stored.get("Fix").is_none());
+        let legacy_back: FamilyRequest = serde_json::from_value(legacy_stored).expect("reads legacy");
+        assert_eq!(legacy_back.fix, None);
     }
 }

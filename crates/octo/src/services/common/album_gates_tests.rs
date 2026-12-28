@@ -128,6 +128,9 @@ fn held_tracks_are_taken_once_and_left_alone_by_later_walks() {
         files: vec!["/held/help.flac".into()],
         lidarr: Vec::new(),
         users: Vec::new(),
+        origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
     };
     gates.held("soulseek", "help-album", &users, "help", held.clone());
     assert!(gates.settled("soulseek", "help-album", &users, "help"));
@@ -170,6 +173,32 @@ fn a_file_fits_a_track_by_its_core_title_and_length() {
         ..help
     };
     assert!(fits(&unknown_length, Some("Help!"), Some(500)));
+}
+
+/// MusicBrainz writes a tail after an en dash and a typographic apostrophe where the catalog has a
+/// hyphen: the title Lidarr tags still fits the catalog's track.
+#[test]
+fn a_title_with_an_en_dash_fits_the_catalogs_hyphen() {
+    let drexler = track(
+        "drexler",
+        "Drexler's Apt. - Aftermath, Afternoon",
+        52,
+        "rec-drexler",
+    );
+    assert!(fits(
+        &drexler,
+        Some("Drexler\u{2019}s Apt \u{2013} Aftermath, Afternoon"),
+        Some(52)
+    ));
+    assert!(fits(&drexler, Some("Drexler\u{2019}s Apt"), Some(53)));
+    assert!(!fits(&drexler, Some("Sick City"), Some(52)));
+}
+
+#[test]
+fn a_cjk_title_with_a_full_width_bracket_fits_the_catalogs_plain_bracket() {
+    let yoru = track("yoru", "夜に駆ける (Live)", 260, "rec-yoru");
+    assert!(fits(&yoru, Some("夜に駆ける（Live）"), Some(260)));
+    assert!(fits(&yoru, Some("夜に駆ける"), Some(260)));
 }
 
 /// A clear reading against a track's recording lands the file as that track, whatever position

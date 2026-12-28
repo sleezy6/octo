@@ -55,7 +55,11 @@ fn a_csv_with_a_playlist_column_becomes_one_list_each() {
 #[test]
 fn a_csv_without_title_or_artist_says_what_it_needs() {
     let error = ImportFileReader::read("x.csv", b"Foo,Bar\n1,2\n").expect_err("refused");
-    assert!(matches!(&error, FileReadError::Format(m) if m.contains("title column and an artist column")));
+    assert_eq!(error, FileReadError::Format(FileProblem::NoColumns));
+    assert!(
+        error.to_string().contains("title column and an artist column"),
+        "{error}"
+    );
 }
 
 const YOUR_LIBRARY: &str = r#"{"tracks":[{"artist":"Rick Astley","album":"Whenever You Need Somebody","track":"Never Gonna Give You Up","uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC"}],
@@ -124,9 +128,10 @@ fn a_file_of_more_than_50000_songs_is_refused_in_plain_words() {
         csv.push_str(&format!("Song {i},Someone\n"));
     }
     let refused = ImportFileReader::read("Everything.csv", csv.as_bytes()).expect_err("refused");
+    assert_eq!(refused, FileReadError::Format(FileProblem::TooManySongs));
     assert_eq!(
-        refused,
-        FileReadError::Format("It holds more than 50,000 songs. Split it into smaller files.".to_string())
+        refused.to_string(),
+        "It holds more than 50,000 songs. Split it into smaller files."
     );
 }
 
@@ -138,10 +143,10 @@ fn a_zip_of_too_many_files_or_too_much_unpacked_is_refused() {
             .collect::<Vec<_>>(),
     );
     assert_eq!(
-        ImportFileReader::read("export.zip", &many).expect_err("refused"),
-        FileReadError::Format(
-            "The zip holds more than 200 files, more than any export Octo reads.".to_string()
-        )
+        ImportFileReader::read("export.zip", &many)
+            .expect_err("refused")
+            .to_string(),
+        "The zip holds more than 200 files, more than any export Octo reads."
     );
 
     // Five CSVs of 60 MB of blank padding each: small packed, far too big unpacked.
@@ -153,10 +158,10 @@ fn a_zip_of_too_many_files_or_too_much_unpacked_is_refused() {
             .collect::<Vec<_>>(),
     );
     assert_eq!(
-        ImportFileReader::read("export.zip", &big).expect_err("refused"),
-        FileReadError::Format(
-            "The zip unpacks to more than 256 MB, more than any export Octo reads.".to_string()
-        )
+        ImportFileReader::read("export.zip", &big)
+            .expect_err("refused")
+            .to_string(),
+        "The zip unpacks to more than 256 MB, more than any export Octo reads."
     );
 }
 
@@ -209,4 +214,13 @@ fn a_table_saved_as_text_is_still_read_as_a_table() {
     let plain =
         ImportFileReader::read("mine.txt", "Earth, Wind & Fire - September\n".as_bytes()).expect("read");
     assert_eq!(plain[0].tracks[0].artist, "Earth, Wind & Fire");
+}
+
+#[test]
+fn a_songs_added_day_is_kept_where_the_file_has_one() {
+    let csv =
+        "Track Name,Artist Name(s),Added At\nAngel,Massive Attack,2019-05-01T08:00:00Z\nHalo,Beyonce,soon\n";
+    let lists = ImportFileReader::read("Liked_Songs.csv", csv.as_bytes()).expect("read");
+    let days: Vec<Option<&str>> = lists[0].tracks.iter().map(|t| t.added_utc.as_deref()).collect();
+    assert_eq!(days, [Some("2019-05-01T08:00:00.000Z"), None]);
 }

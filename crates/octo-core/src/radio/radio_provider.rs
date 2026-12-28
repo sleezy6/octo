@@ -4,6 +4,7 @@
 pub const LAST_FM: &str = "lastfm";
 pub const YOU_TUBE_MUSIC: &str = "youtube-music";
 pub const LISTEN_BRAINZ: &str = "listenbrainz";
+pub const OPEN_MUSIC_GRAPH: &str = "open-music-graph";
 pub const SOUNDS_ALIKE: &str = "sounds-alike";
 pub const LIBRARY: &str = "library";
 /// Deezer's track mix, or its artist radio.
@@ -13,14 +14,24 @@ pub const HISTORY: &str = "history";
 
 /// The sources that know songs beyond the library.
 pub fn is_catalog(provider: &str) -> bool {
-    matches!(provider, LAST_FM | YOU_TUBE_MUSIC | LISTEN_BRAINZ | DEEZER)
+    matches!(
+        provider,
+        LAST_FM | YOU_TUBE_MUSIC | LISTEN_BRAINZ | DEEZER | OPEN_MUSIC_GRAPH
+    )
 }
 
 /// A provider's own key, as a station's source lists are prefixed with.
 pub fn is_known(key: &str) -> bool {
     matches!(
         key,
-        LAST_FM | YOU_TUBE_MUSIC | LISTEN_BRAINZ | DEEZER | SOUNDS_ALIKE | LIBRARY | HISTORY
+        LAST_FM
+            | YOU_TUBE_MUSIC
+            | LISTEN_BRAINZ
+            | DEEZER
+            | OPEN_MUSIC_GRAPH
+            | SOUNDS_ALIKE
+            | LIBRARY
+            | HISTORY
     )
 }
 
@@ -31,6 +42,7 @@ pub fn display_name(provider: Option<&str>) -> Option<&'static str> {
         YOU_TUBE_MUSIC => Some("YouTube Music"),
         LISTEN_BRAINZ => Some("ListenBrainz"),
         DEEZER => Some("Deezer"),
+        OPEN_MUSIC_GRAPH => Some("Octo Music Graph"),
         SOUNDS_ALIKE => Some("Sounds alike"),
         LIBRARY => Some("Your library"),
         _ => None,
@@ -44,6 +56,7 @@ pub fn from_display_name(name: Option<&str>) -> Option<&'static str> {
         YOU_TUBE_MUSIC,
         LISTEN_BRAINZ,
         DEEZER,
+        OPEN_MUSIC_GRAPH,
         SOUNDS_ALIKE,
         LIBRARY,
     ]
@@ -62,18 +75,28 @@ mod tests {
             YOU_TUBE_MUSIC,
             LISTEN_BRAINZ,
             DEEZER,
+            OPEN_MUSIC_GRAPH,
             SOUNDS_ALIKE,
             LIBRARY,
         ] {
             assert_eq!(from_display_name(display_name(Some(key))), Some(key), "{key}");
             assert!(is_known(key));
         }
+        assert_eq!(display_name(Some(OPEN_MUSIC_GRAPH)), Some("Octo Music Graph"));
+        assert_eq!(
+            from_display_name(Some("Octo Music Graph")),
+            Some(OPEN_MUSIC_GRAPH)
+        );
         assert_eq!(display_name(Some(HISTORY)), None);
         assert_eq!(display_name(None), None);
-        // A song with no name (the listener's own) has no key either: None matches no name.
         assert_eq!(from_display_name(None), None);
         assert!(is_known(HISTORY));
         assert!(!is_known("tag"));
-        assert!(is_catalog(LISTEN_BRAINZ) && !is_catalog(SOUNDS_ALIKE) && !is_catalog(LIBRARY));
+        assert!(
+            is_catalog(LISTEN_BRAINZ)
+                && is_catalog(OPEN_MUSIC_GRAPH)
+                && !is_catalog(SOUNDS_ALIKE)
+                && !is_catalog(LIBRARY)
+        );
     }
 }

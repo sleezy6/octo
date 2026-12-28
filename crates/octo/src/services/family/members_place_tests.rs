@@ -4,6 +4,7 @@ use octo_core::settings::{AppSettings, SettingsStore, SubsonicSettings};
 use serde_json::json;
 
 use super::*;
+use crate::services::subsonic::NavidromeIdentityService;
 
 fn files_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -43,8 +44,14 @@ fn auto_path_is_next_to_the_music_folder() {
         store.clone(),
         crate::services::http_client_factory::default_client(),
     );
-    assert_eq!(music_root(&store, &identity), root);
-    assert_eq!(resolve(&store, &identity), format!("{root}/.octo-family"));
+    let music_folder = MusicFolder::with_identity(&store, identity);
+    assert_eq!(music_root(&music_folder), root);
+    assert_eq!(resolve(&store, &music_folder), format!("{root}/.octo-family"));
+
+    // A later Library:DownloadPath save waits for the restart.
+    store.set_raw("Library:DownloadPath", Some("/other-music"));
+    assert_eq!(music_root(&music_folder), root);
+    assert_eq!(resolve(&store, &music_folder), format!("{root}/.octo-family"));
 
     // A folder written in the setting is used as it is.
     let mut chosen = AppSettings::default();
@@ -52,18 +59,36 @@ fn auto_path_is_next_to_the_music_folder() {
     assert_eq!(resolve_in(&chosen, "/srv/music"), "/srv/members");
 }
 
-#[test]
-fn ndignore_line_added_once_and_other_lines_kept() {
+async fn ensure_ndignore_in_test(music_root: &Path) -> Result<bool, GatedFsError> {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::test_kit::TestGate;
+
+    let pool = music_root.join(".octo-family");
+    let tg = TestGate::new(music_root, &pool);
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+    ensure_ndignore_with_pass(&passes, music_root)
+}
+
+#[tokio::test]
+async fn ndignore_line_added_once_and_other_lines_kept() {
     let music = tempfile::tempdir().expect("a temp dir");
     let file = music.path().join(".ndignore");
     std::fs::write(&file, "# kept out\nlive/\n*.tmp").expect("written");
-    assert!(ensure_ndignore(music.path()).expect("added"));
+    assert!(ensure_ndignore_in_test(music.path()).await.expect("added"));
     assert_eq!(
         std::fs::read_to_string(&file).expect("read"),
         "# kept out\nlive/\n*.tmp\n.octo-family/\n"
     );
     assert!(
-        !ensure_ndignore(music.path()).expect("checked"),
+        !ensure_ndignore_in_test(music.path()).await.expect("checked"),
         "the line is added once"
     );
     assert_eq!(
@@ -78,19 +103,19 @@ fn ndignore_line_added_once_and_other_lines_kept() {
 
     // A line the owner wrote another way counts, and Windows line endings stay.
     std::fs::write(&file, "/.octo-family\r\n").expect("written");
-    assert!(!ensure_ndignore(music.path()).expect("checked"));
+    assert!(!ensure_ndignore_in_test(music.path()).await.expect("checked"));
     std::fs::write(&file, "a\r\nb\r\n").expect("written");
-    assert!(ensure_ndignore(music.path()).expect("added"));
+    assert!(ensure_ndignore_in_test(music.path()).await.expect("added"));
     assert_eq!(
         std::fs::read_to_string(&file).expect("read"),
         "a\r\nb\r\n.octo-family/\r\n"
     );
 }
 
-#[test]
-fn ndignore_created_when_missing() {
+#[tokio::test]
+async fn ndignore_created_when_missing() {
     let music = tempfile::tempdir().expect("a temp dir");
-    assert!(ensure_ndignore(music.path()).expect("made"));
+    assert!(ensure_ndignore_in_test(music.path()).await.expect("made"));
     assert_eq!(
         std::fs::read_to_string(music.path().join(".ndignore")).expect("read"),
         ".octo-family/\n"
@@ -98,10 +123,19 @@ fn ndignore_created_when_missing() {
     assert_eq!(files_in(music.path()), vec![".ndignore"]);
     // The page says to add the line by hand only while it is missing.
     let path = format!("{}/.octo-family", music.path().to_string_lossy());
-    assert!(!next_to_music_message(&path, None).contains("Add the line"));
+    assert!(!say_all(&next_to_music_message(&path, None), Lang::En).contains("Add the line"));
     let bare = tempfile::tempdir().expect("a temp dir");
     let path = format!("{}/.octo-family", bare.path().to_string_lossy());
-    assert!(next_to_music_message(&path, None).contains("Add the line .octo-family/"));
+    let english = say_all(&next_to_music_message(&path, None), Lang::En);
+    assert!(english.contains("Add the line .octo-family/"), "{english}");
+    let russian = say_all(&next_to_music_message(&path, None), Lang::Ru);
+    let mut allowed = octo_core::i18n::brands();
+    allowed.extend([
+        path.clone(),
+        format!("{}/.ndignore", bare.path().to_string_lossy()),
+        ".octo-family/".to_string(),
+    ]);
+    assert_eq!(octo_core::i18n::latin_left(&russian, &allowed), None, "{russian}");
 }
 
 const MOUNTS: &str = "\
@@ -120,14 +154,19 @@ fn rclone_mount_names_the_links_flag() {
         Some("fuse.rclone")
     );
     let hint = link_hint_from(MOUNTS, "/music/.octo-family");
+    let message = hint.message(Lang::En);
     assert!(
-        hint.message.contains(
+        message.contains(
             "Add --vfs-links to the rclone mount that holds your music, then turn Family off and on to check again."
         ),
-        "{hint:?}"
+        "{message}"
     );
-    assert!(hint.message.ends_with("Family works either way."), "{hint:?}");
-    assert!(hint.fix.contains("--vfs-links"));
+    assert!(message.ends_with("Family works either way."), "{message}");
+    assert!(hint.fix.render(Lang::En).contains("--vfs-links"));
+    let russian = hint.message(Lang::Ru);
+    let mut allowed = octo_core::i18n::brands();
+    allowed.extend(["--vfs-links".to_string(), "rclone".to_string()]);
+    assert_eq!(octo_core::i18n::latin_left(&russian, &allowed), None, "{russian}");
     // A folder on the local disk is not the rclone mount, though its name begins the same.
     assert_eq!(
         mount_type(MOUNTS, Path::new("/musicbox")).as_deref(),
@@ -138,26 +177,38 @@ fn rclone_mount_names_the_links_flag() {
 #[test]
 fn cifs_mount_names_mfsymlinks() {
     let hint = link_hint_from(MOUNTS, "/mnt/my music/.octo-family");
+    let message = hint.message(Lang::En);
     assert!(
-        hint.message.starts_with("Your music is on a network share."),
-        "{hint:?}"
+        message.starts_with("Your music is on a network share."),
+        "{message}"
     );
     assert!(
-        hint.message
-            .contains("Add the mfsymlinks mount option so a song two members want is stored once."),
-        "{hint:?}"
+        message.contains("Add the mfsymlinks mount option so a song two members want is stored once."),
+        "{message}"
     );
-    assert!(hint.message.ends_with("Family works either way."));
+    assert!(message.ends_with("Family works either way."));
     let smb3 = link_hint_from("//nas/a /data smb3 rw 0 0\n", "/data/x");
-    assert!(smb3.fix.contains("mfsymlinks"));
+    assert!(smb3.fix.render(Lang::En).contains("mfsymlinks"));
 }
 
 #[test]
 fn unknown_fuse_mount_gives_the_general_note() {
     let general = "Your storage cannot keep links, so Family stores a copy for each member who wants a song. Check your storage's docs for symlink support. Family works either way.";
-    assert_eq!(link_hint_from(MOUNTS, "/mnt/ssh/members").message, general);
-    assert_eq!(link_hint_from(MOUNTS, "/mnt/nfs/members").message, general);
-    assert_eq!(link_hint_from("", "/members").message, general);
+    assert_eq!(
+        link_hint_from(MOUNTS, "/mnt/ssh/members").message(Lang::En),
+        general
+    );
+    assert_eq!(
+        link_hint_from(MOUNTS, "/mnt/nfs/members").message(Lang::En),
+        general
+    );
+    assert_eq!(link_hint_from("", "/members").message(Lang::En), general);
+    let russian = link_hint_from("", "/members").message(Lang::Ru);
+    assert_eq!(
+        octo_core::i18n::latin_left(&russian, &octo_core::i18n::brands()),
+        None,
+        "{russian}"
+    );
 }
 
 #[test]
@@ -224,4 +275,51 @@ async fn an_empty_members_like_folder_is_not_pinned_and_a_marked_one_sticks() {
         "nothing there: the folder in use is saved"
     );
     assert!(!nothing.in_use());
+}
+
+#[tokio::test]
+async fn settle_next_to_music_refuses_to_write_when_music_root_gate_is_closed() {
+    use std::sync::Arc;
+
+    use crate::app::TestServices;
+    use crate::services::gate::check::TargetChecker;
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music_dir = dir.path().join("music");
+    std::fs::create_dir_all(&music_dir).expect("music dir");
+    let pool_dir = music_dir.join(FAMILY_FOLDER);
+
+    let checker = Arc::new(ScriptedChecker::new(music_dir.clone(), pool_dir.clone()));
+    checker.set_wait(Target::MusicRoot, "Music folder is not mounted.", false);
+
+    let mut settings = AppSettings::default();
+    settings.subsonic.auto_detect_download_path = false;
+    let state = AppState::for_tests_with(
+        settings,
+        TestServices {
+            raw_settings: vec![(
+                "Library:DownloadPath".to_string(),
+                music_dir.to_string_lossy().into_owned(),
+            )],
+            gate_checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            ..TestServices::default()
+        },
+    );
+
+    let err = settle(&state, Choice::NextToMusic)
+        .await
+        .expect_err("must refuse writing next to a closed music root");
+    assert_eq!(err.to_string(), "The music folder is not available right now.");
+    let russian = err.say(Lang::Ru);
+    assert_eq!(
+        octo_core::i18n::latin_left(&russian, &octo_core::i18n::brands()),
+        None,
+        "{russian}"
+    );
+    assert!(
+        !pool_dir.exists(),
+        ".octo-family must not be created on a closed music mount"
+    );
 }

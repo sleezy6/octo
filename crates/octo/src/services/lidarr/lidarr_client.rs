@@ -48,7 +48,7 @@ pub struct LidarrClient {
 }
 
 /// What a look at an album's track list found.
-enum TrackListWait {
+pub(super) enum TrackListWait {
     /// Lidarr lists the album's tracks.
     Ready,
     /// No tracks yet, and a refresh that brings them is queued or running.
@@ -123,16 +123,24 @@ impl LidarrClient {
         map_options(&roots?, &quality?, &metadata?)
     }
 
+    /// The one album Lidarr's lookup finds for `artist` and `album`. Lidarr's metadata service
+    /// fails some searches of an artist and title outright ("Invalid response received from
+    /// LidarrAPI", as an error status) that it answers for the title alone, so a failed search is
+    /// asked again by the title, and the artist is still matched among what it finds.
     pub async fn resolve_album(
         &self,
         artist: &str,
         album: &str,
         year: Option<i32>,
     ) -> Result<LidarrAlbumCandidate, LidarrError> {
-        let term = dotnet::escape_data_string(&format!("{artist} {album}"));
-        let rows = self
-            .get_array(&format!("/api/v1/album/lookup?term={term}"))
-            .await?;
+        let rows = match self.album_lookup(&format!("{artist} {album}")).await {
+            Ok(rows) => rows,
+            Err(failed) if failed.is_server_error() => match self.album_lookup(album).await {
+                Ok(rows) => rows,
+                Err(_) => return Err(failed),
+            },
+            Err(other) => return Err(other),
+        };
         let candidates = rows
             .iter()
             .map(parse_album)
@@ -145,6 +153,12 @@ impl LidarrClient {
                     "Lidarr could not unambiguously match '{artist} - {album}'."
                 ))
             })
+    }
+
+    /// The rows of Lidarr's album lookup for the search `term`.
+    async fn album_lookup(&self, term: &str) -> Result<Vec<JsonObject>, LidarrError> {
+        let term = dotnet::escape_data_string(term);
+        self.get_array(&format!("/api/v1/album/lookup?term={term}")).await
     }
 
     /// The candidate for a MusicBrainz release group id, or None when Lidarr does not know it.
@@ -350,7 +364,11 @@ impl LidarrClient {
 
     /// Whether the album has its track list, and if not, whether a refresh that brings it is
     /// queued or running.
-    async fn waiting_on_refresh(&self, album_id: i32, artist_id: i32) -> Result<TrackListWait, LidarrError> {
+    pub(super) async fn waiting_on_refresh(
+        &self,
+        album_id: i32,
+        artist_id: i32,
+    ) -> Result<TrackListWait, LidarrError> {
         if !self
             .get_array(&format!("/api/v1/track?albumId={album_id}"))
             .await?
@@ -634,11 +652,36 @@ impl LidarrClient {
         candidate: &LidarrAlbumCandidate,
         artist: Option<&LidarrArtist>,
     ) -> Result<LidarrAdded, LidarrError> {
+        self.add_album_with(candidate, artist, json!({ "searchForNewAlbum": false }))
+            .await
+    }
+
+    /// [`Self::add_album`] for an album that is to stay in Lidarr: added as one a person picked,
+    /// so a refresh never drops it for a type the artist's metadata profile leaves out.
+    pub async fn add_album_to_keep(
+        &self,
+        candidate: &LidarrAlbumCandidate,
+        artist: Option<&LidarrArtist>,
+    ) -> Result<LidarrAdded, LidarrError> {
+        self.add_album_with(
+            candidate,
+            artist,
+            json!({ "addType": "manual", "searchForNewAlbum": false }),
+        )
+        .await
+    }
+
+    async fn add_album_with(
+        &self,
+        candidate: &LidarrAlbumCandidate,
+        artist: Option<&LidarrArtist>,
+        options: Value,
+    ) -> Result<LidarrAdded, LidarrError> {
         let settings = self.require_settings(true)?;
         let mut resource = candidate.resource.clone();
         resource.shift_remove("id");
         resource.insert("monitored".into(), Value::Bool(false));
-        resource.insert("addOptions".into(), json!({ "searchForNewAlbum": false }));
+        resource.insert("addOptions".into(), options);
         match artist {
             Some(artist) => {
                 resource.insert("artistId".into(), Value::from(artist.id));
@@ -680,6 +723,20 @@ impl LidarrClient {
             album_id: int_or_zero(&added, "id")?,
             artist_id: artist_id_of(&added)?,
         })
+    }
+
+    /// Turns an album's monitoring on or off, and changes nothing else.
+    pub async fn set_album_monitored(&self, album_id: i32, monitored: bool) -> Result<(), LidarrError> {
+        let body = json!({ "albumIds": [album_id], "monitored": monitored });
+        let request = self.request(Method::PUT, "/api/v1/album/monitor", Some(&body))?;
+        self.send(request).await?;
+        Ok(())
+    }
+
+    /// Asks Lidarr to read the album's tracks again.
+    pub async fn refresh_album(&self, album_id: i32) -> Result<LidarrCommand, LidarrError> {
+        self.post_command(json!({ "name": "RefreshAlbum", "albumId": album_id, "albumIds": [album_id] }))
+            .await
     }
 
     /// Sets which releases of an album Lidarr takes, and nothing else about it. When the set of

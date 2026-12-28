@@ -170,6 +170,34 @@ impl SubsonicModelMapper {
         trailing_local_songs: Option<Vec<Row>>,
         album_shape: AlbumShape,
     ) -> SearchRows {
+        self.merge_search_results_with_aliases(
+            local_songs,
+            local_albums,
+            local_artists,
+            external_result,
+            external_playlists,
+            is_json,
+            trailing_local_songs,
+            album_shape,
+            &SearchAliases::default(),
+        )
+    }
+
+    /// Merges local and external search results while matching local own-language songs, albums,
+    /// and artists against their catalog names so owned catalog duplicates are omitted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_search_results_with_aliases(
+        &self,
+        local_songs: Vec<Row>,
+        local_albums: Vec<Row>,
+        local_artists: Vec<Row>,
+        external_result: &SearchResult,
+        external_playlists: &[ExternalPlaylist],
+        is_json: bool,
+        trailing_local_songs: Option<Vec<Row>>,
+        album_shape: AlbumShape,
+        aliases: &SearchAliases,
+    ) -> SearchRows {
         let trailing = trailing_local_songs.unwrap_or_default();
         if is_json {
             self.merge_search_results_json(
@@ -180,6 +208,7 @@ impl SubsonicModelMapper {
                 external_playlists,
                 trailing,
                 album_shape,
+                aliases,
             )
         } else {
             self.merge_search_results_xml(
@@ -190,6 +219,7 @@ impl SubsonicModelMapper {
                 external_playlists,
                 trailing,
                 album_shape,
+                aliases,
             )
         }
     }
@@ -197,9 +227,17 @@ impl SubsonicModelMapper {
     /// The library rows as [`Self::parse_search_response`] returns them, JSON or XML, as the
     /// merge reads them to leave out an outside song you already own.
     pub fn local_song_keys<'a>(local_songs: impl IntoIterator<Item = &'a Row>) -> LocalSongs {
+        Self::local_song_keys_with_aliases(local_songs, &SearchAliases::default())
+    }
+
+    /// [`Self::local_song_keys`] with catalog-name aliases for own-language library songs.
+    pub fn local_song_keys_with_aliases<'a>(
+        local_songs: impl IntoIterator<Item = &'a Row>,
+        aliases: &SearchAliases,
+    ) -> LocalSongs {
         let mut local = LocalSongs::default();
         for song in local_songs {
-            local.add(song);
+            local.add_with_aliases(song, aliases);
         }
         local
     }
@@ -219,6 +257,7 @@ impl SubsonicModelMapper {
         external_playlists: &[ExternalPlaylist],
         trailing_local_songs: Vec<Row>,
         album_shape: AlbumShape,
+        aliases: &SearchAliases,
     ) -> SearchRows {
         // Local songs first, external (YouTube placeholder) after. The earlier
         // version flipped this to put externals first because Arpeggi's "play
@@ -228,11 +267,12 @@ impl SubsonicModelMapper {
         // users expect their owned tracks to top the results, with discovery
         // suggestions following.
         // An outside song you already own is not listed again under it.
-        let owned = Self::local_song_keys(
+        let owned = Self::local_song_keys_with_aliases(
             local_songs
                 .iter()
                 .chain(trailing_local_songs.iter())
                 .filter(|row| matches!(row, Row::Json(_))),
+            aliases,
         );
         let mut merged_songs = local_songs;
         merged_songs.extend(
@@ -257,6 +297,7 @@ impl SubsonicModelMapper {
                 if let Some(cover) = text(dict, "coverArt").filter(|cover| !cover.is_empty()) {
                     local_covers.entry(key.clone()).or_insert(cover);
                 }
+                aliases.insert_album_keys(&key, &mut local_album_keys);
                 add_namesake(
                     &mut local_album_keys,
                     key,
@@ -306,7 +347,11 @@ impl SubsonicModelMapper {
             if let Row::Json(Value::Object(dict)) = artist
                 && dict.contains_key("name")
             {
-                local_artist_names.insert(SongIdentity::key(text(dict, "name").as_deref().unwrap_or("")));
+                let key = SongIdentity::key(text(dict, "name").as_deref().unwrap_or(""));
+                if !key.is_empty() {
+                    aliases.insert_artist_keys(&key, &mut local_artist_names);
+                }
+                local_artist_names.insert(key);
             }
         }
 
@@ -335,6 +380,7 @@ impl SubsonicModelMapper {
         external_playlists: &[ExternalPlaylist],
         trailing_local_songs: Vec<Row>,
         album_shape: AlbumShape,
+        aliases: &SearchAliases,
     ) -> SearchRows {
         let ns = Some(SUBSONIC_NAMESPACE);
         let rename = |mut element: XElement, name: &str| {
@@ -349,7 +395,11 @@ impl SubsonicModelMapper {
 
         for artist in local_artists.into_iter().filter_map(Row::into_xml) {
             if let Some(name) = artist.attribute("name").filter(|n| !n.is_empty()) {
-                local_artist_names.insert(SongIdentity::key(name));
+                let key = SongIdentity::key(name);
+                if !key.is_empty() {
+                    aliases.insert_artist_keys(&key, &mut local_artist_names);
+                    local_artist_names.insert(key);
+                }
             }
             merged_artists.push(Row::Xml(rename(artist, "artist")));
         }
@@ -371,6 +421,7 @@ impl SubsonicModelMapper {
                 let songs = album
                     .attribute("songCount")
                     .and_then(|count| count.trim().parse().ok());
+                aliases.insert_album_keys(key, &mut local_album_keys);
                 add_namesake(&mut local_album_keys, key.clone(), songs);
                 if let Some(cover) = album.attribute("coverArt").filter(|cover| !cover.is_empty()) {
                     local_covers
@@ -414,7 +465,7 @@ impl SubsonicModelMapper {
         let mut merged_songs = Vec::new();
         let mut owned = LocalSongs::default();
         for song in local_songs.into_iter().filter_map(Row::into_xml) {
-            owned.add_xml(&song);
+            owned.add_xml_with_aliases(&song, aliases);
             merged_songs.push(Row::Xml(rename(song, "song")));
         }
         let trailing: Vec<XElement> = trailing_local_songs
@@ -422,7 +473,7 @@ impl SubsonicModelMapper {
             .filter_map(Row::into_xml)
             .collect();
         for song in &trailing {
-            owned.add_xml(song);
+            owned.add_xml_with_aliases(song, aliases);
         }
         for song in &external_result.songs {
             if owned.has(song) {
@@ -435,6 +486,93 @@ impl SubsonicModelMapper {
         }
 
         (merged_songs, merged_albums, merged_artists)
+    }
+}
+
+/// Alternate catalog names for songs, albums, and artists Octo filed in their own language,
+/// passed to search merging so external hits matching local own-language rows are omitted.
+#[derive(Debug, Clone, Default)]
+pub struct SearchAliases {
+    songs_by_own: HashMap<String, Vec<(String, String)>>,
+    albums_by_own: HashMap<String, Vec<(String, String)>>,
+    artists_by_own: HashMap<String, Vec<String>>,
+}
+
+impl SearchAliases {
+    pub fn add_song(&mut self, own_artist: &str, own_title: &str, catalog_artist: &str, catalog_title: &str) {
+        let Some(own_key) = song_key(Some(own_artist), Some(own_title)) else {
+            return;
+        };
+        let Some(cat_key) = song_key(Some(catalog_artist), Some(catalog_title)) else {
+            return;
+        };
+        if own_key == cat_key {
+            return;
+        }
+        self.songs_by_own
+            .entry(own_key)
+            .or_default()
+            .push((catalog_artist.to_string(), catalog_title.to_string()));
+    }
+
+    pub fn add_album(
+        &mut self,
+        own_artist: &str,
+        own_album: &str,
+        catalog_artist: &str,
+        catalog_album: &str,
+    ) {
+        let Some(own_key) = album_key(Some(own_artist), Some(own_album)) else {
+            return;
+        };
+        let Some(cat_key) = album_key(Some(catalog_artist), Some(catalog_album)) else {
+            return;
+        };
+        if own_key == cat_key {
+            return;
+        }
+        self.albums_by_own
+            .entry(own_key)
+            .or_default()
+            .push((catalog_artist.to_string(), catalog_album.to_string()));
+    }
+
+    pub fn add_artist(&mut self, own_artist: &str, catalog_artist: &str) {
+        let own_key = SongIdentity::key(own_artist);
+        let cat_key = SongIdentity::key(catalog_artist);
+        if own_key.is_empty() || cat_key.is_empty() || own_key == cat_key {
+            return;
+        }
+        let entries = self.artists_by_own.entry(own_key).or_default();
+        if !entries
+            .iter()
+            .any(|existing| SongIdentity::key(existing) == cat_key)
+        {
+            entries.push(catalog_artist.to_string());
+        }
+    }
+
+    /// The catalog names of an own-language library album, held with no song count, so the
+    /// library's album stands in for the catalog's whatever either holds.
+    fn insert_album_keys(&self, own_album_key: &str, out: &mut HashMap<String, Option<i64>>) {
+        if let Some(entries) = self.albums_by_own.get(own_album_key) {
+            for (artist, album) in entries {
+                if let Some(key) = album_key(Some(artist), Some(album)).filter(|key| key != own_album_key) {
+                    out.insert(key, None);
+                }
+            }
+        }
+    }
+
+    fn insert_artist_keys(&self, own_artist_key: &str, out: &mut HashSet<String>) {
+        if let Some(entries) = self.artists_by_own.get(own_artist_key) {
+            for artist in entries {
+                let key = SongIdentity::key(artist);
+                if !key.is_empty() {
+                    out.insert(key);
+                }
+            }
+        }
     }
 }
 
@@ -461,26 +599,52 @@ impl LocalSongs {
         self.keys.is_empty()
     }
 
-    fn add(&mut self, row: &Row) {
+    fn add_with_aliases(&mut self, row: &Row, aliases: &SearchAliases) {
         match row {
             Row::Json(Value::Object(dict)) => {
                 let seconds = dict.get("duration").and_then(Value::as_f64);
-                self.add_song(
-                    text(dict, "artist").as_deref(),
-                    text(dict, "title").as_deref(),
-                    seconds,
-                );
+                let artist = text(dict, "artist");
+                let title = text(dict, "title");
+                self.add_song_with_aliases(artist.as_deref(), title.as_deref(), seconds, aliases);
+                if let Some(sort_title) = text(dict, "sortTitle") {
+                    self.add_song_with_aliases(artist.as_deref(), Some(&sort_title), seconds, aliases);
+                }
             }
             Row::Json(_) => {}
-            Row::Xml(element) => self.add_xml(element),
+            Row::Xml(element) => self.add_xml_with_aliases(element, aliases),
         }
     }
 
-    fn add_xml(&mut self, element: &XElement) {
+    fn add_xml_with_aliases(&mut self, element: &XElement, aliases: &SearchAliases) {
         let seconds = element
             .attribute("duration")
             .and_then(|d| d.trim().parse::<f64>().ok());
-        self.add_song(element.attribute("artist"), element.attribute("title"), seconds);
+        self.add_song_with_aliases(
+            element.attribute("artist"),
+            element.attribute("title"),
+            seconds,
+            aliases,
+        );
+        if let Some(sort_title) = element.attribute("sortTitle") {
+            self.add_song_with_aliases(element.attribute("artist"), Some(sort_title), seconds, aliases);
+        }
+    }
+
+    fn add_song_with_aliases(
+        &mut self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        seconds: Option<f64>,
+        aliases: &SearchAliases,
+    ) {
+        self.add_song(artist, title, seconds);
+        if let Some(own_key) = song_key(artist, title)
+            && let Some(entries) = aliases.songs_by_own.get(&own_key)
+        {
+            for (cat_artist, cat_title) in entries {
+                self.add_song(Some(cat_artist), Some(cat_title), seconds);
+            }
+        }
     }
 
     fn add_song(&mut self, artist: Option<&str>, title: Option<&str>, seconds: Option<f64>) {

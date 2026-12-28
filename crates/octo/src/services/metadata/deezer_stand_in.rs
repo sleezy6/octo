@@ -19,6 +19,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use octo_core::common::{SongIdentity, dotnet};
+use octo_core::last_fm::LastFmSearchRanking;
 use octo_core::metadata::apple_as_deezer::{self, AppleRead, apple_id, code_apple_id, marked};
 use octo_core::soulseek::soulseek_metadata_service::RoutingKind;
 use reqwest::StatusCode;
@@ -32,6 +33,8 @@ use crate::services::cover_art::ArtworkHints;
 use crate::services::framework::{HttpAnswer, MemoryCache};
 use crate::services::library::album_ownership::AlbumOwnership;
 
+/// Deezer's error code for "there is no such thing"; any other error is a question unanswered.
+const NO_SUCH_ALBUM: i64 = 800;
 /// Twin lookups one answer may make: its first rows.
 const TWINS_PER_ANSWER: usize = 8;
 /// How long an answer waits for its twin lookups; one still running then records its verdict
@@ -197,6 +200,7 @@ pub struct DeezerStandIn {
     twin_wait: Duration,
     artist_ids: MemoryCache<String>,
     deezer_artists: MemoryCache<Option<DeezerArtist>>,
+    barcode_albums: MemoryCache<Option<BarcodeAlbum>>,
 }
 
 impl DeezerStandIn {
@@ -212,6 +216,7 @@ impl DeezerStandIn {
             twins: Arc::new(TwinMap::new()),
             artist_ids: MemoryCache::new(MAP_ENTRIES * 2),
             deezer_artists: MemoryCache::new(MAP_ENTRIES),
+            barcode_albums: MemoryCache::new(MAP_ENTRIES),
         }
     }
 
@@ -242,6 +247,7 @@ impl DeezerStandIn {
         self.twins.clear();
         self.artist_ids.clear();
         self.deezer_artists.clear();
+        self.barcode_albums.clear();
     }
 
     /// From now on, clears what the stand-in learned at every catalog switch: nothing learned
@@ -250,6 +256,7 @@ impl DeezerStandIn {
         let mut switches = self.reach.switches();
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             while switches.changed().await.is_ok() {
                 let Some(this) = this.upgrade() else {
                     return;
@@ -425,6 +432,22 @@ impl DeezerStandIn {
             _ => false,
         };
         if !confirm {
+            // Deezer omits some mixed-script and CJK releases even when its API is open ("total":
+            // 0); ask Apple directly without altering Deezer's reach state.
+            if let Question::Tracks { q, index: 0, .. } | Question::Albums { q, index: 0, .. } = question
+                && rows == 0
+                && LastFmSearchRanking::has_non_latin_letter(q)
+            {
+                let apple = self.answer(question, origin, purpose, true).await;
+                let has_rows = apple.is_success()
+                    && serde_json::from_slice::<Value>(&apple.body)
+                        .ok()
+                        .and_then(|d| d.get("data").and_then(Value::as_array).map(|a| !a.is_empty()))
+                        .unwrap_or(false);
+                if has_rows {
+                    return Ok(apple);
+                }
+            }
             return Ok(answer);
         }
         match self.reach.read_infos().await {
@@ -1303,30 +1326,51 @@ async fn look_up_twin(
     origin: &str,
 ) -> Option<Twin> {
     let art = album.get("cover_xl").and_then(Value::as_str).unwrap_or("");
-    for form in apple_as_deezer::artwork_barcodes(art) {
-        let answer = deezer_get(door.clone(), format!("{origin}/album/upc:{form}"), AskFor::row()).await?;
+    let found = album_by_barcode(
+        door,
+        &apple_as_deezer::artwork_barcodes(art),
+        origin,
+        AskFor::row(),
+    )
+    .await?;
+    let Some(doc) = found.filter(|doc| is_same_record(album, doc)) else {
+        return Some(Twin::None);
+    };
+    let deezer_id = doc.get("id").map(Value::to_string).unwrap_or_default();
+    let apple_id = album.get("id").map(Value::to_string).unwrap_or_default();
+    debug!("Apple album {apple_id} is Deezer album {deezer_id}");
+    Some(Twin::Found {
+        deezer_id,
+        album: Arc::new(without_tracks(doc)),
+    })
+}
+
+/// The Deezer album under the first of `barcodes` Deezer knows: Some(None) when it knows none of
+/// them, None when a question went unanswered.
+async fn album_by_barcode(
+    door: Option<Weak<DeezerRateLimitHandler>>,
+    barcodes: &[String],
+    origin: &str,
+    purpose: AskFor,
+) -> Option<Option<Value>> {
+    for form in barcodes {
+        let answer = deezer_get(door.clone(), format!("{origin}/album/upc:{form}"), purpose).await?;
         let doc = serde_json::from_slice::<Value>(&answer.body).ok()?;
-        if doc.get("error").is_some() {
-            // Deezer's "no such album": try the next form.
-            continue;
+        match doc.get("error") {
+            None => return Some(Some(doc)),
+            Some(error) if error.get("code").and_then(Value::as_i64) == Some(NO_SUCH_ALBUM) => {}
+            Some(_) => return None,
         }
-        if !is_same_record(album, &doc) {
-            return Some(Twin::None);
-        }
-        let deezer_id = doc.get("id").map(Value::to_string).unwrap_or_default();
-        // A list carries the album, not its tracklist.
-        let mut doc = doc;
-        if let Value::Object(map) = &mut doc {
-            map.remove("tracks");
-        }
-        let apple_id = album.get("id").map(Value::to_string).unwrap_or_default();
-        debug!("Apple album {apple_id} is Deezer album {deezer_id}");
-        return Some(Twin::Found {
-            deezer_id,
-            album: Arc::new(doc),
-        });
     }
-    Some(Twin::None)
+    Some(None)
+}
+
+/// A list carries the album, not its tracklist.
+fn without_tracks(mut doc: Value) -> Value {
+    if let Value::Object(map) = &mut doc {
+        map.remove("tracks");
+    }
+    doc
 }
 
 /// Whether an Apple album's artwork names barcodes to look its twin up by.
@@ -1450,6 +1494,11 @@ fn key(generation: u64, kind: &str, id: u64) -> String {
 fn key_text(generation: u64, kind: &str, id: &str) -> String {
     format!("g{generation}|{kind}|{id}")
 }
+
+#[path = "deezer_stand_in_beside.rs"]
+mod beside;
+use beside::BarcodeAlbum;
+pub(crate) use beside::Beside;
 
 #[cfg(test)]
 #[path = "deezer_stand_in_tests.rs"]

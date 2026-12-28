@@ -32,6 +32,25 @@ pub struct TagField {
     pub mp4: &'static str,
 }
 
+/// The name something is sorted by, in the frame, the field and the atom players read it from.
+#[derive(Debug, Clone, Copy)]
+pub struct SortName {
+    frame: &'static str,
+    field: &'static str,
+    atom: [u8; 4],
+}
+
+impl SortName {
+    pub const TITLE: SortName = SortName::new("TSOT", "TITLESORT", *b"sonm");
+    pub const ALBUM: SortName = SortName::new("TSOA", "ALBUMSORT", *b"soal");
+    pub const ARTIST: SortName = SortName::new("TSOP", "ARTISTSORT", *b"soar");
+    pub const ALBUM_ARTIST: SortName = SortName::new("TSO2", "ALBUMARTISTSORT", *b"soaa");
+
+    const fn new(frame: &'static str, field: &'static str, atom: [u8; 4]) -> SortName {
+        SortName { frame, field, atom }
+    }
+}
+
 const fn txxx(description: &'static str, vorbis: &'static str, mp4: &'static str) -> TagField {
     TagField {
         id3_frame: None,
@@ -223,6 +242,25 @@ pub fn set_text(file: &mut TagFile, field: TagField, value: Option<&str>) {
     }
 }
 
+/// The name something is sorted by, in the frame, the field and the atom players read it from.
+pub fn set_sort_name(file: &mut TagFile, sort: SortName, value: &str) {
+    let Some(text) = trimmed(Some(value)) else {
+        return;
+    };
+    let tags = native_tags(file);
+    if let Some(id3) = tags.id3 {
+        // TSOT/TSOA/TSOP are ID3v2.4 frames that Lofty discards when saving ID3v2.3.
+        id3.version = id3.version.max(4);
+        id3.set_text_frame(sort.frame, &[text]);
+    }
+    if let Some(xiph) = tags.xiph {
+        xiph.set_field(sort.field, &[text]);
+    }
+    if let Some(apple) = tags.apple {
+        apple.set_text(sort.atom, Some(text));
+    }
+}
+
 /// One value in one field, or none at all: an empty value takes the field off the file, from
 /// every container that holds it under the field's names. For an edit someone asked for,
 /// where an empty value means "clear it" (the apps' tag edits, their undo). The download
@@ -281,6 +319,24 @@ pub fn set_multi(file: &mut TagFile, field: TagField, values: &[String]) {
     }
 }
 
+/// The artists of a song: the artist field, and on an ID3v2.3 tag (which keeps one artist frame
+/// value) the ARTISTS field as well, so every value survives.
+pub fn set_artists_with_multi(file: &mut TagFile, artists: &[String]) {
+    file.set_performers(artists);
+    if file.id3v2.as_ref().is_some_and(|tag| tag.version == 3) {
+        set_multi(file, TagFields::ARTISTS, artists);
+    }
+}
+
+/// The album artists of a song, with ALBUM_ARTISTS on an ID3v2.3 tag as
+/// [`set_artists_with_multi`] does for ARTISTS.
+pub fn set_album_artists_with_multi(file: &mut TagFile, album_artists: &[String]) {
+    file.set_album_artists(album_artists);
+    if file.id3v2.as_ref().is_some_and(|tag| tag.version == 3) {
+        set_multi(file, TagFields::ALBUM_ARTISTS, album_artists);
+    }
+}
+
 /// Values exactly as given, untrimmed, replacing the field; none removes it. For copying
 /// another file's values, where one changed character changes what they hash to.
 pub fn set_exact(file: &mut TagFile, field: TagField, values: &[String]) {
@@ -335,6 +391,35 @@ pub fn set_original_date(file: &mut TagFile, date: Option<&str>) {
     }
     if let Some(apple) = tags.apple {
         apple.set_dash_box(APPLE_MEAN, "originaldate", Some(text));
+    }
+}
+
+/// The recording date as a whole text, such as `1999-04-05`: the year goes everywhere
+/// [`TagFile::set_year`] writes it (ID3v1 keeps only that), then TDRC on ID3v2 (written as TYER,
+/// as it is, on a version 3 tag, as TagLib# does), DATE on a Vorbis comment and ©day on MP4 take
+/// the whole text. Text that does not start with a four-digit year writes nothing.
+pub fn set_recording_date(file: &mut TagFile, date: &str) {
+    let text = date.trim();
+    let Some(year) = text
+        .get(..4)
+        .filter(|head| head.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|head| head.parse::<u32>().ok())
+    else {
+        return;
+    };
+    file.set_year(year);
+    if text.len() == 4 {
+        return;
+    }
+    let tags = native_tags(file);
+    if let Some(id3) = tags.id3 {
+        id3.set_text_frame("TDRC", &[text]);
+    }
+    if let Some(xiph) = tags.xiph {
+        xiph.set_field("DATE", &[text]);
+    }
+    if let Some(apple) = tags.apple {
+        apple.set_text(apple_names::DAY, Some(text));
     }
 }
 

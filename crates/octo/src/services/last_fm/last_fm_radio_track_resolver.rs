@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
 use octo_core::common::dotnet;
@@ -13,12 +13,15 @@ use octo_core::models::domain::Song;
 use octo_core::soulseek::StreamFacts;
 use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
+use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::sync::OnceCell;
 use tracing::debug;
 
 pub use octo_core::last_fm::last_fm_radio_track_resolver::is_same_recording;
 
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::local::ILocalLibraryService;
 use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService, TakeOffer};
 use crate::services::subsonic::SubsonicProxyService;
 use crate::services::you_tube::YouTubeHit;
@@ -32,11 +35,27 @@ pub struct ScrobbleDetails {
     pub cover_art: Option<String>,
 }
 
+/// Outcome of checking whether the listener already owns a recording in Navidrome.
+#[derive(Debug, Clone)]
+pub enum LocalLookup {
+    Owned(Song),
+    NotOwned,
+    Failed,
+}
+
+/// Library lookups one radio already made or started, by the exact artist and title asked, so
+/// a lookup begun while the radio waits for its slower sources is not made twice. Only answers
+/// are kept: a lookup that failed is made again when asked again.
+type LocalLookups = Mutex<HashMap<(String, String), Arc<OnceCell<LocalLookup>>>>;
+
 #[derive(Clone)]
 pub struct LastFmRadioTrackResolver {
     proxy: SubsonicProxyService,
     metadata: Arc<dyn IMusicMetadataService>,
     registry: Arc<ExternalIdRegistry>,
+    lookups: Option<Arc<LocalLookups>>,
+    /// Where Octo keeps which songs it filed under names of their own language.
+    filed: Option<Arc<dyn ILocalLibraryService>>,
 }
 
 impl LastFmRadioTrackResolver {
@@ -49,7 +68,30 @@ impl LastFmRadioTrackResolver {
             proxy,
             metadata,
             registry,
+            lookups: None,
+            filed: None,
         }
+    }
+
+    /// The resolver that also looks for a library copy by the names Octo filed it under.
+    pub fn with_filed_names(mut self, library: Arc<dyn ILocalLibraryService>) -> Self {
+        self.filed = Some(library);
+        self
+    }
+
+    /// This resolver, keeping each library lookup it makes from now on for the copies made from
+    /// it: one radio's lookups, made once each. The same credentials must be passed to every
+    /// lookup of the copies.
+    pub fn remembering(&self) -> Self {
+        LastFmRadioTrackResolver {
+            lookups: Some(Arc::new(Mutex::new(HashMap::new()))),
+            ..self.clone()
+        }
+    }
+
+    /// The Navidrome this request's library is read from.
+    pub fn proxy(&self) -> &SubsonicProxyService {
+        &self.proxy
     }
 
     /// The song a scrobbled id names: an external route as its placeholder, or the library song
@@ -149,15 +191,14 @@ impl LastFmRadioTrackResolver {
         }
     }
 
-    /// The library's copy when it has the recording, else the first external placeholder.
-    ///
-    /// `duration` is the placeholder's mint length (its id's input); `catalog` the track's own
-    /// catalog length with its source; `you_tube`: a video a source already named for this song
-    /// (YouTube Music), with that row's length of it. `deezer_track_id`: the recording a source
-    /// already named in Deezer's catalog (Deezer).
+    /// The library's copy when it has the recording, else the first external placeholder, minted
+    /// from the track's fields: `artists` are the names `artist` joins, `you_tube` a video a source
+    /// named for it, `deezer_track_id` the recording a source named in Deezer's catalog.
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve(
         &self,
         artist: &str,
+        artists: &[String],
         title: &str,
         duration: Option<i32>,
         catalog: Option<(i32, CatalogSource)>,
@@ -171,9 +212,76 @@ impl LastFmRadioTrackResolver {
         {
             return Some(local);
         }
+        self.resolve_external(
+            artist,
+            artists,
+            title,
+            duration,
+            catalog,
+            you_tube,
+            deezer_track_id,
+        )
+        .await
+    }
+
+    /// The library's copy of the recording when owned; never mints an external placeholder.
+    pub async fn resolve_local_only(
+        &self,
+        artist: &str,
+        title: &str,
+        authenticated_parameters: &IndexMap<String, String>,
+    ) -> Option<Song> {
+        self.try_find_local_match(artist, title, authenticated_parameters)
+            .await
+    }
+
+    /// An external placeholder only when Navidrome confirms the recording is not in the library.
+    /// Fails closed (returns None) when the recording is owned or the library lookup fails or
+    /// returns an unreadable match.
+    pub async fn resolve_outside_only(
+        &self,
+        artist: &str,
+        artists: &[String],
+        title: &str,
+        duration: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
+        authenticated_parameters: &IndexMap<String, String>,
+        you_tube: Option<(&str, Option<i32>)>,
+        deezer_track_id: Option<&str>,
+    ) -> Option<Song> {
+        match self
+            .try_find_local_match_checked(artist, title, authenticated_parameters)
+            .await
+        {
+            LocalLookup::Owned(_) | LocalLookup::Failed => None,
+            LocalLookup::NotOwned => {
+                self.resolve_external(
+                    artist,
+                    artists,
+                    title,
+                    duration,
+                    catalog,
+                    you_tube,
+                    deezer_track_id,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn resolve_external(
+        &self,
+        artist: &str,
+        artists: &[String],
+        title: &str,
+        duration: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
+        you_tube: Option<(&str, Option<i32>)>,
+        deezer_track_id: Option<&str>,
+    ) -> Option<Song> {
         let hit = self
             .metadata
-            .search_songs_by_artist_title(artist, title, 1, duration, catalog)
+            .search_songs_by_artists(artist, artists, title, duration, catalog)
             .await
             .into_iter()
             .next()?;
@@ -209,6 +317,99 @@ impl LastFmRadioTrackResolver {
         Some(hit)
     }
 
+    /// Three-state local ownership lookup against Navidrome: distinguishes a confirmed miss
+    /// (`NotOwned`) from a network/HTTP/parse failure or unreadable matching row (`Failed`).
+    pub async fn try_find_local_match_checked(
+        &self,
+        artist: &str,
+        title: &str,
+        authenticated_parameters: &IndexMap<String, String>,
+    ) -> LocalLookup {
+        let Some(lookups) = &self.lookups else {
+            return self.look_up_local(artist, title, authenticated_parameters).await;
+        };
+        let cell = Arc::clone(
+            lookups
+                .lock()
+                .entry((artist.to_string(), title.to_string()))
+                .or_default(),
+        );
+        let looked_up = cell
+            .get_or_try_init(|| async {
+                match self.look_up_local(artist, title, authenticated_parameters).await {
+                    LocalLookup::Failed => Err(LocalLookup::Failed),
+                    answered => Ok(answered),
+                }
+            })
+            .await;
+        match looked_up {
+            Ok(answered) => answered.clone(),
+            Err(failed) => failed,
+        }
+    }
+
+    async fn look_up_local(
+        &self,
+        artist: &str,
+        title: &str,
+        authenticated_parameters: &IndexMap<String, String>,
+    ) -> LocalLookup {
+        let filed = self.filed.as_ref().and_then(|library| {
+            library
+                .filed_in_its_own_language(artist, title)
+                .into_iter()
+                .next()
+        });
+        if let Some(filed) = filed {
+            let own = self
+                .look_up_by_name(&filed.artist, &filed.title, authenticated_parameters)
+                .await;
+            if !matches!(own, LocalLookup::NotOwned) {
+                return own;
+            }
+        }
+        self.look_up_by_name(artist, title, authenticated_parameters)
+            .await
+    }
+
+    async fn look_up_by_name(
+        &self,
+        artist: &str,
+        title: &str,
+        authenticated_parameters: &IndexMap<String, String>,
+    ) -> LocalLookup {
+        // Navidrome wants every word it is given, so a joined credit ("Kordhell, Scarlxrd") or a
+        // video title ("... (Official Video)") would find nothing: the main artist and the core
+        // title find the candidates, and is_same_recording still decides the version.
+        let query = library_query(artist, title);
+        let Some(hits) = self
+            .library_songs(&query, LIBRARY_SONGS, authenticated_parameters)
+            .await
+        else {
+            return LocalLookup::Failed;
+        };
+        if let Some(found) = self.local_copy(artist, title, &hits) {
+            return match found {
+                Some(song) => LocalLookup::Owned(song),
+                None => LocalLookup::Failed,
+            };
+        }
+        let Some(by_title) = library_title_retry(artist, title, &hits) else {
+            return LocalLookup::NotOwned;
+        };
+        let Some(hits) = self
+            .library_songs(&by_title, LIBRARY_TITLE_SONGS, authenticated_parameters)
+            .await
+        else {
+            return LocalLookup::Failed;
+        };
+        match self.local_copy(artist, title, &hits) {
+            Some(Some(song)) => LocalLookup::Owned(song),
+            Some(None) => LocalLookup::Failed,
+            None => LocalLookup::NotOwned,
+        }
+    }
+
     /// Navidrome's search for the artist and title, as the listener; the first hit that is the
     /// same recording. With none, the bare title is searched once more where that can find a copy
     /// (`library_title_retry`: a library may file the artist under another name, "Ye" for "Kanye
@@ -219,21 +420,13 @@ impl LastFmRadioTrackResolver {
         title: &str,
         authenticated_parameters: &IndexMap<String, String>,
     ) -> Option<Song> {
-        // Navidrome wants every word it is given, so a joined credit ("Kordhell, Scarlxrd") or a
-        // video title ("... (Official Video)") would find nothing: the main artist and the core
-        // title find the candidates, and is_same_recording still decides the version.
-        let query = library_query(artist, title);
-        let hits = self
-            .library_songs(&query, LIBRARY_SONGS, authenticated_parameters)
-            .await?;
-        if let Some(found) = self.local_copy(artist, title, &hits) {
-            return found;
+        match self
+            .try_find_local_match_checked(artist, title, authenticated_parameters)
+            .await
+        {
+            LocalLookup::Owned(song) => Some(song),
+            LocalLookup::NotOwned | LocalLookup::Failed => None,
         }
-        let by_title = library_title_retry(artist, title, &hits)?;
-        let hits = self
-            .library_songs(&by_title, LIBRARY_TITLE_SONGS, authenticated_parameters)
-            .await?;
-        self.local_copy(artist, title, &hits).flatten()
     }
 
     /// Up to `songs` of Navidrome's songs for a query, as the listener; None when it gave no
@@ -647,6 +840,7 @@ mod tests {
         let song = resolver
             .resolve(
                 "The Artist",
+                &[],
                 "The Song",
                 Some(200),
                 None,
@@ -685,7 +879,16 @@ mod tests {
         )
         .await;
         let song = resolver
-            .resolve("A", "T", Some(180), None, &auth(&[("u", "alice")]), None, None)
+            .resolve(
+                "A",
+                &[],
+                "T",
+                Some(180),
+                None,
+                &auth(&[("u", "alice")]),
+                None,
+                None,
+            )
             .await;
         assert_eq!(song.map(|song| song.id), Some(expected.id));
     }
@@ -730,6 +933,7 @@ mod tests {
         resolver
             .resolve(
                 "A",
+                &[],
                 "T",
                 Some(180),
                 None,
@@ -743,6 +947,7 @@ mod tests {
         resolver
             .resolve(
                 "A",
+                &[],
                 "T",
                 Some(180),
                 None,
@@ -788,6 +993,7 @@ mod tests {
         resolver
             .resolve(
                 "Kavinsky",
+                &[],
                 "Nightcall",
                 Some(258),
                 Some((257, CatalogSource::LastFm)),
@@ -915,5 +1121,45 @@ mod tests {
         assert_eq!(song.external_provider.as_deref(), Some("soulseek"));
         let song = matching.resolve_scrobble("navidrome-id", &IndexMap::new()).await;
         assert!(song.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolver_finds_a_song_filed_in_its_own_language() {
+        use octo_core::common::CatalogNames;
+
+        use crate::services::local::LocalSongMapping;
+        use crate::services::local::test_support::FakeLocalLibrary;
+
+        let library = FakeLocalLibrary::default();
+        library.own_named.lock().push(LocalSongMapping {
+            title: "稻香".into(),
+            artist: "周杰倫".into(),
+            album: "魔杰座".into(),
+            catalog_names: Some(CatalogNames {
+                title: "Rice Field".into(),
+                artist: "Jay Chou".into(),
+                album: "Capricorn".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let metadata = Arc::new(FakeMetadata::default());
+        let (base, _server) = resolver(
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":"rice-1","artist":"周杰倫","title":"稻香","album":"魔杰座","duration":223}]}}}"#,
+            metadata,
+        )
+        .await;
+        assert!(
+            base.try_find_local_match("Jay Chou", "Rice Field", &IndexMap::new())
+                .await
+                .is_none()
+        );
+        let with_names = base.with_filed_names(Arc::new(library));
+        let found = with_names
+            .try_find_local_match("Jay Chou", "Rice Field", &IndexMap::new())
+            .await
+            .expect("the own-language copy");
+        assert_eq!(found.id, "rice-1");
+        assert_eq!(found.title, "稻香");
     }
 }

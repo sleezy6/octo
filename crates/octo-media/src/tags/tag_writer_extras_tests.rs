@@ -42,7 +42,7 @@ fn write_the_set(path: &Path) {
     extras::set_multi(&mut file, TagFields::ARTIST_ID, &strings(&["a-ma", "a-ef"]));
     extras::set_text(&mut file, TagFields::FINGERPRINT_ID, Some("acoustid-1"));
     extras::set_replay_gain(&mut file, Some(-6.52), Some(0.891251), None, None);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn txxx(id3: &Id3Tag, description: &str) -> Option<String> {
@@ -130,13 +130,13 @@ fn mp3_existing_version3_tag_keeps_its_version_and_gets_tory() {
         let mut file = open(&path);
         file.id3v2.as_mut().expect("an MP3 has an ID3v2 tag").version = 3;
         file.set_title(Some("From a peer"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     {
         let mut file = open(&path);
         extras::set_original_date(&mut file, Some("1998-04-20"));
         extras::set_text(&mut file, TagFields::LABEL, Some("Virgin"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let reopened = open(&path);
@@ -159,14 +159,14 @@ fn set_text_empty_value_writes_nothing() {
     {
         let mut file = open(&path);
         extras::set_text(&mut file, TagFields::LABEL, Some("Peer's Label"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     {
         let mut file = open(&path);
         extras::set_text(&mut file, TagFields::LABEL, Some(""));
         extras::set_text(&mut file, TagFields::BARCODE, None);
         extras::set_replay_gain(&mut file, None, None, None, None);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let reopened = open(&path);
     assert_eq!(
@@ -214,7 +214,7 @@ fn read_facts_round_trips_what_was_written() {
             extras::set_text(&mut file, TagFields::BARCODE, Some("724384559922"));
             extras::set_recording_id(&mut file, "rec-teardrop");
             extras::set_compilation(&mut file, true);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
 
         let facts = extras::read_facts(path.to_str().expect("a UTF-8 path"), true);
@@ -248,7 +248,7 @@ fn read_facts_tags_not_evidence_reads_only_length_and_format() {
         let mut file = open(&path);
         file.set_title(Some("Some Channel - Song"));
         file.set_album(Some("Some Channel"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let facts = extras::read_facts(path.to_str().expect("a UTF-8 path"), false);
@@ -311,7 +311,7 @@ fn set_recording_id_mp3_writes_the_music_brainz_org_ufid() {
     let path = new_mp3(dir.path());
     let mut file = open(&path);
     extras::set_recording_id(&mut file, "rec-1");
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 
     let mut read = open(&path);
     let id3 = read.id3v2.as_ref().expect("an ID3v2 tag");
@@ -325,7 +325,7 @@ fn set_recording_id_flac_writes_musicbrainz_trackid() {
     let path = new_flac(dir.path());
     let mut file = open(&path);
     extras::set_recording_id(&mut file, "rec-1");
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 
     let read = open(&path);
     let xiph = read.xiph.as_ref().expect("a Vorbis comment");
@@ -343,7 +343,7 @@ fn set_multi_value_writes_one_value_per_artist() {
         };
         let mut file = open(&path);
         extras::set_multi_value(&mut file, "ARTISTS", &strings(&["Bizarrap", "Rauw Alejandro"]));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
 
         let read = open(&path);
         let values = if name.ends_with(".mp3") {
@@ -367,26 +367,24 @@ fn set_multi_value_writes_one_value_per_artist() {
 fn clearing_an_isrc_takes_it_off_the_file() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut paths = vec![new_mp3(dir.path()), new_flac(dir.path())];
-    if crate::audio::test_support::ffmpeg_available() {
+    if crate::audio::test_support::tools_ready(&["ffmpeg"]) {
         crate::audio::test_support::run_ffmpeg(
             dir.path(),
             "-f lavfi -i sine=frequency=440:duration=1 -c:a aac -b:a 128k song.m4a",
         );
         paths.push(dir.path().join("song.m4a"));
-    } else {
-        eprintln!("the MP4 case is skipped: ffmpeg is not on the PATH");
     }
     for path in paths {
         {
             let mut file = open(&path);
             extras::set_text(&mut file, TagFields::ISRC, Some("GBAAA9800001"));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         {
             let mut file = open(&path);
             extras::set_text(&mut file, TagFields::ISRC, None);
             extras::set_text(&mut file, TagFields::ISRC, Some("  "));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         assert_eq!(
             extras::read_text(&open(&path), TagFields::ISRC).as_deref(),
@@ -396,7 +394,7 @@ fn clearing_an_isrc_takes_it_off_the_file() {
         {
             let mut file = open(&path);
             extras::set_or_clear_text(&mut file, TagFields::ISRC, Some(" GBAAA9800002 "));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         assert_eq!(
             extras::read_text(&open(&path), TagFields::ISRC).as_deref(),
@@ -406,7 +404,7 @@ fn clearing_an_isrc_takes_it_off_the_file() {
         {
             let mut file = open(&path);
             extras::set_or_clear_text(&mut file, TagFields::ISRC, Some(""));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let file = open(&path);
         assert_eq!(extras::read_text(&file, TagFields::ISRC), None, "{path:?}");
@@ -429,12 +427,12 @@ fn clearing_a_txxx_field_leaves_the_rest() {
         extras::id3_for(&mut file)
             .expect("an ID3v2 tag")
             .set_user_text("barcode", &strings(&["0000"]), true);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     {
         let mut file = open(&path);
         extras::set_or_clear_text(&mut file, TagFields::BARCODE, None);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let file = open(&path);
     assert_eq!(extras::read_text(&file, TagFields::BARCODE), None);
@@ -459,7 +457,7 @@ fn artists_and_artist_ids_read_back_from_mp3_and_flac() {
             TagFields::ARTIST_ID,
             &strings(&["11111111-2222-3333-4444-555555555555/AAAAAAAA-2222-3333-4444-555555555555"]),
         );
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
 
         let file = open(&path);
         assert_eq!(
@@ -476,7 +474,7 @@ fn artists_and_artist_ids_read_back_from_mp3_and_flac() {
 
         let mut file = open(&path);
         extras::set_or_clear_text(&mut file, TagFields::ARTISTS, None);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         assert!(extras::read_values(&open(&path), TagFields::ARTISTS).is_empty());
     }
 }
@@ -487,7 +485,7 @@ fn an_id3v23_artist_frame_with_a_slash_is_seen() {
     let path = new_mp3(dir.path());
     let mut file = open(&path);
     file.set_performers(&strings(&["AC/DC"]));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 
     let file = open(&path);
     assert_eq!(file.performers(), ["AC", "DC"]);
@@ -495,6 +493,165 @@ fn an_id3v23_artist_frame_with_a_slash_is_seen() {
     let flac = new_flac(dir.path());
     let mut file = open(&flac);
     file.set_performers(&strings(&["AC/DC"]));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     assert!(!extras::artist_frame_splits_on_slash(&open(&flac)));
+}
+
+#[test]
+fn sort_names_write_across_id3_xiph_and_mp4() {
+    use octo_core::common::CatalogNames;
+    use octo_core::models::domain::Song;
+
+    use super::song_tags::{GenreWrite, write_song};
+    use super::test_support::fixtures;
+
+    let song = Song {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        album_artist: Some("周杰倫".into()),
+        catalog_names: Some(Box::new(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            album_artist: "Jay Chou".into(),
+            artist_sort: "Chou, Jay".into(),
+            album_artist_sort: "Chou, Jay".into(),
+        })),
+        ..Default::default()
+    };
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for format in ["mp3", "flac", "opus", "m4a"] {
+        let src = fixtures().join("input").join(format!("input.{format}"));
+        let dst = dir.path().join(format!("own.{format}"));
+        std::fs::copy(&src, &dst).expect("copied");
+        let mut file = open(&dst);
+        write_song(&mut file, &song, &GenreWrite::Keep, false);
+        file.save_fixture().expect("saved");
+
+        let reopened = open(&dst);
+        match format {
+            "mp3" => {
+                let id3 = reopened.id3v2.as_ref().expect("id3");
+                assert_eq!(text(id3, "TSOT").as_deref(), Some("Rice Field"));
+                assert_eq!(text(id3, "TSOA").as_deref(), Some("Capricorn"));
+                assert_eq!(text(id3, "TSOP").as_deref(), Some("Chou, Jay"));
+                assert_eq!(text(id3, "TSO2").as_deref(), Some("Chou, Jay"));
+            }
+            "flac" | "opus" => {
+                let xiph = reopened.xiph.as_ref().expect("xiph");
+                assert_eq!(
+                    xiph.first_field("TITLESORT").as_deref(),
+                    Some("Rice Field"),
+                    "{format}"
+                );
+                assert_eq!(
+                    xiph.first_field("ALBUMSORT").as_deref(),
+                    Some("Capricorn"),
+                    "{format}"
+                );
+                assert_eq!(
+                    xiph.first_field("ARTISTSORT").as_deref(),
+                    Some("Chou, Jay"),
+                    "{format}"
+                );
+                assert_eq!(
+                    xiph.first_field("ALBUMARTISTSORT").as_deref(),
+                    Some("Chou, Jay"),
+                    "{format}"
+                );
+            }
+            "m4a" => {
+                let apple = reopened.apple.as_ref().expect("apple");
+                assert_eq!(apple.first_text(*b"sonm").as_deref(), Some("Rice Field"));
+                assert_eq!(apple.first_text(*b"soal").as_deref(), Some("Capricorn"));
+                assert_eq!(apple.first_text(*b"soar").as_deref(), Some("Chou, Jay"));
+                assert_eq!(apple.first_text(*b"soaa").as_deref(), Some("Chou, Jay"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn sort_names_upgrade_an_id3v23_mp3_and_stay_readable_by_the_library() {
+    use octo_core::common::CatalogNames;
+    use octo_core::models::domain::Song;
+    use octo_library::LibPath;
+    use octo_library::derive::NavidromeDeriver;
+    use octo_library::extract::RustExtractor;
+    use octo_library::read::{DeriveInput, Deriver, Extractor, ParseBudget};
+    use octo_library::rules::{LibraryRules, NavidromeSettings, newest_table};
+
+    use super::song_tags::{GenreWrite, write_song};
+    use super::test_support::fixtures;
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let dst = dir.path().join("arrived_v23.mp3");
+    std::fs::copy(fixtures().join("input").join("input.mp3"), &dst).expect("copied");
+
+    {
+        let mut seed = open(&dst);
+        seed.id3v2.as_mut().expect("id3").version = 3;
+        seed.set_title(Some("Rice Field"));
+        seed.set_performers(&strings(&["Jay Chou"]));
+        seed.save_fixture().expect("saved v2.3");
+    }
+
+    let on_disk = open(&dst);
+    assert_eq!(on_disk.id3v2.as_ref().expect("id3").version, 3);
+
+    let song = Song {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        album_artist: Some("周杰倫".into()),
+        catalog_names: Some(Box::new(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            album_artist: "Jay Chou".into(),
+            artist_sort: "Chou, Jay".into(),
+            album_artist_sort: "Chou, Jay".into(),
+        })),
+        ..Default::default()
+    };
+
+    let mut writing = open(&dst);
+    write_song(&mut writing, &song, &GenreWrite::Keep, false);
+    writing.save_fixture().expect("saved with sort names");
+
+    let reopened = open(&dst);
+    let id3 = reopened.id3v2.as_ref().expect("id3");
+    assert_eq!(id3.version, 4);
+    assert_eq!(text(id3, "TSOT").as_deref(), Some("Rice Field"));
+    assert_eq!(text(id3, "TSOA").as_deref(), Some("Capricorn"));
+    assert_eq!(text(id3, "TSOP").as_deref(), Some("Chou, Jay"));
+    assert_eq!(text(id3, "TSO2").as_deref(), Some("Chou, Jay"));
+
+    let size = std::fs::metadata(&dst).expect("stat").len();
+    let mut handle = std::fs::File::open(&dst).expect("open");
+    let lib_path = LibPath::from_text("arrived_v23.mp3");
+    let raw = RustExtractor::new(None)
+        .extract(&mut handle, &lib_path, size, &ParseBudget::new())
+        .expect("extract");
+    let facts = NavidromeDeriver::new()
+        .derive(
+            &DeriveInput {
+                raw: &raw,
+                navidrome_path: &lib_path,
+                navidrome_library_id: 1,
+            },
+            &NavidromeSettings::default(),
+            &LibraryRules::defaults(newest_table()),
+        )
+        .expect("derive");
+    assert_eq!(facts.title, "稻香");
+    assert_eq!(facts.artist, "周杰倫");
+    assert_eq!(facts.album, "魔杰座");
+    assert_eq!(facts.sort_title, "Rice Field");
+    assert_eq!(facts.sort_album_name, "Capricorn");
+    assert_eq!(facts.sort_artist_name, "Chou, Jay");
+    assert_eq!(facts.sort_album_artist_name, "Chou, Jay");
 }

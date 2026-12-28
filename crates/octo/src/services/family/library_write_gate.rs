@@ -15,15 +15,25 @@ use std::sync::Arc;
 
 use octo_core::family::abilities::{AddToLibrary, MusicGoesTo};
 use octo_core::family::policy::storage_full;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_core::settings::SettingsStore;
 
 use super::caller::FamilyCaller;
 use super::family_store::FamilyStore;
 use super::personal_library::PersonalLibrary;
 use crate::services::common::AcquisitionTarget;
+use crate::services::outside_music::outside_saves;
+
+/// What a member reads when their account only saves songs, in English, for callers outside
+/// the family routes.
+pub const SAVE_ONLY_MESSAGE: &str = "Adding songs to your library is off for this account.";
 
 /// What a member reads when their account only saves songs.
-pub const SAVE_ONLY_MESSAGE: &str = "Adding songs to your library is off for this account.";
+pub fn save_only() -> Words {
+    Words::new(key!("family.request.save_only"))
+}
 
 /// What happens to one library write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +45,9 @@ pub enum WriteDecision {
     Member(String),
     /// Becomes a request. `full` is the message when the member's library is full (a `Direct`
     /// member past their storage limit).
-    Request { user: String, full: Option<String> },
+    Request { user: String, full: Option<Words> },
     /// Not allowed for this member, with the words they read.
-    Refuse { user: String, message: String },
+    Refuse { user: String, message: Words },
 }
 
 impl WriteDecision {
@@ -59,6 +69,52 @@ pub enum HeartOutcome {
     /// Save it as a link (it plays from the source). With `request`, a request for a copy is
     /// made too: a `Direct` member whose library is full, with the message saying so.
     Save { user: String, request: Option<String> },
+    /// Save it as a link for whoever is signed in: this server does not save songs found
+    /// online, so nothing is downloaded for anyone outside the family.
+    SaveLink,
+}
+
+impl HeartOutcome {
+    /// Whether the heart saves a link rather than downloading, so it needs no download source.
+    pub fn saves_link(&self) -> bool {
+        match self {
+            HeartOutcome::Download(_) => false,
+            HeartOutcome::Save { .. } | HeartOutcome::SaveLink => true,
+        }
+    }
+}
+
+/// The size a song is taken to have when a member's own space holds none to measure.
+pub const TYPICAL_SONG_BYTES: u64 = 10_000_000;
+
+/// Where someone's kept copies go: their own space (what it holds, its limit, 0 for none, and
+/// the average size of a song in it), or the shared library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepSpace {
+    pub own: bool,
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
+    pub song_bytes: u64,
+}
+
+impl KeepSpace {
+    /// The shared library: no space of their own to fill.
+    pub fn shared() -> Self {
+        KeepSpace {
+            own: false,
+            used_bytes: 0,
+            limit_bytes: 0,
+            song_bytes: TYPICAL_SONG_BYTES,
+        }
+    }
+
+    /// About how many more songs fit in their own space; None when there is no limit.
+    pub fn room_for(&self) -> Option<usize> {
+        (self.own && self.limit_bytes > 0).then(|| {
+            usize::try_from(self.limit_bytes.saturating_sub(self.used_bytes) / self.song_bytes.max(1))
+                .unwrap_or(usize::MAX)
+        })
+    }
 }
 
 /// The gate. See the module comment.
@@ -124,7 +180,7 @@ impl LibraryWriteGate {
             },
             AddToLibrary::SaveOnly => WriteDecision::Refuse {
                 user: member.username,
-                message: SAVE_ONLY_MESSAGE.to_string(),
+                message: save_only(),
             },
         }
     }
@@ -161,6 +217,39 @@ impl LibraryWriteGate {
         self.family.owner()
     }
 
+    /// Whether `user` is a member who hears only clean songs: a kid account, unless the owner
+    /// turned that off for them.
+    pub fn clean_only(&self, user: &str) -> bool {
+        self.settings.current().family.enabled
+            && self
+                .family
+                .member(user.trim())
+                .is_some_and(|member| member.abilities().clean_only)
+    }
+
+    /// Where `user`'s kept copies land and how much room their own space has.
+    pub fn keep_space(&self, user: &str) -> KeepSpace {
+        if !self.settings.current().family.enabled {
+            return KeepSpace::shared();
+        }
+        let Some(member) = self.family.member(user.trim()) else {
+            return KeepSpace::shared();
+        };
+        let abilities = member.abilities();
+        if abilities.music_goes_to != MusicGoesTo::Own {
+            return KeepSpace::shared();
+        }
+        KeepSpace {
+            own: true,
+            used_bytes: self.personal.storage_used(&member.username),
+            limit_bytes: abilities.storage_limit_bytes().unwrap_or(0),
+            song_bytes: self
+                .personal
+                .average_song_bytes(&member.username)
+                .unwrap_or(TYPICAL_SONG_BYTES),
+        }
+    }
+
     /// [`Self::decide`] for the person behind a request: only a member the family gate signed
     /// in is ever stopped.
     pub fn decide_for(&self, caller: Option<&FamilyCaller>) -> WriteDecision {
@@ -172,10 +261,25 @@ impl LibraryWriteGate {
 
     /// What a heart on an outside song or album does for this caller.
     pub fn heart(&self, caller: Option<&FamilyCaller>) -> HeartOutcome {
+        if outside_saves(&self.settings.current()).is_err() {
+            return match caller.filter(|c| c.managed) {
+                Some(caller) => HeartOutcome::Save {
+                    user: self
+                        .family
+                        .member(caller.user.trim())
+                        .map_or_else(|| caller.user.clone(), |member| member.username),
+                    request: None,
+                },
+                None => HeartOutcome::SaveLink,
+            };
+        }
         match self.decide_for(caller) {
             WriteDecision::Shared => HeartOutcome::Download(AcquisitionTarget::Shared),
             WriteDecision::Member(user) => HeartOutcome::Download(AcquisitionTarget::Member(user)),
-            WriteDecision::Request { user, full } => HeartOutcome::Save { user, request: full },
+            WriteDecision::Request { user, full } => HeartOutcome::Save {
+                user,
+                request: full.map(|words| words.render(Lang::En)),
+            },
             WriteDecision::Refuse { user, .. } => HeartOutcome::Save { user, request: None },
         }
     }
@@ -183,6 +287,7 @@ impl LibraryWriteGate {
     /// Where a play that keeps a copy (download on play, the lossless wait) goes for `user`;
     /// None skips it (anyone who would have to ask first, or whose library is full).
     pub fn play_target(&self, user: Option<&str>) -> Option<AcquisitionTarget> {
+        outside_saves(&self.settings.current()).ok()?;
         self.decide(user).target()
     }
 }
@@ -225,7 +330,7 @@ mod tests {
             gate.decide(Some("pat")),
             WriteDecision::Refuse {
                 user: "pat".into(),
-                message: SAVE_ONLY_MESSAGE.into()
+                message: super::save_only()
             }
         );
         assert_eq!(gate.decide(Some("winters")), WriteDecision::Shared);
@@ -260,7 +365,10 @@ mod tests {
         match gate.decide(Some("alex")) {
             WriteDecision::Request { user, full } => {
                 assert_eq!(user, "alex");
-                assert_eq!(full.as_deref(), Some("Your library is full (1.2 of 1 GB)"));
+                assert_eq!(
+                    full.map(|words| words.render(Lang::En)).as_deref(),
+                    Some("Your library is full (1.2 of 1 GB)")
+                );
             }
             other => panic!("expected a request, got {other:?}"),
         }
@@ -336,7 +444,7 @@ mod tests {
             gate.decide(Some("pat")),
             WriteDecision::Refuse {
                 user: "pat".into(),
-                message: SAVE_ONLY_MESSAGE.into()
+                message: super::save_only()
             }
         );
         // Everyone else's approved songs land in their own library, as always.
@@ -377,5 +485,49 @@ mod tests {
         );
         assert!(!gate.is_member(Some("alex")));
         assert!(gate_on.is_member(Some("alex")));
+    }
+
+    #[test]
+    fn while_saves_are_off_hearts_save_links_and_plays_keep_no_copy() {
+        use crate::services::outside_music::set_outside_music;
+        use octo_core::family::abilities::Abilities;
+        use octo_core::settings::OutsideMusic;
+
+        let world = World::new(None);
+        let gate = gate(&world);
+        let alex = FamilyCaller::member("Alex", Preset::Member, Abilities::preset(Preset::Member));
+        set_outside_music(&world.settings, OutsideMusic::StreamOnly);
+
+        assert_eq!(gate.heart(None), HeartOutcome::SaveLink);
+        assert_eq!(
+            gate.heart(Some(&FamilyCaller::unmanaged("winters", true))),
+            HeartOutcome::SaveLink
+        );
+        assert_eq!(
+            gate.heart(Some(&alex)),
+            HeartOutcome::Save {
+                user: "alex".into(),
+                request: None
+            }
+        );
+        assert_eq!(gate.play_target(Some("alex")), None);
+        assert_eq!(gate.play_target(None), None);
+        assert_eq!(
+            gate.decide(Some("alex")),
+            WriteDecision::Member("alex".into()),
+            "the decision itself is the mode's business nowhere else"
+        );
+        assert!(HeartOutcome::SaveLink.saves_link());
+        assert!(!HeartOutcome::Download(AcquisitionTarget::Shared).saves_link());
+
+        set_outside_music(&world.settings, OutsideMusic::StreamAndSave);
+        assert_eq!(
+            gate.heart(None),
+            HeartOutcome::Download(AcquisitionTarget::Shared)
+        );
+        assert_eq!(
+            gate.play_target(Some("alex")),
+            Some(AcquisitionTarget::Member("alex".into()))
+        );
     }
 }

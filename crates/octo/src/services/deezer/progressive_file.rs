@@ -6,6 +6,12 @@
 //! file; a failed one gives them the bytes that did arrive and then the failure. The file can be
 //! moved to its final name while readers are on it: they keep the handle they opened.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "readers wait only for a writer that takes no library lock or pass: it reads the network and writes this one cache file"
+)]
+
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

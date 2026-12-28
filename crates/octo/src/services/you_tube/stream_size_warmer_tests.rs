@@ -1,3 +1,9 @@
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
@@ -51,6 +57,7 @@ struct FakeShim {
     run: Mutex<(String, u64)>,
     done_wake: Notify,
     answered: Notify,
+    rate_limited_secs: AtomicU64,
 }
 
 impl FakeShim {
@@ -158,6 +165,11 @@ impl StreamFactsSource for FakeShim {
             }
             self.done_wake.notified().await;
         }
+    }
+
+    fn rate_limited_for(&self) -> Option<u64> {
+        let secs = self.rate_limited_secs.load(Ordering::SeqCst);
+        (secs > 0).then_some(secs)
     }
 }
 
@@ -1090,6 +1102,185 @@ async fn the_worker_learns_what_was_queued_and_stops_on_shutdown() {
     warmer.want(&id, true);
     let token = CancellationToken::new();
     let worker = tokio::spawn(Arc::clone(&warmer).run(token.clone()));
+    until(|| registry.stream_facts(&id).is_some()).await;
+    token.cancel();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("in time")
+        .expect("joins")
+        .expect("ends cleanly");
+}
+
+struct PanickingOrHeldShim {
+    panic_pick: AtomicBool,
+    facts_gate: Arc<Notify>,
+    facts_started: Arc<Notify>,
+    facts_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl StreamFactsSource for PanickingOrHeldShim {
+    async fn facts(&self, _video_id: &str) -> Lookup<StreamFacts> {
+        self.facts_calls.fetch_add(1, Ordering::SeqCst);
+        self.facts_started.notify_one();
+        self.facts_gate.notified().await;
+        Lookup::Found(StreamFacts {
+            seconds: Some(210),
+            ..Default::default()
+        })
+    }
+
+    async fn pick(&self, _id: &str, _routing: &SharedRouting, _lane: Lane) -> VideoPick {
+        if self.panic_pick.load(Ordering::SeqCst) {
+            panic!("simulated settle panic");
+        }
+        VideoPick::None
+    }
+
+    fn features(&self) -> ShimFeatures {
+        FakeShim::listing(&["seconds"])
+    }
+
+    fn features_epoch(&self) -> u64 {
+        1
+    }
+
+    async fn next_answer(&self) {}
+
+    async fn loudness_set(
+        &self,
+        _caller: &str,
+        _class: LoudnessClass,
+        _videos: &[String],
+    ) -> Result<LoudnessSetAnswer, Failure> {
+        Ok(LoudnessSetAnswer::default())
+    }
+
+    async fn loudness_done(&self, _boot: Option<&str>, _after: u64) -> Result<LoudnessDone, Failure> {
+        Ok(LoudnessDone::default())
+    }
+}
+
+#[tokio::test]
+async fn panicking_settle_flight_clears_entry_and_wakes_waiters() {
+    let registry = Arc::new(ExternalIdRegistry::new(None::<std::path::PathBuf>));
+    let shim = Arc::new(PanickingOrHeldShim {
+        panic_pick: AtomicBool::new(true),
+        facts_gate: Arc::new(Notify::new()),
+        facts_started: Arc::new(Notify::new()),
+        facts_calls: AtomicUsize::new(0),
+    });
+    let warmer = StreamSizeWarmer::new(Arc::clone(&registry), shim)
+        .with_per_minute(Arc::new(|| 100))
+        .shared();
+    let id = registry.register(song("Artist", "Boom"));
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        warmer.settle_now(&id, Duration::from_secs(2)),
+    )
+    .await
+    .expect("waiter woke after panic");
+
+    until(|| !warmer.pick_running(&id) && warmer.settles.lock().is_empty()).await;
+}
+
+#[tokio::test]
+async fn concurrent_facts_flight_joins_existing_flight_even_when_gate_is_full() {
+    let registry = Arc::new(ExternalIdRegistry::new(None::<std::path::PathBuf>));
+    let facts_gate = Arc::new(Notify::new());
+    let facts_started = Arc::new(Notify::new());
+    let shim = Arc::new(PanickingOrHeldShim {
+        panic_pick: AtomicBool::new(false),
+        facts_gate: Arc::clone(&facts_gate),
+        facts_started: Arc::clone(&facts_started),
+        facts_calls: AtomicUsize::new(0),
+    });
+    let warmer = StreamSizeWarmer::new(
+        Arc::clone(&registry),
+        Arc::clone(&shim) as Arc<dyn StreamFactsSource>,
+    )
+    .with_per_minute(Arc::new(|| 100))
+    .shared();
+    let id = registry.register(song("Artist", "SharedFacts"));
+    registry.set_you_tube_id(&id, "vid-shared");
+
+    // Take all other permits on `gate` except 1 so the first facts_flight saturates `gate`.
+    let held_permits: Vec<_> = (0..(CONCURRENT - 1))
+        .map(|_| Arc::clone(&warmer.gate).try_acquire_owned().expect("permit"))
+        .collect();
+
+    let w1 = Arc::clone(&warmer);
+    let id1 = id.clone();
+    let t1 = tokio::spawn(async move { w1.settle_now(&id1, Duration::from_secs(5)).await });
+    facts_started.notified().await;
+    assert_eq!(warmer.gate.available_permits(), 0);
+
+    // Second caller arrives while gate is completely full: must join the running flight.
+    let w2 = Arc::clone(&warmer);
+    let id2 = id.clone();
+    let t2 = tokio::spawn(async move { w2.settle_now(&id2, Duration::from_secs(5)).await });
+    until(|| warmer.joins.load(Ordering::SeqCst) == 1).await;
+
+    facts_gate.notify_one();
+    t1.await.expect("t1");
+    t2.await.expect("t2");
+    drop(held_permits);
+    assert_eq!(shim.facts_calls.load(Ordering::SeqCst), 1);
+    assert!(warmer.settles.lock().is_empty());
+}
+
+#[test]
+fn paced_rate_window_spreads_starts_across_the_minute_instead_of_bursting() {
+    let t0 = Instant::now();
+    let mut window = RateWindow::new(5);
+    assert_eq!(window.wait_before_next_paced(t0), None);
+    // Immediate second start must wait 12s (60 / 5), not burst right away.
+    assert_eq!(
+        window.wait_before_next_paced(t0 + Duration::from_secs(1)),
+        Some(Duration::from_secs(11))
+    );
+    assert_eq!(window.wait_before_next_paced(t0 + Duration::from_secs(12)), None);
+    // Urgent try_start still respects only the per-minute window, not the background spacing.
+    assert!(window.try_start(t0 + Duration::from_secs(12)));
+}
+
+#[tokio::test]
+async fn worker_pauses_while_rate_limited_without_leaking_scout_and_settle_defers() {
+    let shim = FakeShim::default();
+    *shim.features.lock() = FakeShim::listing(&["seconds"]);
+    shim.facts
+        .lock()
+        .insert("vid-rl".into(), Lookup::Found(sized(99)));
+    shim.rate_limited_secs.store(1, Ordering::SeqCst);
+    let (registry, shim, warmer) = over(shim, 600);
+    let id = registry.register(song("Artist", "RateLimited"));
+    registry.set_you_tube_id(&id, "vid-rl");
+
+    // settle_now queues as a want and makes zero shim calls while rate-limited.
+    warmer.settle_now(&id, Duration::from_secs(5)).await;
+    assert!(shim.asked.lock().is_empty());
+    assert!(warmer.queues.lock().queued.contains_key(&id));
+
+    // Open the breaker so we also prove pausing while rate-limited does not leak the scout lock.
+    {
+        let mut breaker = warmer.breaker.lock();
+        for _ in 0..BREAKER_MISSES {
+            breaker.record(Outcome::Transient);
+        }
+        assert!(breaker.is_open());
+    }
+
+    let token = CancellationToken::new();
+    let worker = tokio::spawn(Arc::clone(&warmer).run(token.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        shim.asked.lock().is_empty(),
+        "must not query shim while rate-limited"
+    );
+
+    // Clear the cooldown; the worker must resume and complete the queued item.
+    shim.rate_limited_secs.store(0, Ordering::SeqCst);
     until(|| registry.stream_facts(&id).is_some()).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(5), worker)

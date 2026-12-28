@@ -6,7 +6,7 @@
 //! [`HeartQuestions`] asks a heart's questions of MusicBrainz and Deezer and keeps their answers
 //! as the compact rows `octo_core::fingerprint::heart_release` picks a release from.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +29,12 @@ use octo_core::soulseek::SoulseekRouting;
 use octo_core::tagging::{ReleaseDetails, ReleaseLookup};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::{Notify, watch};
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
+use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
@@ -39,11 +44,33 @@ use crate::services::framework::{HttpAnswer, MemoryCache};
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, DeezerMetadataService};
 
 /// What MusicBrainz knows about an artist id for resolving their catalog page: a direct Deezer
-/// artist id from `url-rels` when linked, plus their release-group titles.
+/// artist id from `url-rels` when linked, plus their release-group titles. The Apple artist id is
+/// given only when MusicBrainz links one: an artist with pages under several names has several.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtistCatalogLinks {
     pub deezer_artist_id: Option<String>,
+    pub apple_artist_id: Option<u64>,
+    /// Whether the Deezer artist is the only one linked, so it is the Apple artist's own.
+    pub one_deezer_artist: bool,
     pub release_titles: Vec<String>,
+}
+
+/// Extracts an Apple artist id from a MusicBrainz URL relation resource, such as
+/// `https://music.apple.com/us/artist/fame-on-fire/932599553` or
+/// `https://itunes.apple.com/us/artist/id932599553`.
+pub fn apple_artist_id_from_url(raw: &str) -> Option<u64> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(
+        parsed.host_str()?.to_ascii_lowercase().as_str(),
+        "music.apple.com" | "itunes.apple.com"
+    ) {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if !segments.contains(&"artist") {
+        return None;
+    }
+    segments.last()?.trim_start_matches("id").parse().ok()
 }
 
 /// Extracts a Deezer numeric artist id from a MusicBrainz URL relation resource, such as
@@ -67,15 +94,22 @@ pub fn deezer_artist_id_from_url(raw: &str) -> Option<String> {
 /// Parses an artist lookup (`inc=url-rels+release-groups`) into a direct Deezer artist id and
 /// release-group titles for namesake disambiguation.
 pub fn parse_artist_catalog_links(doc: &Value) -> ArtistCatalogLinks {
-    let deezer_artist_id = doc.get("relations").and_then(Value::as_array).and_then(|rels| {
-        rels.iter().find_map(|rel| {
-            if rel.get("ended").and_then(Value::as_bool) == Some(true) {
-                return None;
-            }
-            let resource = rel.get("url")?.get("resource")?.as_str()?;
-            deezer_artist_id_from_url(resource)
-        })
-    });
+    let links: Vec<&str> = doc
+        .get("relations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|rel| rel.get("ended").and_then(Value::as_bool) != Some(true))
+        .filter_map(|rel| rel.get("url")?.get("resource")?.as_str())
+        .collect();
+    let deezer_artists: Vec<String> = links
+        .iter()
+        .filter_map(|link| deezer_artist_id_from_url(link))
+        .collect();
+    let apple_artists: HashSet<u64> = links
+        .iter()
+        .filter_map(|link| apple_artist_id_from_url(link))
+        .collect();
     let release_titles = doc
         .get("release-groups")
         .and_then(Value::as_array)
@@ -90,7 +124,12 @@ pub fn parse_artist_catalog_links(doc: &Value) -> ArtistCatalogLinks {
         })
         .unwrap_or_default();
     ArtistCatalogLinks {
-        deezer_artist_id,
+        one_deezer_artist: deezer_artists.iter().collect::<HashSet<_>>().len() == 1,
+        deezer_artist_id: deezer_artists.into_iter().next(),
+        apple_artist_id: match apple_artists.len() {
+            1 => apple_artists.into_iter().next(),
+            _ => None,
+        },
         release_titles,
     }
 }
@@ -266,6 +305,10 @@ pub struct MusicBrainzClient {
     /// The questions held until MusicBrainz answers them, oldest first.
     held: Mutex<HeldQuestions>,
     /// A question held again while the re-asker waits: it tries again at once.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     nudge: Notify,
     /// What held questions came to, each kept for the next ask of that question, with when.
     settled: Mutex<VecDeque<(String, Asked, Instant)>>,
@@ -335,8 +378,14 @@ impl MusicBrainzClient {
             heart_line: tokio::sync::Mutex::new(()),
             hearts_waiting: AtomicUsize::new(0),
             not_before: Mutex::new(None),
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             answers: watch::Sender::new(0),
             held: Mutex::new(HeldQuestions::default()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             nudge: Notify::new(),
             settled: Mutex::new(VecDeque::new()),
             code_flights: Mutex::new(HashMap::new()),
@@ -524,6 +573,36 @@ impl MusicBrainzClient {
         Ok(pure::isrcs_of_recordings(&doc, artist, title, seconds))
     }
 
+    /// Releases by album title and artist, for a Fix match an admin asked for: up to 10, in
+    /// MusicBrainz's order. Kept as long as a recording search.
+    pub async fn search_releases(
+        &self,
+        artist: &str,
+        album: &str,
+    ) -> Result<Option<Value>, MusicBrainzError> {
+        if dotnet::is_blank(album) {
+            return Ok(None);
+        }
+        let key = format!("release-search|{}", SongIdentity::match_key(artist, album));
+        if let Some(Cached::Json(cached)) = self.cache.get(&key) {
+            return Ok(Some(cached));
+        }
+        let mut query = format!("release:\"{}\"", lucene_phrase(album));
+        if !dotnet::is_blank(artist) {
+            query.push_str(&format!(" AND artist:\"{}\"", lucene_phrase(artist)));
+        }
+        let url = format!(
+            "release/?query={}&limit=10&fmt=json",
+            dotnet::escape_data_string(&query)
+        );
+        let Some(doc) = self.get(&url, "release search").await? else {
+            return Ok(None);
+        };
+        self.cache
+            .set(key, Cached::Json(doc.clone()), 1, Self::SEARCH_TTL);
+        Ok(Some(doc))
+    }
+
     /// Every recording of one song by one artist, whatever its version or length: the version
     /// check reads which of them a file's length is. On the background lane; answers are kept
     /// as long as a search's.
@@ -637,6 +716,12 @@ impl MusicBrainzClient {
     /// a 404 or a refused question; busy when MusicBrainz did not answer after the heart lane's
     /// retries. Answers are kept as a heart's rows are.
     pub async fn current_recording(&self, recording_id: &str) -> MusicBrainzFact<String> {
+        self.current_recording_on(recording_id, Lane::Heart).await
+    }
+
+    /// [`Self::current_recording`] on `lane`, so bulk origins ask on the background lane without
+    /// starving interactive hearts.
+    pub async fn current_recording_on(&self, recording_id: &str, lane: Lane) -> MusicBrainzFact<String> {
         let id = recording_id.trim().to_lowercase();
         if !pure::is_mbid(&id) {
             return MusicBrainzFact::NotKnown;
@@ -647,7 +732,7 @@ impl MusicBrainzClient {
             return MusicBrainzFact::Known(current);
         }
         let question = recording_question(&id).unwrap_or_default();
-        match self.ask_on(&question, "recording lookup", Lane::Heart).await {
+        match self.ask_on(&question, "recording lookup", lane).await {
             Ok(Asked::Answer(doc)) => {
                 let current = doc
                     .get("id")
@@ -872,6 +957,32 @@ impl MusicBrainzClient {
         Some(parse_artist_catalog_links(&doc))
     }
 
+    /// MusicBrainz's whole answer for an artist id with its links and release groups
+    /// (`inc=url-rels+release-groups`), asked on `lane` and kept a day beside the answer
+    /// [`Self::artist_catalog_links`] keeps. Not known for an id that is not a MusicBrainz id or
+    /// one MusicBrainz has no artist under; busy when it could not be asked.
+    pub async fn artist_links_document(&self, mbid: &str, lane: Lane) -> MusicBrainzFact<Value> {
+        let id = dotnet::to_lower_invariant(mbid.trim());
+        if !pure::is_mbid(&id) {
+            return MusicBrainzFact::NotKnown;
+        }
+        let key = format!("artist-catalog-links|{id}");
+        if let Some(Cached::Json(doc)) = self.cache.get(&key) {
+            return MusicBrainzFact::Known(doc);
+        }
+        let relative = format!("artist/{id}?inc=url-rels+release-groups&fmt=json");
+        match self.ask_on(&relative, "artist links", lane).await {
+            Ok(Asked::Answer(doc)) => {
+                self.cache
+                    .set(key, Cached::Json(doc.clone()), 1, Self::ARTIST_TTL);
+                MusicBrainzFact::Known(doc)
+            }
+            Ok(Asked::NotKnown | Asked::Refused) => MusicBrainzFact::NotKnown,
+            Ok(Asked::GaveUp) => MusicBrainzFact::GaveUp,
+            Ok(Asked::Busy { .. }) | Err(_) => MusicBrainzFact::Busy,
+        }
+    }
+
     /// Where the artist of this name is from, by a name search that takes only the same name
     /// (`pure::searched_artist_country`): a two-letter country, empty when no result is that
     /// artist or it names no country, None when MusicBrainz could not be asked. On the
@@ -993,6 +1104,17 @@ impl MusicBrainzClient {
         match kept {
             Some(HeartRow::Asked(found)) => Some(found),
             _ => None,
+        }
+    }
+
+    /// MusicBrainz's answer to a question about names (`octo_core::common::own_names`), asked on
+    /// `lane` and not kept here: whoever asks keeps the few names it reads.
+    pub async fn names_document(&self, question: &str, lane: Lane) -> MusicBrainzFact<Value> {
+        match self.ask_on(question, "names lookup", lane).await {
+            Ok(Asked::Answer(doc)) => MusicBrainzFact::Known(doc),
+            Ok(Asked::NotKnown | Asked::Refused) => MusicBrainzFact::NotKnown,
+            Ok(Asked::GaveUp) => MusicBrainzFact::GaveUp,
+            Ok(Asked::Busy { .. }) | Err(_) => MusicBrainzFact::Busy,
         }
     }
 
@@ -1627,6 +1749,7 @@ impl MusicBrainzClient {
     /// answers nothing: the re-asker waits for its next answer to any question, a question held
     /// again, or the end of a `Retry-After`.
     async fn re_ask_held(self: Arc<Self>) {
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
         let mut answers = self.answers.subscribe();
         loop {
             let first = {
@@ -1656,6 +1779,7 @@ impl MusicBrainzClient {
 
     /// One turn of the re-asker at its oldest held question: asked again, then ended, counted as a
     /// failure, or left waiting for MusicBrainz to answer anything.
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     async fn re_ask_once(&self, question: &str, seen: u64, answers: &mut watch::Receiver<u64>) {
         #[cfg(test)]
         self.panic_if_told(question);
@@ -1734,6 +1858,7 @@ impl MusicBrainzClient {
 
     /// Waits for MusicBrainz to answer any question, for a question held again, or for the end of
     /// MusicBrainz's `Retry-After`.
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     async fn wait_for_work(&self, answers: &mut watch::Receiver<u64>) {
         let left = self.retry_after_left();
         let retry_after_ends = async move {
@@ -1742,10 +1867,13 @@ impl MusicBrainzClient {
                 None => std::future::pending::<()>().await,
             }
         };
-        tokio::select! {
-            _ = answers.changed() => {}
-            () = self.nudge.notified() => {}
-            () = retry_after_ends => {}
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
+        {
+            tokio::select! {
+                _ = answers.changed() => {}
+                () = self.nudge.notified() => {}
+                () = retry_after_ends => {}
+            }
         }
     }
 
@@ -2715,6 +2843,14 @@ fn asked_key(name: &str) -> String {
 fn names_key(artist_id: &str) -> String {
     format!("artist-names|{}", dotnet::to_lower_invariant(artist_id.trim()))
 }
+
+/// Text for inside a quoted Lucene phrase: backslashes and quotes escaped.
+fn lucene_phrase(text: &str) -> String {
+    text.trim().replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[path = "music_brainz_wanted.rs"]
+pub mod wanted;
 
 #[cfg(test)]
 #[path = "music_brainz_client_tests.rs"]

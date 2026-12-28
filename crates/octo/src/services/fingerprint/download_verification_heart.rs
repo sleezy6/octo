@@ -43,6 +43,7 @@ use crate::services::fingerprint::imitation_play::{
 use crate::services::fingerprint::music_brainz_client::{
     HeartBusy, HeartQuestions, Lane, code_question, heart_song, recording_question,
 };
+use crate::services::gate::library_read::{open_tags, read_file_facts};
 use crate::services::prefetch::heard_samples::{FpcalcClass, Printer, TopUp, WholePrint, sample_id_of};
 use crate::services::soulseek::other_takes::Takes as TrackTakes;
 use crate::services::soulseek::{PickState, SharedRouting};
@@ -313,6 +314,35 @@ impl DownloadVerificationService {
         lane_wait: Option<&LaneWait>,
         ask: ClipAsk,
     ) -> (GateBuild, Imitated, Vec<GateClipRead>) {
+        self.build_heart_gate_for_with_fallback(
+            provider,
+            external_id,
+            holder,
+            origin,
+            prints,
+            known_r,
+            known_seconds,
+            lane_wait,
+            ask,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_heart_gate_for_with_fallback(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+        prints: &mut ClipPrints,
+        known_r: Option<HeardRecording>,
+        known_seconds: Option<u32>,
+        lane_wait: Option<&LaneWait>,
+        ask: ClipAsk,
+        allow_catalog_fallback: bool,
+    ) -> (GateBuild, Imitated, Vec<GateClipRead>) {
         let (built, imitated, reads) = self
             .build_gate_before_clip(
                 provider,
@@ -324,6 +354,7 @@ impl DownloadVerificationService {
                 known_seconds,
                 lane_wait,
                 ask,
+                allow_catalog_fallback,
             )
             .await;
         let built = self.keyless_clip_step(external_id, origin, built, prints).await;
@@ -344,6 +375,7 @@ impl DownloadVerificationService {
         known_seconds: Option<u32>,
         lane_wait: Option<&LaneWait>,
         ask: ClipAsk,
+        allow_catalog_fallback: bool,
     ) -> (GateBuild, Imitated, Vec<GateClipRead>) {
         let mut clip = GateClip::new(ask);
         let personal = matches!(
@@ -434,6 +466,7 @@ impl DownloadVerificationService {
                     min,
                     personal,
                     &mut clip,
+                    allow_catalog_fallback,
                 )
                 .await;
             return (built, imitated, clip.reads);
@@ -659,6 +692,7 @@ impl DownloadVerificationService {
                     min,
                     true,
                     clip,
+                    false,
                 )
                 .await;
             match built {
@@ -725,6 +759,7 @@ impl DownloadVerificationService {
                 min,
                 true,
                 clip,
+                false,
             )
             .await
         {
@@ -887,6 +922,7 @@ impl DownloadVerificationService {
         min: f64,
         personal: bool,
         clip: &mut GateClip,
+        allow_catalog_fallback: bool,
     ) -> GateBuild {
         // The reading below takes its parts, routing and song as its own.
         let parts = Arc::clone(parts);
@@ -950,12 +986,17 @@ impl DownloadVerificationService {
         };
         let catalog = match known {
             Ok(catalog) => catalog,
-            // A family request never holds: it goes on with the routing's names alone, marked as
-            // checked by names only.
-            Err(_) if origin == AcquisitionOrigin::Request => HeardRecording {
-                names_only: true,
-                ..named_r(&song)
-            },
+            // A family request never holds, and an import past its music-database wait limit falls
+            // back to the routing's names alone, marked as checked by names only.
+            Err(_)
+                if origin == AcquisitionOrigin::Request
+                    || (origin == AcquisitionOrigin::Import && allow_catalog_fallback) =>
+            {
+                HeardRecording {
+                    names_only: true,
+                    ..named_r(&song)
+                }
+            }
             Err(HeartBusy::MusicBrainz(question)) => {
                 return hold(
                     gate,
@@ -2227,7 +2268,7 @@ fn master_audio(gate: &HeartGate) -> Option<HeardRecord> {
 /// A file's own ISRC tags and `MUSICBRAINZ_TRACKID`, as read from it, the title and album its
 /// tags give, and its advisory tag.
 pub(crate) fn labels_of(path: &str) -> (FileLabels, FileNames, Option<i32>) {
-    let facts = tag_writer_extras::read_facts(path, true);
+    let facts = read_file_facts(path, true);
     let labels = FileLabels {
         isrcs: facts.isrcs,
         recording_id: facts.recording_id.filter(|id| !id.trim().is_empty()),
@@ -2251,7 +2292,7 @@ const RATING: tag_writer_extras::TagField = tag_writer_extras::TagField {
 /// A file's advisory tag: `ITUNESADVISORY` (ID3 and Vorbis), the M4A `rtng` atom, else
 /// `RATING`. None when it carries none, or cannot be read.
 pub(crate) fn advisory_of(path: &str) -> Option<i32> {
-    let file = octo_media::tags::TagFile::open(path).ok()?;
+    let file = open_tags(path).ok()?;
     tag_writer_extras::read_advisory(&file)
         .or_else(|| tag_writer_extras::read_text(&file, RATING).and_then(|text| text.trim().parse().ok()))
 }
@@ -2769,10 +2810,24 @@ impl HeartGates for DownloadVerificationService {
         lane_wait: LaneWait,
         ask: ClipAsk,
     ) -> HolderGate {
+        self.build_imitating_with_fallback(provider, external_id, holder, origin, lane_wait, ask, false)
+            .await
+    }
+
+    async fn build_imitating_with_fallback(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+        lane_wait: LaneWait,
+        ask: ClipAsk,
+        allow_catalog_fallback: bool,
+    ) -> HolderGate {
         let mut prints = self.prints_for(provider, external_id, holder);
         let (built, imitated, reads) = AcoustIdRateLimiter::with_class(
             LookupClass::for_origin(origin),
-            self.build_heart_gate_for(
+            self.build_heart_gate_for_with_fallback(
                 provider,
                 external_id,
                 holder,
@@ -2782,6 +2837,7 @@ impl HeartGates for DownloadVerificationService {
                 None,
                 Some(&lane_wait),
                 ask,
+                allow_catalog_fallback,
             ),
         )
         .await;
@@ -2963,7 +3019,8 @@ impl HeartGates for DownloadVerificationService {
                 self.file_questions.lock().remove(&song)
             })
             .flatten();
-        self.wake_for(&key, waiting, user, heard.as_ref(), question);
+        let class = LookupClass::for_origin(record.origin());
+        self.wake_for(&key, waiting, user, heard.as_ref(), question, class);
     }
 
     fn wake_for(
@@ -2973,6 +3030,7 @@ impl HeartGates for DownloadVerificationService {
         user: &str,
         heard: Option<&HeardRecord>,
         question: Option<String>,
+        class: LookupClass,
     ) {
         let Some(parts) = self.heart.get() else {
             return;
@@ -3002,9 +3060,31 @@ impl HeartGates for DownloadVerificationService {
                 parts.samples.wait_for_shim_video(&key, user, video.as_deref());
             }
             WaitingFor::AcoustId => {
+                struct PendingWakeGuard {
+                    pending: Arc<parking_lot::Mutex<std::collections::HashSet<(String, bool)>>>,
+                    entry: (String, bool),
+                }
+                impl Drop for PendingWakeGuard {
+                    fn drop(&mut self) {
+                        self.pending.lock().remove(&self.entry);
+                    }
+                }
                 let resume = self.resume.lock().clone();
-                if let Some(resume) = resume {
-                    self.client.hold_lookup(Box::new(move || resume(&key)));
+                let entry = (key.clone(), class == LookupClass::Bulk);
+                if let Some(resume) = resume
+                    && self.pending_acoust_id_wakes.lock().insert(entry.clone())
+                {
+                    let guard = PendingWakeGuard {
+                        pending: Arc::clone(&self.pending_acoust_id_wakes),
+                        entry,
+                    };
+                    self.client.hold_lookup_for(
+                        class,
+                        Box::new(move || {
+                            drop(guard);
+                            resume(&key);
+                        }),
+                    );
                 }
             }
             WaitingFor::MusicBrainz => {

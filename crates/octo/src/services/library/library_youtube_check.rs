@@ -27,9 +27,14 @@ use octo_core::json::datetime;
 use octo_core::models::domain::Song;
 use octo_core::settings::SettingsStore;
 use octo_media::audio::AudioFingerprinter;
+#[cfg(test)]
 use octo_media::tags::TagFile;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -46,6 +51,8 @@ use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
 use crate::services::fingerprint::preview_check::{
     self, FILE_SECONDS, Heard, PreviewFacts, PreviewFailure, PreviewRequest, PreviewSource,
 };
+use crate::services::gate::KeeperSlot;
+use crate::services::gate::library_read::{open_tags, while_child_reads};
 use crate::services::library::library_walk;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::state_file;
@@ -120,7 +127,7 @@ impl YoutubeChecker for AppYoutubeChecker {
         // can be believed; a file that does not say how long it is is looked up by its names.
         let owned = path.to_path_buf();
         let seconds = tokio::task::spawn_blocking(move || {
-            TagFile::open(&owned)
+            open_tags(&owned)
                 .ok()
                 .map(|file| file.duration_seconds())
                 .filter(|seconds| *seconds > 0)
@@ -134,6 +141,7 @@ impl YoutubeChecker for AppYoutubeChecker {
             title: &song.title,
             seconds,
             video_id: None,
+            trusted_video: false,
             marked: &marked,
             background: true,
         };
@@ -142,7 +150,7 @@ impl YoutubeChecker for AppYoutubeChecker {
             // Both lookups answered and neither had the song.
             Ok(None) => return Compared::NoCopy,
             // The shim said its lane is full: waited out.
-            Err(Failure::Busy) => return Compared::Busy,
+            Err(Failure::Busy | Failure::RateLimited { .. }) => return Compared::Busy,
             // A lookup could not answer: not an answer, so the song is tried again.
             Err(Failure::Unreachable | Failure::Other) => return Compared::Unavailable,
             Err(Failure::Gone | Failure::Refused) => return Compared::Unavailable,
@@ -179,9 +187,11 @@ pub async fn hear(
     mut preview: PreviewFacts,
     timeout_seconds: i32,
 ) -> Compared {
-    let Some(file) = fingerprinter
-        .raw_fingerprint(path, FILE_SECONDS, timeout_seconds)
-        .await
+    let Some(file) = while_child_reads(
+        path,
+        fingerprinter.raw_fingerprint(path, FILE_SECONDS, timeout_seconds),
+    )
+    .await
     else {
         return Compared::FileUnreadable;
     };
@@ -398,6 +408,7 @@ pub struct LibraryYoutubeCheck {
     /// With Family on, the check keeps to the shared library: a member's own songs are never
     /// asked about.
     scope: Option<ScopeResolver>,
+    kept: KeeperSlot,
     /// The library tag check's answers, read first: a song it heard AcoustID confirm, unchanged
     /// since, needs no lookup of its own.
     identities: Option<Arc<IdentitySweepStore>>,
@@ -414,6 +425,10 @@ pub struct LibraryYoutubeCheck {
     /// Lookups in a row AcoustID did not answer for the song at the cursor.
     lookup_misses: AtomicI32,
     /// Start and Carry on cut a rest short.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     wake: Notify,
     /// The song YouTube could not be asked about, and how many rests it has cost.
     stuck: Mutex<(String, i32)>,
@@ -462,6 +477,7 @@ impl LibraryYoutubeCheck {
             music_root,
             clock,
             scope: None,
+            kept: KeeperSlot::default(),
             identities: None,
             acoustid: None,
             files: Mutex::new(None),
@@ -469,10 +485,21 @@ impl LibraryYoutubeCheck {
             unavailable_in_a_row: AtomicI32::new(0),
             unreadable_tries: Mutex::new((String::new(), 0)),
             lookup_misses: AtomicI32::new(0),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             wake: Notify::new(),
             stuck: Mutex::new((String::new(), 0)),
             hold: Mutex::new(("Idle".to_string(), None)),
         }
+    }
+
+    /// Songs something else keeps are passed over: Octo has no say in them.
+    pub fn with_keeper(mut self, kept: KeeperSlot) -> Self {
+        self.kept = kept;
+        self
     }
 
     pub fn with_library_scope(mut self, scope: ScopeResolver) -> Self {
@@ -555,12 +582,18 @@ impl LibraryYoutubeCheck {
     /// The worker loop until the host stops, then a last flush.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         // Never alongside startup, which already works the disk and Navidrome.
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(120)) => {}
-            () = self.wake.notified() => {}
-            () = stopping.cancelled() => {
-                self.store.flush();
-                return Ok(());
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's own wake, awaited at its top holding nothing"
+        )]
+        {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(120)) => {}
+                () = self.wake.notified() => {}
+                () = stopping.cancelled() => {
+                    self.store.flush();
+                    return Ok(());
+                }
             }
         }
         loop {
@@ -572,12 +605,18 @@ impl LibraryYoutubeCheck {
                     Self::IDLE_CHECK
                 }
             };
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = self.wake.notified() => {}
-                () = stopping.cancelled() => {
-                    self.store.flush();
-                    return Ok(());
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
+            {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = self.wake.notified() => {}
+                    () = stopping.cancelled() => {
+                        self.store.flush();
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -606,7 +645,7 @@ impl LibraryYoutubeCheck {
         if self.store.read(|s| s.paused) {
             return self.hold("Paused", Some("Paused from the dashboard."), Self::IDLE_CHECK);
         }
-        let admin = current.subsonic.admin_username.clone();
+        let admin = self.settings.marks_admin();
         let Some(keeper) = policy.roster().and_then(|roster| roster.keeper(admin.as_deref())) else {
             return self.hold(
                 "Paused",
@@ -670,7 +709,9 @@ impl LibraryYoutubeCheck {
         let view = self.shared_view();
         let settled = self.notices.settled_paths();
         let looked = root.clone();
-        let next = tokio::task::spawn_blocking(move || next_target(&files, &looked, &cursor, view, &settled));
+        let kept = self.kept.clone();
+        let next =
+            tokio::task::spawn_blocking(move || next_target(&files, &looked, &cursor, view, &settled, &kept));
         let Ok(next) = next.await else {
             return Self::IDLE_CHECK;
         };
@@ -947,7 +988,7 @@ impl LibraryYoutubeCheck {
             open: self.notices.open_count(NoticeOrigin::LibrarySweep),
             keeper: LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, actions)
                 .roster()
-                .and_then(|roster| roster.keeper(current.subsonic.admin_username.as_deref())),
+                .and_then(|roster| roster.keeper(self.settings.marks_admin().as_deref())),
             per_hour: actions.effective_youtube_check_per_hour(),
             started_utc: s.started_utc,
             finished_utc: s.finished_utc,
@@ -956,19 +997,23 @@ impl LibraryYoutubeCheck {
 }
 
 /// The next file after `cursor` to check. A file that is gone, outside the shared library or
-/// already settled in Review is passed over. Reads the disk, so it runs off the runtime's threads.
+/// already settled in Review is passed over, and so is one something else keeps. Reads the disk, so it runs off the runtime's threads.
 fn next_target(
     files: &[String],
     root: &str,
     cursor: &str,
     view: Option<ScopeView>,
     settled: &HashSet<String>,
+    kept: &KeeperSlot,
 ) -> Option<String> {
     files[first_after(files, cursor)..].iter().find_map(|relative| {
         let full = full_path(root, relative);
         let there = std::fs::metadata(&full).is_ok_and(|m| m.is_file());
-        (there && LibraryYoutubeCheck::in_shared(view.as_ref(), &full) && !settled.contains(&full))
-            .then(|| relative.clone())
+        (there
+            && LibraryYoutubeCheck::in_shared(view.as_ref(), &full)
+            && !settled.contains(&full)
+            && kept.keeps(Path::new(&full)).is_none())
+        .then(|| relative.clone())
     })
 }
 

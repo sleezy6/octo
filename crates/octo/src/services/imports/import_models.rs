@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use octo_core::json::datetime;
 use serde::{Deserialize, Serialize};
 
+use super::import_facts::{DetailFacts, NoteFacts, PartialFacts, null_when_none};
 use crate::services::state_file::null_as_default;
 
 /// Where a list came from. The words are a contract with the dashboard and the Octo apps.
@@ -66,6 +67,29 @@ pub struct ImportTrack {
     pub isrc: Option<String>,
     /// The library's song for it, from the last match, or None.
     pub library_id: Option<String>,
+    /// The exact YouTube video id from a YouTube / YouTube Music playlist link, used as the
+    /// song's pinned and trusted preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
+    /// True when `seconds` is only the YouTube upload's listed video duration (not a Topic or
+    /// YouTube Music catalog track length), so it is kept as stream facts instead of catalog
+    /// duration.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub video_length_only: bool,
+    /// When the person added it to the list, where the file said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_utc: Option<String>,
+}
+
+impl ImportTrack {
+    /// The song's catalog track length in seconds, or `None` when the stored duration is only a
+    /// YouTube video upload's length (which may include intros or skits).
+    pub fn catalog_seconds(&self) -> Option<i32> {
+        (!self.video_length_only)
+            .then_some(self.seconds)
+            .flatten()
+            .filter(|s| *s > 0)
+    }
 }
 
 /// One list of songs someone imported: their liked songs, a playlist, a link or a file.
@@ -93,8 +117,10 @@ pub struct ImportList {
     pub total: i32,
     #[serde(deserialize_with = "null_as_default")]
     pub tracks: Vec<ImportTrack>,
-    /// Why only part of it could be read, in words, or None when it is whole.
-    pub partial: Option<String>,
+    /// Why only part of it could be read, or None when it is whole: `Partial` in English for
+    /// older Octos, with `PartialKind` and `PartialArgs` beside it.
+    #[serde(flatten, default, serialize_with = "null_when_none")]
+    pub partial: Option<PartialFacts>,
     #[serde(with = "datetime::utc")]
     pub read_utc: DateTime<Utc>,
     #[serde(with = "datetime::utc_option")]
@@ -106,8 +132,10 @@ pub struct ImportList {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stream_without_downloading: bool,
     pub playlist_id: Option<String>,
-    /// Whose the playlist is in Navidrome, when Octo could not give it to the owner.
-    pub playlist_note: Option<String>,
+    /// Whose the playlist is in Navidrome, when Octo could not give it to the owner:
+    /// `PlaylistNote` in English for older Octos, with `NoteKind` and `NoteArgs` beside it.
+    #[serde(flatten, default, serialize_with = "null_when_none")]
+    pub playlist_note: Option<NoteFacts>,
     /// Its missing songs go to the trickle, and so does every song added to it later.
     pub get_missing: bool,
     /// No longer on the account. Kept while it is a playlist or fetching, so nothing is lost.
@@ -116,6 +144,13 @@ pub struct ImportList {
     /// other. Written only once it is true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub family_approved: bool,
+    /// Re-read the source link on the schedule even when keeping a snapshot without downloading
+    /// missing songs or writing a Navidrome playlist.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_refresh: bool,
+    /// The person's own Liked Songs: its songs become their favorites once the library has them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub likes: bool,
 }
 
 impl Default for ImportList {
@@ -141,6 +176,8 @@ impl Default for ImportList {
             get_missing: false,
             gone: false,
             family_approved: false,
+            auto_refresh: false,
+            likes: false,
         }
     }
 }
@@ -162,8 +199,10 @@ pub struct TrickleJob {
     pub isrc: Option<String>,
     #[serde(deserialize_with = "null_as_default")]
     pub state: String,
-    /// What happened, in words, or what it is waiting for.
-    pub detail: Option<String>,
+    /// What happened, or what it is waiting for: `Detail` in English for older Octos, with
+    /// `DetailKind` and `DetailArgs` beside it.
+    #[serde(flatten, default, serialize_with = "null_when_none")]
+    pub detail: Option<DetailFacts>,
     /// provider:externalId of its download, while and after it runs.
     pub acquisition_key: Option<String>,
     pub library_id: Option<String>,
@@ -174,6 +213,23 @@ pub struct TrickleJob {
     pub updated_utc: DateTime<Utc>,
     #[serde(with = "datetime::utc_option")]
     pub started_utc: Option<DateTime<Utc>>,
+    /// The exact YouTube video id from a YouTube / YouTube Music playlist link, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
+    /// True when `seconds` is only the YouTube upload's listed video duration.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub video_length_only: bool,
+    /// How many times MusicBrainz or Deezer could not answer before this song could start.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub music_db_waits: u32,
+    /// Its person was removed while it was fetched: when it ends it leaves the queue with no
+    /// row, and what it wrote is let go of.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub abandoned: bool,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for TrickleJob {
@@ -194,6 +250,10 @@ impl Default for TrickleJob {
             queued_utc: datetime::min_value(),
             updated_utc: datetime::min_value(),
             started_utc: None,
+            video_id: None,
+            video_length_only: false,
+            music_db_waits: 0,
+            abandoned: false,
         }
     }
 }
@@ -209,6 +269,9 @@ impl TrickleJob {
             seconds: self.seconds,
             isrc: self.isrc.clone(),
             library_id: None,
+            video_id: self.video_id.clone(),
+            video_length_only: self.video_length_only,
+            added_utc: None,
         }
     }
 }

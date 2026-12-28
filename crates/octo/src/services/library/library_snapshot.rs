@@ -11,13 +11,14 @@ use tracing::{debug, warn};
 
 use super::album_ownership::LibraryAlbumIndex;
 use super::album_rule::AlbumLevel;
-use super::navidrome_playlist_api::NavidromePlaylistApi;
 use super::navidrome_song_walk::{
     PageSink, READER_RETRY_AFTER_DEEP, ReadAll, WalkStep, read_all_over, read_all_over_pages,
 };
 use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
+use crate::services::library::library_api::LibraryApi;
+use crate::services::local::LocalSongMapping;
 
 /// One page of the library, with how many rows Navidrome's page held; None when Navidrome could
 /// not be read. Tests answer from a list.
@@ -50,6 +51,9 @@ impl ScanMark {
 /// Asks the library server for its scan status now; None when it cannot say. Tests answer from a
 /// script.
 pub type ScanProbe = Arc<dyn Fn() -> BoxFuture<'static, Option<ScanMark>> + Send + Sync>;
+
+/// The songs Octo filed under their names in their own language, as they are known now.
+pub type OwnNamed = Arc<dyn Fn() -> Vec<LocalSongMapping> + Send + Sync>;
 
 /// Called with each read of the library that no scan touched.
 pub type StillObserver = Arc<dyn Fn(&LibraryAlbumIndex) + Send + Sync>;
@@ -107,6 +111,9 @@ struct Inner {
     scope: Mutex<Option<ScopeResolver>>,
     /// The scan status asked for around each read, when the server can say.
     scan: Mutex<Option<ScanProbe>>,
+    /// The songs Octo filed under their names in their own language, which every read is found by
+    /// the catalog's names of too.
+    named: Mutex<Option<OwnNamed>>,
     /// Who is handed each still read (the shared library's copy, or the read of every library),
     /// and who is told of a fresh read being asked for.
     observers: Mutex<Vec<StillObserver>>,
@@ -114,9 +121,20 @@ struct Inner {
     refresh_hooks: Mutex<Vec<RefreshHook>>,
     /// The run of observing, and the number of the last still read whose observing ended.
     observe: Mutex<ObserveState>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+    )]
     observed: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     hooks: Mutex<ObserveHooks>,
+}
+
+impl Inner {
+    fn own_named(&self) -> Vec<LocalSongMapping> {
+        let named = self.named.lock().clone();
+        named.map(|named| named()).unwrap_or_default()
+    }
 }
 
 /// Whether a row is in `scope`.
@@ -152,7 +170,7 @@ impl LibrarySnapshot {
     pub const RETRY_AFTER_DEEP: TimeDelta = READER_RETRY_AFTER_DEEP;
 
     /// The library read through Navidrome's native song list, as the admin.
-    pub fn new(navidrome: Arc<NavidromePlaylistApi>) -> Self {
+    pub fn new(navidrome: Arc<dyn LibraryApi>) -> Self {
         Self::with_reader(read_all_over(navidrome), Clock::system())
     }
 
@@ -172,10 +190,15 @@ impl LibrarySnapshot {
                 state: Mutex::new(State::default()),
                 scope: Mutex::new(None),
                 scan: Mutex::new(None),
+                named: Mutex::new(None),
                 observers: Mutex::new(Vec::new()),
                 whole_observers: Mutex::new(Vec::new()),
                 refresh_hooks: Mutex::new(Vec::new()),
                 observe: Mutex::new(ObserveState::default()),
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+                )]
                 observed: tokio::sync::watch::Sender::new(0),
                 #[cfg(test)]
                 hooks: Mutex::new(ObserveHooks::default()),
@@ -187,6 +210,12 @@ impl LibrarySnapshot {
     /// member's own library is not the library's, for anyone else.
     pub fn with_scope(self, scope: ScopeResolver) -> Self {
         *self.inner.scope.lock() = Some(scope);
+        self
+    }
+
+    /// Finds the songs of `named` by the catalog's names of them too.
+    pub fn with_own_named(self, named: OwnNamed) -> Self {
+        *self.inner.named.lock() = Some(named);
         self
     }
 
@@ -235,13 +264,16 @@ impl LibrarySnapshot {
             return Some(shared);
         };
         let scopes = resolver.view();
-        let view = Arc::new(LibraryAlbumIndex::new(
-            everything
-                .rows()
-                .iter()
-                .filter(|row| row_in(&scopes, scope, row))
-                .map(|row| (**row).clone()),
-        ));
+        let view = Arc::new(
+            LibraryAlbumIndex::new(
+                everything
+                    .rows()
+                    .iter()
+                    .filter(|row| row_in(&scopes, scope, row))
+                    .map(|row| (**row).clone()),
+            )
+            .also_named(&self.inner.own_named()),
+        );
         self.inner.state.lock().viewers.insert(key, Arc::clone(&view));
         Some(view)
     }
@@ -328,6 +360,17 @@ impl LibrarySnapshot {
             .everything
             .clone()
             .or_else(|| state.current.as_ref().map(|(index, _)| Arc::clone(index)))
+    }
+
+    /// The shared library as last read, of any age, and never waiting for a read or starting one.
+    /// None before the first read.
+    pub fn shared_latest(&self) -> Option<Arc<LibraryAlbumIndex>> {
+        self.inner
+            .state
+            .lock()
+            .current
+            .as_ref()
+            .map(|(index, _)| Arc::clone(index))
     }
 
     /// Starts a read on a task of its own when the copy is older than [`Self::FRESH_FOR`], was
@@ -422,6 +465,10 @@ impl LibrarySnapshot {
 
     /// Waits until the observing of the still read numbered `generation`, or of a later one, has
     /// ended.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+    )]
     async fn observed(&self, generation: u64) {
         let mut seen = self.inner.observed.subscribe();
         let _ = seen.wait_for(|seen| *seen >= generation).await;
@@ -524,22 +571,31 @@ async fn read(inner: &Arc<Inner>, marks: u64) -> Option<Read> {
     // still there), the library's copy is the shared library's; members' own songs are kept
     // aside for their own view.
     let resolver = inner.scope.lock().clone().filter(ScopeResolver::keeps_shared);
+    let named = inner.own_named();
     let (index, everything) = match resolver {
         Some(resolver) => {
             let scopes = resolver.shared_view();
             let (shared, own): (Vec<LibrarySongRow>, Vec<LibrarySongRow>) = rows
                 .into_iter()
                 .partition(|row| row_in(&scopes, &LibraryScope::Shared, row));
-            let shared_index = Arc::new(LibraryAlbumIndex::new(shared).with_still(still));
+            let shared_index = Arc::new(
+                LibraryAlbumIndex::new(shared)
+                    .with_still(still)
+                    .also_named(&named),
+            );
             let everything = (!own.is_empty()).then(|| {
                 Arc::new(
                     LibraryAlbumIndex::new(shared_index.rows().iter().map(|row| (**row).clone()).chain(own))
-                        .with_still(still),
+                        .with_still(still)
+                        .also_named(&named),
                 )
             });
             (shared_index, everything)
         }
-        None => (Arc::new(LibraryAlbumIndex::new(rows).with_still(still)), None),
+        None => (
+            Arc::new(LibraryAlbumIndex::new(rows).with_still(still).also_named(&named)),
+            None,
+        ),
     };
     {
         let mut state = inner.state.lock();
@@ -697,6 +753,12 @@ async fn observe_runs(inner: Arc<Inner>, first: Observation) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
+
     use super::*;
     use crate::services::family::library_index::scope_for_tests;
     use crate::services::library::navidrome_song_walk::{FailureKind, SongSort, WalkEnd, WalkFailure};

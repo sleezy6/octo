@@ -391,7 +391,7 @@ fn tagged_with_recording(path: &Path, recording: &str) {
     std::fs::write(path, mp3()).expect("written");
     let mut file = TagFile::open(path).expect("opens");
     tag_writer_extras::set_recording_id(&mut file, recording);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 #[tokio::test]
@@ -915,7 +915,7 @@ async fn enrich_files_own_album_beats_the_title() {
         let mut file = TagFile::open(&path).expect("opens");
         file.set_album(Some("Peer Album"));
         file.set_album_artists(&["Peer Artist".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let mut song = song("A", "T");
@@ -934,7 +934,7 @@ async fn enrich_compilation_flag_on_the_file_keeps_the_title_out_of_the_album() 
     {
         let mut file = TagFile::open(&path).expect("opens");
         tag_writer_extras::set_compilation(&mut file, true);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let mut song = song("A", "T");
@@ -974,7 +974,7 @@ fn replacement(root: &Root) -> Replacement {
     {
         let mut file = TagFile::open(&original).expect("opens");
         file.set_title(Some("Teardrop"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let staged = harness
         .service
@@ -1111,7 +1111,8 @@ async fn write_sidecars_new_album_folder_in_organized_gets_a_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(root.join("A/Album/cover.jpg").is_file());
 }
@@ -1135,7 +1136,8 @@ async fn write_sidecars_existing_album_folder_gets_no_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!album_dir.join("cover.jpg").exists());
 }
@@ -1150,7 +1152,8 @@ async fn write_sidecars_flat_never_gets_a_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!root.join("cover.jpg").exists());
 }
@@ -1171,10 +1174,75 @@ async fn write_sidecars_never_replaces_an_existing_cover() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!root.join("A/Album/cover.jpg").exists());
     assert_eq!(std::fs::read(&existing).expect("read"), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn write_sidecars_and_fix_landed_extension_refuse_stale_pass() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let root = Root::new();
+    let harness = root.service(FolderStructure::Organized, vec![]);
+    let checker = Arc::new(ScriptedChecker::new(
+        root.path().to_path_buf(),
+        root.join(".pool-unused"),
+    ));
+    harness.service.gate_parts.gate.set_checker(checker);
+
+    let placement = place(
+        &harness,
+        &song("A", "T"),
+        &requested("A", "T", "Album", Some(1)),
+        &root.landed("x.mp3", &mp3()),
+    )
+    .await;
+
+    let incoming = root.join(".octo-incoming");
+    std::fs::create_dir_all(&incoming).expect("incoming");
+    let misnamed = incoming.join("misnamed.mp3");
+    std::fs::write(&misnamed, flac()).expect("write flac bytes");
+
+    let gate = Arc::clone(&harness.service.gate_parts.gate);
+    let gate_inner = Arc::clone(&gate);
+    let checked = gate
+        .run_root(|mut unlocked| async move {
+            gate_inner
+                .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                .await
+        })
+        .await;
+    let passes = match checked {
+        crate::services::gate::check::PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected open pass set, got {other:?}"),
+    };
+    harness
+        .service
+        .gate_parts
+        .gate
+        .bump_epoch_for_tests(Target::MusicRoot);
+
+    harness
+        .service
+        .write_sidecars_with_pass(&passes, &Song::default(), &placement, Some(&COVER_BYTES));
+    assert!(!root.join("A/Album/cover.jpg").exists());
+
+    let misnamed_str = misnamed.to_string_lossy().into_owned();
+    let ext_err = harness
+        .service
+        .fix_landed_extension(&passes, &misnamed_str, "test", "ext-stale")
+        .expect_err("stale pass must abort extension fix");
+    assert!(
+        ext_err
+            .downcast_ref::<GatedFsError>()
+            .is_some_and(GatedFsError::is_stale)
+    );
+    assert!(misnamed.exists());
+    assert!(!incoming.join("misnamed.flac").exists());
 }
 
 /// The small helpers the placement stands on, at their edges: a root, a bare name, no file.
@@ -1251,7 +1319,7 @@ mod cover_keep {
         if let Some(cover) = cover {
             let mut file = TagFile::open(&path).expect("opens");
             file.set_pictures(&[TagPicture::front_cover(cover.to_vec(), "image/jpeg")]);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         path
     }
@@ -1341,7 +1409,7 @@ mod cover_keep {
 
         harness
             .service
-            .write_metadata_replacing(&staged, &mut cover_song(&server), Some(&original))
+            .write_metadata_replacing(None, &staged, &mut cover_song(&server), Some(&original))
             .await;
 
         assert_eq!(cover_of(&staged), Some(old_cover));
@@ -1366,7 +1434,7 @@ fn idle_lyrics_writer() -> Arc<crate::services::lyrics::LyricsSidecarWriter> {
 }
 
 /// Whether placing one download queues its lyrics, with the two switches set so.
-fn download_queues_lyrics(fetch_lyrics: bool, lyrics_beside_downloads: Option<bool>) -> bool {
+async fn download_queues_lyrics(fetch_lyrics: bool, lyrics_beside_downloads: Option<bool>) -> bool {
     let root = Root::new();
     let writer = idle_lyrics_writer();
     let harness = build(
@@ -1393,23 +1461,397 @@ fn download_queues_lyrics(fetch_lyrics: bool, lyrics_beside_downloads: Option<bo
     let placement = Placement::new(root.text("A - T.mp3"), true);
     std::fs::write(&placement.path, mp3()).expect("written");
 
-    harness.service.write_sidecars(&Song::default(), &placement, None);
+    harness
+        .service
+        .write_sidecars(&Song::default(), &placement, None)
+        .await;
 
     writer.queued() == 1
 }
 
 #[tokio::test]
 async fn lyrics_for_downloads_alone_saves_each_downloads_lyrics() {
-    assert!(download_queues_lyrics(false, Some(true)));
+    assert!(download_queues_lyrics(false, Some(true)).await);
 }
 
 #[tokio::test]
 async fn lyrics_as_songs_play_alone_saves_nothing_for_a_download() {
-    assert!(!download_queues_lyrics(true, Some(false)));
+    assert!(!download_queues_lyrics(true, Some(false)).await);
 }
 
 #[tokio::test]
 async fn an_install_from_before_the_two_switches_keeps_its_download_lyrics() {
-    assert!(download_queues_lyrics(true, None));
-    assert!(!download_queues_lyrics(false, None));
+    assert!(download_queues_lyrics(true, None).await);
+    assert!(!download_queues_lyrics(false, None).await);
+}
+
+struct RcloneLinkIoOps {
+    read_opens: std::sync::atomic::AtomicUsize,
+    rename_xdev: std::sync::atomic::AtomicBool,
+}
+
+impl crate::services::gate::gated_fs::FileOps for RcloneLinkIoOps {
+    fn open_at(
+        &self,
+        path: crate::services::gate::gated_fs::OpPath<'_>,
+        mode: crate::services::gate::gated_fs::OpenMode,
+    ) -> Result<std::fs::File, crate::services::gate::gated_fs::OpError> {
+        if mode == crate::services::gate::gated_fs::OpenMode::Read {
+            self.read_opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        crate::services::gate::gated_fs::RealFileOps.open_at(path, mode)
+    }
+
+    fn link_at(
+        &self,
+        _from: crate::services::gate::gated_fs::OpPath<'_>,
+        _to: crate::services::gate::gated_fs::OpPath<'_>,
+    ) -> Result<(), crate::services::gate::gated_fs::OpError> {
+        Err(crate::services::gate::gated_fs::OpError::from_errno(
+            crate::services::gate::gated_fs::OsErrno::Io,
+        ))
+    }
+
+    fn rename_at(
+        &self,
+        from: crate::services::gate::gated_fs::OpPath<'_>,
+        to: crate::services::gate::gated_fs::OpPath<'_>,
+    ) -> Result<(), crate::services::gate::gated_fs::OpError> {
+        if self.rename_xdev.load(std::sync::atomic::Ordering::SeqCst)
+            && from.display_path().file_name().and_then(|n| n.to_str()) == Some("xdev.flac")
+        {
+            return Err(crate::services::gate::gated_fs::OpError::from_errno(
+                crate::services::gate::gated_fs::OsErrno::XDev,
+            ));
+        }
+        crate::services::gate::gated_fs::RealFileOps.rename_at(from, to)
+    }
+}
+
+#[test]
+fn rclone_link_eio_succeeds_across_all_placement_sites_with_zero_copy_and_no_clobber() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use crate::services::gate::gated_fs::PassSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    let staging = music.join(".octo-incoming");
+    std::fs::create_dir_all(&staging).expect("staging");
+
+    let epoch = Arc::new(AtomicU64::new(1));
+    let ops = Arc::new(RcloneLinkIoOps {
+        read_opens: AtomicUsize::new(0),
+        rename_xdev: AtomicBool::new(false),
+    });
+    let passes = PassSet::music_root_for_tests(&music, Arc::clone(&epoch), ops.clone());
+
+    // 1. commit_move_file (move_file_impl): zero data copy, no clobber.
+    let src1 = staging.join("a.flac");
+    let dst1 = music.join("a.flac");
+    std::fs::write(&src1, b"track-1").expect("seed src1");
+    placement::commit_move_file(
+        &passes,
+        &staging,
+        &src1.to_string_lossy(),
+        &dst1.to_string_lossy(),
+    )
+    .expect("commit_move_file succeeds via claim+rename");
+    assert_eq!(std::fs::read(&dst1).expect("dst1"), b"track-1");
+    assert!(!src1.exists());
+    assert_eq!(
+        ops.read_opens.load(Ordering::SeqCst),
+        0,
+        "zero data copy on move_file_impl"
+    );
+
+    let clobber_src = staging.join("clobber.flac");
+    std::fs::write(&clobber_src, b"new-bytes").expect("seed clobber");
+    let err = placement::commit_move_file(
+        &passes,
+        &staging,
+        &clobber_src.to_string_lossy(),
+        &dst1.to_string_lossy(),
+    )
+    .expect_err("must never clobber existing file");
+    assert!(err.is_already_exists(), "{err:?}");
+    assert_eq!(std::fs::read(&dst1).expect("unchanged"), b"track-1");
+
+    // 2. replace_same_song_commit: zero data copy via claim+rename.
+    let src2 = staging.join("better.flac");
+    std::fs::write(&src2, b"track-1-upgraded").expect("seed src2");
+    placement::replace_same_song_commit(
+        &passes,
+        &staging,
+        &dst1.to_string_lossy(),
+        &src2.to_string_lossy(),
+    )
+    .expect("replace_same_song_commit succeeds via claim+rename");
+    assert_eq!(std::fs::read(&dst1).expect("replaced"), b"track-1-upgraded");
+    assert!(!src2.exists());
+    assert_eq!(
+        ops.read_opens.load(Ordering::SeqCst),
+        0,
+        "zero data copy on replace_same_song_commit"
+    );
+
+    // 3. copy_new_with_pass: falls back cleanly without clobbering.
+    let dst_copy = music.join("copied.flac");
+    placement::copy_new_with_pass(&passes, &dst1, &dst_copy).expect("copy_new_with_pass succeeds");
+    assert_eq!(std::fs::read(&dst_copy).expect("copied"), b"track-1-upgraded");
+    let err = placement::copy_new_with_pass(&passes, &dst1, &dst_copy).expect_err("no clobber");
+    assert!(err.is_already_exists(), "{err:?}");
+
+    // 4. Cross-device rename fallback: when link gives NotSup and rename gives XDev, falls back to copy.
+    ops.read_opens.store(0, Ordering::SeqCst);
+    ops.rename_xdev.store(true, Ordering::SeqCst);
+    let src_xdev = staging.join("xdev.flac");
+    let dst_xdev = music.join("xdev.flac");
+    std::fs::write(&src_xdev, b"cross-mount").expect("seed xdev");
+    placement::commit_move_file(
+        &passes,
+        &staging,
+        &src_xdev.to_string_lossy(),
+        &dst_xdev.to_string_lossy(),
+    )
+    .expect("falls back to cross-device copy when rename returns EXDEV");
+    assert_eq!(std::fs::read(&dst_xdev).expect("xdev dst"), b"cross-mount");
+    assert!(!src_xdev.exists());
+    assert!(
+        ops.read_opens.load(Ordering::SeqCst) > 0,
+        "cross-device fallback copied data"
+    );
+
+    assert_eq!(
+        epoch.load(Ordering::Acquire),
+        1,
+        "live mount never bumped lease_epoch"
+    );
+}
+
+#[test]
+fn fatal_storage_message_classifies_storage_errors_and_ignores_not_found() {
+    use crate::services::common::base_download_service::placement::{
+        STORAGE_FULL_MESSAGE, STORAGE_PERMISSION_MESSAGE, STORAGE_UNREACHABLE_MESSAGE,
+        STORAGE_WRITE_FAILED_MESSAGE, StorageWriteError, fatal_storage_message,
+    };
+    use crate::services::common::track_acquisition_queue::QueueGateClosed;
+    use crate::services::gate::gated_fs::{OsErrno, RootFileError, Target};
+
+    let root_err = |errno: OsErrno, io: std::io::Error| {
+        anyhow::Error::new(RootFileError {
+            target: Target::MusicRoot,
+            errno,
+            op: "create_new",
+            path: PathBuf::from("/music/song.flac"),
+            source: io,
+        })
+    };
+
+    assert_eq!(
+        fatal_storage_message(&root_err(
+            OsErrno::NoSpc,
+            std::io::Error::from(std::io::ErrorKind::StorageFull)
+        ))
+        .as_deref(),
+        Some(STORAGE_FULL_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&root_err(
+            OsErrno::Acces,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        ))
+        .as_deref(),
+        Some(STORAGE_PERMISSION_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&root_err(
+            OsErrno::Other(None),
+            std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem)
+        ))
+        .as_deref(),
+        Some(STORAGE_PERMISSION_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&root_err(OsErrno::Io, std::io::Error::other("io"))).as_deref(),
+        Some(STORAGE_WRITE_FAILED_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&anyhow::Error::new(QueueGateClosed {
+            target: Target::MusicRoot,
+            line: "music folder gone".into(),
+        }))
+        .as_deref(),
+        Some(STORAGE_UNREACHABLE_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&anyhow::Error::new(StorageWriteError {
+            user_message: STORAGE_FULL_MESSAGE,
+            errno: Some(OsErrno::NoSpc),
+            detail: "enospc".into(),
+        }))
+        .as_deref(),
+        Some(STORAGE_FULL_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&root_err(
+            OsErrno::NoEnt,
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        )),
+        None,
+        "NoEnt must never be treated as a fatal storage write error"
+    );
+    assert_eq!(
+        StorageWriteError::from_placement_error(&root_err(
+            OsErrno::NoEnt,
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        )),
+        None
+    );
+}
+
+#[test]
+fn recover_replacements_restores_backup_over_zero_byte_claim_file() {
+    use std::sync::atomic::AtomicU64;
+
+    use crate::services::gate::gated_fs::{PassSet, RealFileOps};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    let staging = music.join(".octo-incoming");
+    let replacing_dir = staging.join(placement::REPLACING_FOLDER);
+    std::fs::create_dir_all(&replacing_dir).expect("replacing dir");
+
+    let original = music.join("01 - Song.flac");
+    let backup = music.join(".octo-replacing-crash1");
+    let staged = music.join(".octo-replacing-crash1.new");
+    let source = staging.join("new-upload.flac");
+
+    // Simulate interruption right between create_new(original) (0-byte claim) and commit_rename(from, original).
+    std::fs::write(&backup, b"original-lossless-audio-bytes").expect("backup");
+    std::fs::write(&original, b"").expect("0-byte claim");
+    std::fs::write(&source, b"new-audio-bytes").expect("source");
+
+    let record_json = serde_json::json!({
+        "original": original.to_string_lossy(),
+        "backup": backup.to_string_lossy(),
+        "staged": staged.to_string_lossy(),
+        "source": source.to_string_lossy(),
+        "size": 15u64,
+        "whole": false,
+    });
+    let record_path = replacing_dir.join("crash1.json");
+    std::fs::write(
+        &record_path,
+        serde_json::to_vec(&record_json).expect("serialize record"),
+    )
+    .expect("write record");
+
+    let epoch = Arc::new(AtomicU64::new(1));
+    let passes = PassSet::music_root_for_tests(&music, epoch, Arc::new(RealFileOps));
+
+    placement::recover_replacements(&staging, &passes).expect("recover_replacements succeeds");
+
+    assert_eq!(
+        std::fs::read(&original).expect("restored original"),
+        b"original-lossless-audio-bytes",
+        "must restore backup over 0-byte claim instead of deleting backup"
+    );
+    assert!(!backup.exists(), "backup moved back to original");
+    assert!(!record_path.exists(), "recovery record cleaned up");
+    assert!(source.exists(), "source was not mistaken for a completed rename");
+}
+
+#[tokio::test]
+async fn base_download_service_places_cleanly_on_rclone_link_eio_without_epoch_bump_or_extra_copy() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use tokio_util::sync::CancellationToken;
+
+    use crate::services::common::music_folder::MusicFolder;
+    use crate::services::gate::check::{GateCancel, GateOptions, PlacementGate, PointOneOutcome};
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::locks::Locks;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{GateParts, RootSpawner};
+
+    let root = Root::new();
+    let pool = root.join(".pool-unused");
+    let ops = Arc::new(RcloneLinkIoOps {
+        read_opens: AtomicUsize::new(0),
+        rename_xdev: AtomicBool::new(false),
+    });
+    let app_settings = AppSettings {
+        subsonic: SubsonicSettings {
+            folder_structure: FolderStructure::Organized,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = octo_core::settings::SettingsStore::for_tests(app_settings.clone());
+    store.set_raw("Library:DownloadPath", Some(&root.path().to_string_lossy()));
+    let settings = Arc::new(store);
+    let music_folder = MusicFolder::new(&settings);
+    let locks = Locks::new();
+    let spawner = RootSpawner::new(locks.clone(), CancellationToken::new());
+    let checker = Arc::new(ScriptedChecker::new(root.path().to_path_buf(), pool));
+    let gate = PlacementGate::with_options(
+        Arc::clone(&settings),
+        music_folder,
+        locks.clone(),
+        spawner.clone(),
+        CancellationToken::new(),
+        GateOptions {
+            checker: Some(checker),
+            sleeper: None,
+            file_ops: Some(ops.clone()),
+            handle_tracker: None,
+            violations: None,
+        },
+    );
+
+    let probe_pass = {
+        let gate_ref = Arc::clone(&gate);
+        gate.run_root(|mut unlocked| async move {
+            gate_ref
+                .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                .await
+        })
+        .await
+    };
+    let before_pass = match probe_pass {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected open pass before placement, got {other:?}"),
+    };
+
+    let harness = build(
+        root.path(),
+        app_settings,
+        None,
+        None,
+        DownloadServices {
+            gate_parts: Some(GateParts::new(Arc::clone(&gate), locks, spawner)),
+            ..Default::default()
+        },
+    );
+
+    let landed = root.landed("incoming.flac", &flac());
+    ops.read_opens.store(0, Ordering::SeqCst);
+    let placed = harness
+        .service
+        .place_in_library(
+            &song("Massive Attack", "Teardrop"),
+            &requested("Massive Attack", "Teardrop", "Mezzanine", Some(3)),
+            &landed,
+        )
+        .await;
+
+    assert_eq!(placed.failed, None, "placement must succeed on rclone link EIO");
+    assert_eq!(placed.storage_error, None);
+    assert!(Path::new(&placed.path).is_file(), "placed file exists");
+    assert!(!Path::new(&landed).exists(), "incoming source moved cleanly");
+    assert!(
+        !before_pass.get(Target::MusicRoot).expect("pass").is_stale(),
+        "live-mount rclone link EIO must not bump lease_epoch"
+    );
 }

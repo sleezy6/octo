@@ -28,6 +28,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -386,11 +387,11 @@ impl TransitionStore {
     /// The store in `dir` (`<dir>/transition-profiles.json` and `<dir>/transition-profiles/`).
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
-        let index_path = dir.join("transition-profiles.json");
+        let index_path = crate::services::config_folder::at(&dir, "transition-profiles.json");
         let index = load(&index_path);
         let with_bpm = AtomicUsize::new(count_bpm(&index));
         TransitionStore {
-            dir: dir.join("transition-profiles"),
+            dir: crate::services::config_folder::at(&dir, "transition-profiles"),
             index_path,
             inner: Mutex::new(Inner {
                 index,
@@ -750,6 +751,7 @@ impl TransitionStore {
     /// Reads the tempo of every profile saved before entries kept it, once: after `pace.start`,
     /// one pass; while profiles are not read (`on` says no) it waits for `resumed` and goes on
     /// until the pass is done. Ends at once when `stopping` is canceled.
+    #[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
     pub async fn run_bpm_backfill(
         self: Arc<Self>,
         on: BackfillOn,
@@ -780,10 +782,16 @@ impl TransitionStore {
             match outcome.end {
                 BackfillEnd::Done | BackfillEnd::Stopping => return Ok(()),
                 BackfillEnd::Off => {
-                    tokio::select! {
-                        biased;
-                        _ = stopping.cancelled() => return Ok(()),
-                        _ = resumed.notified() => {}
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "a worker's own wake, awaited at its top holding nothing"
+                    )]
+                    {
+                        tokio::select! {
+                            biased;
+                            _ = stopping.cancelled() => return Ok(()),
+                            _ = resumed.notified() => {}
+                        }
                     }
                 }
             }
@@ -954,6 +962,12 @@ fn load(path: &Path) -> TransitionIndex {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
+
     use serde_json::json;
 
     use super::*;

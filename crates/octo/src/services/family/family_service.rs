@@ -9,19 +9,23 @@
 //! once it is built, and tests replace any of them with [`FamilyService::wire`].
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::family::abilities::RequestQuality;
 use octo_core::family::abilities::{Abilities, Preset, Role};
+use octo_core::family::abilities::{AddToLibrary, RequestQuality};
 use octo_core::family::codes::{hidden_password, token};
 use octo_core::family::device::{DEVICE_NAME_LIMIT, Device, NetworkPlace};
 use octo_core::family::quality::DeviceQualityMode;
 use octo_core::family::request::{FamilyRequest, RequestKind, RequestState};
+use octo_core::i18n::words::{self, Words};
+use octo_core::i18n::{Key, Lang};
 use octo_core::json::datetime;
+use octo_core::key;
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -45,29 +49,50 @@ use crate::services::you_tube::ShimBusy;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FamilyError {
     /// Something in the request is missing or wrong.
-    Invalid(String),
+    Invalid(Words),
     /// Nothing by that name or id.
-    NotFound(String),
+    NotFound(Words),
     /// Not allowed for this person.
-    Refused(String),
+    Refused(Words),
     /// Clashes with how things stand (a name taken, Navidrome cannot see a folder).
-    Conflict(String),
+    Conflict(Words),
     /// A part of Octo or Navidrome that is needed is not there right now.
-    Unavailable(String),
+    Unavailable(Words),
     /// Too many wrong tries; wait this long.
-    Throttled(String, TimeDelta),
+    Throttled(Words, TimeDelta),
 }
 
 impl FamilyError {
-    pub fn message(&self) -> &str {
+    /// The sentence the person reads, rendered in their language by whoever answers.
+    pub fn words(&self) -> &Words {
         match self {
-            FamilyError::Invalid(m)
-            | FamilyError::NotFound(m)
-            | FamilyError::Refused(m)
-            | FamilyError::Conflict(m)
-            | FamilyError::Unavailable(m)
-            | FamilyError::Throttled(m, _) => m,
+            FamilyError::Invalid(words)
+            | FamilyError::NotFound(words)
+            | FamilyError::Refused(words)
+            | FamilyError::Conflict(words)
+            | FamilyError::Unavailable(words)
+            | FamilyError::Throttled(words, _) => words,
         }
+    }
+
+    /// The sentence in `lang`.
+    pub fn say(&self, lang: Lang) -> String {
+        self.words().render(lang)
+    }
+
+    /// Something missing or wrong, said by `key`.
+    pub fn invalid(key: Key) -> FamilyError {
+        FamilyError::Invalid(Words::new(key))
+    }
+
+    /// Not allowed, said by `key`.
+    pub fn refused(key: Key) -> FamilyError {
+        FamilyError::Refused(Words::new(key))
+    }
+
+    /// Needed and not there right now, said by `key`.
+    pub fn unavailable(key: Key) -> FamilyError {
+        FamilyError::Unavailable(Words::new(key))
     }
 
     /// The Subsonic error code for this error: 10 missing or wrong, 50 not allowed, 70 not
@@ -84,15 +109,21 @@ impl FamilyError {
 
 impl std::fmt::Display for FamilyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.message())
+        f.write_str(&self.say(Lang::En))
     }
 }
 
 impl From<AdminError> for FamilyError {
     fn from(e: AdminError) -> Self {
         match e {
-            AdminError::NoIdentity | AdminError::NoServer => FamilyError::Unavailable(e.to_string()),
-            other => FamilyError::Unavailable(format!("Navidrome could not do that: {other}")),
+            AdminError::NoIdentity => {
+                FamilyError::Unavailable(Words::new(key!("family.navidrome.no_identity")))
+            }
+            AdminError::NoServer => FamilyError::Unavailable(Words::new(key!("family.navidrome.no_server"))),
+            other => {
+                warn!("FAMILY Navidrome refused an admin call: {other}");
+                FamilyError::Unavailable(Words::new(key!("family.navidrome.could_not")))
+            }
         }
     }
 }
@@ -160,7 +191,7 @@ pub use super::pool::{FilesChoice, LinkMode};
 pub trait PersonalFolders: Send + Sync {
     /// Makes the member's folder (readable by Navidrome at the same path) and answers its full
     /// path. Making one that is already there is fine.
-    async fn create(&self, username: &str) -> Result<String, String>;
+    async fn create(&self, username: &str) -> Result<String, Words>;
     /// Removes a member's folder when it holds nothing (after an add that did not finish).
     async fn remove_if_empty(&self, username: &str);
     /// Makes a link in the members folder, reads through it and removes it.
@@ -168,7 +199,7 @@ pub trait PersonalFolders: Send + Sync {
     /// Writes the pool's marker file (making the pool folder first), as Family is turned on,
     /// unless the pool's records name files none of which is there (its disk may not be
     /// mounted): then what the owner reads about it.
-    async fn mark_pool(&self) -> Result<(), String> {
+    async fn mark_pool(&self) -> Result<(), Words> {
         Ok(())
     }
     /// How members' libraries get files now, when it can change after the probe (Navidrome
@@ -372,7 +403,7 @@ pub trait UnratedCount: Send + Sync {
     /// How many shared songs have no explicit mark; None while it is not known.
     fn unrated(&self) -> Option<u64>;
     /// Starts marking them; answers what happens next, in plain words.
-    async fn mark_now(&self, by: &str) -> Result<String, FamilyError>;
+    async fn mark_now(&self, by: &str) -> Result<Words, FamilyError>;
 }
 
 /// Every hook, as installed.
@@ -397,8 +428,22 @@ impl FamilyHooks {
             IndexUnrated, LiveRequests, PersonalSongs, PersonalStorage, PoolFiles, PoolFolders,
             RulePlaylists, TrackerStreams,
         };
+        let octo_accounts = Arc::new(
+            super::octo_accounts::OctoMemberAccounts::new(
+                state.accounts.clone(),
+                state.own_library.clone(),
+                state.music_folder.clone(),
+                octo_core::common::Clock::system(),
+            )
+            .with_user_data(state.user_data.clone()),
+        );
+        let mode_accounts: Arc<dyn MemberAccounts> = Arc::new(super::octo_accounts::ModeMemberAccounts::new(
+            state.settings.clone(),
+            state.navidrome_admin.clone(),
+            octo_accounts,
+        ));
         FamilyHooks {
-            accounts: state.navidrome_admin.clone(),
+            accounts: mode_accounts,
             folders: Arc::new(PoolFolders {
                 personal: state.personal_library.clone(),
             }),
@@ -543,16 +588,36 @@ pub struct EnableReport {
     pub navidrome_skips_dot_folders: Value,
 }
 
-/// The words when Navidrome cannot see a member's folder.
-pub fn cannot_see_members_folder(members_path: &str) -> String {
-    format!(
-        "Navidrome cannot see the members folder. Add the same {members_path} volume to the navidrome service."
-    )
+/// The refusal when `family.key` is missing.
+fn key_missing() -> FamilyError {
+    FamilyError::Unavailable(Words::new(key!("family.members.key_missing")).arg("file", "family.key"))
 }
 
-/// The words for copy mode, named for the storage that holds the members folder.
-pub fn copy_mode_message(members_path: &str) -> String {
-    super::members_place::link_hint(members_path).message
+/// A wait in whole minutes, rounded up, at least 1: the count a "try again in" sentence agrees
+/// with ([`SignInThrottle::minutes`] in numbers).
+pub fn wait_minutes(wait: TimeDelta) -> u64 {
+    let seconds = wait.num_milliseconds().max(0) as f64 / 1000.0;
+    ((seconds / 60.0).ceil() as u64).max(1)
+}
+
+/// A device nobody can see.
+fn no_such_device() -> FamilyError {
+    FamilyError::NotFound(Words::new(key!("family.devices.no_such")))
+}
+
+/// A member nobody by `name` matches.
+fn not_in_family(name: &str) -> FamilyError {
+    FamilyError::NotFound(Words::new(key!("family.members.not_in_family")).arg("name", name))
+}
+
+/// The words when Navidrome cannot see a member's folder.
+pub fn cannot_see_members_folder(members_path: &str) -> Words {
+    Words::new(key!("family.members.navidrome_cannot_see")).arg("path", members_path)
+}
+
+/// The words for copy mode, named for the storage that holds the members folder, in `lang`.
+pub fn copy_mode_message(members_path: &str, lang: Lang) -> String {
+    super::members_place::link_hint(members_path).message(lang)
 }
 
 /// The service behind the Family page and the `octoFamily` calls.
@@ -577,10 +642,39 @@ pub struct FamilyService {
     seen_home: RwLock<Option<String>>,
     /// Dashboard-to-Family-page sign-in handoffs: token hash to (user, expiry).
     handoffs: Mutex<HashMap<String, (String, DateTime<Utc>)>>,
+    removals: Mutex<HashMap<String, RemovalState>>,
+    removal_wait: RwLock<std::time::Duration>,
 }
 
 /// How long a dashboard-to-Family-page handoff token works.
 pub const HANDOFF_TTL: TimeDelta = TimeDelta::seconds(60);
+
+/// How long a removal or a leave is waited for before the answer says it goes on.
+pub const REMOVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn removal_stopped() -> FamilyError {
+    FamilyError::Unavailable(Words::new(key!("family.removal.stopped")))
+}
+
+/// Where a removal or a leave stands when its answer is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// It finished.
+    Done,
+    /// It goes on in the background; the members list says `removing` until it ends.
+    Working,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemovalState {
+    Running,
+    Stopped(Words),
+}
+
+enum Departure {
+    RemovedBy(String),
+    Left,
+}
 
 /// What a handoff token is kept as.
 fn handoff_hash(token: &str) -> String {
@@ -642,6 +736,43 @@ impl FamilyService {
             seen_public: RwLock::new(None),
             seen_home: RwLock::new(None),
             handoffs: Mutex::new(HashMap::new()),
+            removals: Mutex::new(HashMap::new()),
+            removal_wait: RwLock::new(REMOVAL_WAIT),
+        }
+    }
+
+    /// How long removals and leaves are waited for before answering that they go on (tests).
+    #[cfg(test)]
+    pub(crate) fn set_removal_wait(&self, wait: std::time::Duration) {
+        *self.removal_wait.write() = wait;
+    }
+
+    /// An account was deleted outside the family: the words a removal of that name stopped with
+    /// go with it, so nobody given that name later is shown them. A removal still running keeps
+    /// its place.
+    pub fn forget_stopped_removal(&self, username: &str) {
+        let key = username.to_lowercase();
+        let mut removals = self.removals.lock();
+        if matches!(removals.get(&key), Some(RemovalState::Stopped(_))) {
+            removals.remove(&key);
+        }
+    }
+
+    /// Records that the last removal of `username` stopped with `words` (tests).
+    #[cfg(test)]
+    pub(crate) fn set_removal_stopped(&self, username: &str, words: Words) {
+        self.removals
+            .lock()
+            .insert(username.to_lowercase(), RemovalState::Stopped(words));
+    }
+
+    /// The words the last removal of `username` stopped with, in English, while they are kept
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn removal_problem(&self, username: &str) -> Option<String> {
+        match self.removals.lock().get(&username.to_lowercase()) {
+            Some(RemovalState::Stopped(words)) => Some(words.render(Lang::En)),
+            _ => None,
         }
     }
 
@@ -714,14 +845,14 @@ impl FamilyService {
         Some(self.hooks(state).folders.mode().unwrap_or(probed))
     }
 
-    /// The link mode with what the Family page and the dashboard say about it:
+    /// The link mode with what the Family page and the dashboard say about it, in `lang`:
     /// `{links, message, fix}`, or None before the first probe.
-    pub fn link_status(&self, state: &AppState) -> Option<super::LinkStatus> {
+    pub fn link_status(&self, state: &AppState, lang: Lang) -> Option<super::LinkStatus> {
         let mut status = super::LinkStatus::of(self.links(state)?);
         if status.message.is_some() {
             let hint = super::members_place::link_hint(&super::members_place::members_path(state));
-            status.message = Some(hint.message);
-            status.fix = Some(hint.fix);
+            status.message = Some(hint.message(lang));
+            status.fix = Some(hint.fix.render(lang));
         }
         Some(status)
     }
@@ -799,7 +930,15 @@ impl FamilyService {
         if abilities.storage_limit_bytes().is_none() {
             shown["storageLimitGb"] = json!(0);
         }
-        json!({
+        let outside_music = state.settings.current().subsonic.outside_music;
+        if !outside_music.saves_outside() {
+            shown["addToLibrary"] = json!(AddToLibrary::SaveOnly);
+        }
+        let may_leave = member
+            .as_ref()
+            .is_some_and(|m| !m.suspended && m.preset != Preset::Owner && !m.abilities().clean_only);
+        let owner = state.family_store.owner();
+        let mut me = json!({
             "username": member.as_ref().map_or(user.to_string(), |m| m.username.clone()),
             "displayName": member.as_ref().map_or(user.to_string(), |m| m.shown_name().to_string()),
             "role": role,
@@ -810,11 +949,20 @@ impl FamilyService {
             "place": place,
             "deviceId": if member.is_some() { device_id } else { None },
             "quality": quality_json(&preference, &abilities),
-        })
+            "outsideMusic": outside_music,
+            "mayLeave": may_leave,
+            "listsImported": state.imports.list_count(user),
+            "songsWaiting": state.imports.songs_waiting(user),
+        });
+        if !owner.is_empty() {
+            me["ownerName"] = json!(owner);
+        }
+        me
     }
 
-    /// The `family.manager` object, or None when `user` does not manage the family.
-    pub fn manager_json(&self, state: &AppState, actor: &Actor) -> Option<Value> {
+    /// The `family.manager` object, its words in `lang`, or None when `user` does not manage the
+    /// family.
+    pub fn manager_json(&self, state: &AppState, actor: &Actor, lang: Lang) -> Option<Value> {
         if !Self::may_manage(state, actor) {
             return None;
         }
@@ -824,7 +972,7 @@ impl FamilyService {
             .family_store
             .members()
             .iter()
-            .map(|m| self.member_summary(state, &hooks, m, &pending))
+            .map(|m| self.member_summary(state, &hooks, m, &pending, lang))
             .collect();
         Some(json!({
             "members": members,
@@ -839,9 +987,11 @@ impl FamilyService {
         hooks: &FamilyHooks,
         m: &Member,
         pending: &[FamilyRequest],
+        lang: Lang,
     ) -> Value {
         let abilities = m.abilities();
-        json!({
+        let removal = self.removals.lock().get(&m.username.to_lowercase()).cloned();
+        let mut summary = json!({
             "username": m.username,
             "displayName": m.shown_name(),
             "role": Role::from(m.preset),
@@ -853,15 +1003,20 @@ impl FamilyService {
             // 0, no limit, while their music goes to the shared library.
             "storageLimitGb": abilities.storage_limit_bytes().map_or(0, |_| abilities.storage_limit_gb),
             "musicGoesTo": abilities.music_goes_to,
-        })
+            "removing": removal == Some(RemovalState::Running),
+        });
+        if let Some(RemovalState::Stopped(words)) = removal {
+            summary["removeProblem"] = json!(words.render(lang));
+        }
+        summary
     }
 
-    /// A member as the manager's list shows them: the summary plus abilities, edits and shared
-    /// libraries.
-    pub fn member_full_json(&self, state: &AppState, m: &Member) -> Value {
+    /// A member as the manager's list shows them, its words in `lang`: the summary plus
+    /// abilities, edits and shared libraries.
+    pub fn member_full_json(&self, state: &AppState, m: &Member, lang: Lang) -> Value {
         let hooks = self.hooks(state);
         let pending = state.family_requests.pending();
-        let mut value = self.member_summary(state, &hooks, m, &pending);
+        let mut value = self.member_summary(state, &hooks, m, &pending, lang);
         if let Value::Object(map) = &mut value {
             map.insert("preset".into(), json!(m.preset));
             map.insert("abilities".into(), json!(m.abilities()));
@@ -925,13 +1080,13 @@ impl FamilyService {
     }
 
     /// A request as the API shows it.
-    pub fn request_json(state: &AppState, request: &FamilyRequest) -> Value {
+    pub fn request_json(state: &AppState, request: &FamilyRequest, lang: Lang) -> Value {
         let display = state
             .family_store
             .member(&request.username)
             .map(|m| m.shown_name().to_string())
             .unwrap_or_else(|| request.username.clone());
-        request.api_json(&display)
+        request.api_json(&display, lang)
     }
 
     /// Requests, newest first: `user`'s own, or everyone's when `user` is None; optionally
@@ -971,6 +1126,7 @@ impl FamilyService {
                         "path": library.path,
                         "personal": owner.is_some() || under_members(&library.path, &members_path),
                         "owner": owner,
+                        "adminsOnly": library.admins_only,
                     })
                 })
                 .collect(),
@@ -980,7 +1136,7 @@ impl FamilyService {
     // --- members ---------------------------------------------------------------------------
 
     /// The shared (non-personal) libraries out of `libraries`.
-    fn shared_library_ids(state: &AppState, libraries: &[NdLibrary]) -> Vec<i64> {
+    fn shared_of(state: &AppState, libraries: &[NdLibrary]) -> Vec<NdLibrary> {
         let personal: Vec<i64> = state
             .family_store
             .members()
@@ -991,12 +1147,12 @@ impl FamilyService {
         libraries
             .iter()
             .filter(|l| !personal.contains(&l.id) && !under_members(&l.path, &members_path))
-            .map(|l| l.id)
+            .cloned()
             .collect()
     }
 
     /// The libraries a member sees: their shared choice plus their own.
-    fn member_library_ids(shared: &[i64], member: &Member) -> Vec<i64> {
+    fn member_library_ids(shared: &[NdLibrary], member: &Member) -> Vec<i64> {
         let mut ids = member.shared_libraries.resolve(shared);
         if let Some(own) = member.personal_library_id
             && !ids.contains(&own)
@@ -1008,12 +1164,35 @@ impl FamilyService {
 
     fn check_preset_change(actor: &Actor, preset: Preset) -> FamilyResult<()> {
         match preset {
-            Preset::Owner => Err(FamilyError::Invalid("A member cannot be an owner.".into())),
-            Preset::CoAdmin if !actor.is_owner() => Err(FamilyError::Refused(
-                "Only the owner can make someone a co-admin.".into(),
-            )),
+            Preset::Owner => Err(FamilyError::invalid(key!("family.members.not_an_owner"))),
+            Preset::CoAdmin if !actor.is_owner() => {
+                Err(FamilyError::refused(key!("family.members.co_admin_owner_only")))
+            }
             _ => Ok(()),
         }
+    }
+
+    /// The accounts the music server has that could join the family as they are, with the likes,
+    /// ratings and playlists already on them: their usernames and names.
+    pub async fn accounts_to_bring_in(&self, state: &AppState) -> FamilyResult<Vec<(String, String)>> {
+        let users = self.hooks(state).accounts.users().await?;
+        let mut accounts: Vec<(String, String)> = users
+            .iter()
+            .filter(|user| !user.is_admin())
+            .map(|user| {
+                (
+                    user.user_name().trim().to_lowercase(),
+                    user.name().trim().to_string(),
+                )
+            })
+            .filter(|(username, _)| {
+                valid_username(username)
+                    && state.family_store.member(username).is_none()
+                    && !state.family_store.is_owner(username)
+            })
+            .collect();
+        accounts.sort();
+        Ok(accounts)
     }
 
     /// Adds a member: their Navidrome account with a hidden password, their folder and their
@@ -1027,24 +1206,23 @@ impl FamilyService {
     ) -> FamilyResult<(Member, String)> {
         let username = add.username.trim().to_lowercase();
         if !valid_username(&username) {
-            return Err(FamilyError::Invalid(
-                "Use 2 to 32 lowercase letters, numbers, dots, dashes or underscores for the username."
-                    .into(),
-            ));
+            return Err(FamilyError::invalid(key!("family.members.bad_username")));
         }
         let preset = add.preset.unwrap_or(Preset::Listener);
         Self::check_preset_change(actor, preset)?;
         if state.family_store.member(&username).is_some() {
-            return Err(FamilyError::Conflict(format!(
-                "{username} is already in the family."
-            )));
+            return Err(FamilyError::Conflict(
+                Words::new(key!("family.members.already_in")).arg("name", username.as_str()),
+            ));
         }
         if state.family_store.is_owner(&username) {
-            return Err(FamilyError::Conflict(format!("{username} is the family owner.")));
+            return Err(FamilyError::Conflict(
+                Words::new(key!("family.members.is_owner")).arg("name", username.as_str()),
+            ));
         }
         if !state.family_vault.has_key() {
             return Err(FamilyError::Unavailable(
-                "family.key is missing, so Octo cannot keep members' secrets. Turn Family on again from the dashboard.".into(),
+                Words::new(key!("family.members.no_key_secrets")).arg("file", "family.key"),
             ));
         }
         let hooks = self.hooks(state);
@@ -1052,14 +1230,14 @@ impl FamilyService {
         let existing = users.iter().find(|u| eq_ignore_case(u.user_name(), &username));
         if let Some(user) = existing {
             if user.is_admin() {
-                return Err(FamilyError::Conflict(format!(
-                    "{username} is a Navidrome admin, and an admin cannot be a family member."
-                )));
+                return Err(FamilyError::Conflict(
+                    Words::new(key!("family.members.is_admin")).arg("name", username.as_str()),
+                ));
             }
             if !add.adopt {
-                return Err(FamilyError::Conflict(format!(
-                    "{username} already has a Navidrome account. Bring it into the family to manage it here; the apps already signed in to it will have to sign in again."
-                )));
+                return Err(FamilyError::Conflict(
+                    Words::new(key!("family.members.has_account")).arg("name", username.as_str()),
+                ));
             }
         }
         let display_name = match add.display_name.trim() {
@@ -1070,10 +1248,7 @@ impl FamilyService {
             name => name.to_string(),
         };
         let hidden = hidden_password();
-        let sealed = state
-            .family_vault
-            .seal(&hidden)
-            .ok_or_else(|| FamilyError::Unavailable("family.key is missing.".into()))?;
+        let sealed = state.family_vault.seal(&hidden).ok_or_else(key_missing)?;
 
         // The account.
         let (user_id, created_user) = match existing {
@@ -1127,6 +1302,13 @@ impl FamilyService {
                         hooks.folders.remove_if_empty(&username).await;
                         let words = e.body().unwrap_or("").to_ascii_lowercase();
                         return Err(match &e {
+                            limit if crate::services::own_library::libraries::is_limit_refusal(limit) => {
+                                FamilyError::Conflict(
+                                    Words::new(key!("family.members.library_limit"))
+                                        .arg("limit", crate::services::own_library::libraries::MAX_LIBRARIES)
+                                        .arg("name", display_name.as_str()),
+                                )
+                            }
                             AdminError::Status { status, .. }
                                 if (400..500).contains(status)
                                     && ["exist", "directory", "path", "not found", "no such"]
@@ -1159,9 +1341,9 @@ impl FamilyService {
             suspended: false,
             ntfy_topic: String::new(),
         };
-        let shared = Self::shared_library_ids(state, &libraries)
+        let shared = Self::shared_of(state, &libraries)
             .into_iter()
-            .filter(|id| *id != library_id)
+            .filter(|library| library.id != library_id)
             .collect::<Vec<_>>();
         let ids = Self::member_library_ids(&shared, &member);
         if let Err(e) = hooks.accounts.set_user_libraries(&user_id, &ids).await {
@@ -1176,6 +1358,7 @@ impl FamilyService {
         if existing.is_some() {
             // The account's old sign-ins on the Family page stop too.
             state.browse_sessions.revoke_user(&member.username);
+            state.connect.revoke_user(&member.username);
         }
         member.username = member.username.trim().to_string();
         state.family_store.upsert_member(member.clone());
@@ -1201,22 +1384,18 @@ impl FamilyService {
         let mut member = state
             .family_store
             .member(name)
-            .ok_or_else(|| FamilyError::NotFound(format!("{name} is not in the family.")))?;
+            .ok_or_else(|| not_in_family(name))?;
         if member.preset == Preset::CoAdmin && !actor.is_owner() {
-            return Err(FamilyError::Refused(
-                "Only the owner can change a co-admin.".into(),
-            ));
+            return Err(FamilyError::refused(key!("family.members.co_admin_edit")));
         }
         if eq_ignore_case(&member.username, &actor.user)
             && (edit.preset.is_some() || edit.edits.is_some() || edit.suspended == Some(true))
         {
-            return Err(FamilyError::Refused(
-                "Ask the owner to change your own abilities.".into(),
-            ));
+            return Err(FamilyError::refused(key!("family.members.own_abilities")));
         }
         if let Some(display) = edit.display_name.as_deref().map(str::trim) {
             if display.is_empty() {
-                return Err(FamilyError::Invalid("A name cannot be empty.".into()));
+                return Err(FamilyError::invalid(key!("family.members.empty_name")));
             }
             member.display_name = display.chars().take(64).collect();
         }
@@ -1228,13 +1407,13 @@ impl FamilyService {
             let base = Abilities::preset(member.preset);
             let (applied, warnings) = base.clone().with_edits(&edits);
             if !warnings.is_empty() {
-                return Err(FamilyError::Invalid(warnings.join("; ")));
+                return Err(FamilyError::Invalid(
+                    Words::new(key!("family.members.edits_invalid")).arg("details", warnings.join("; ")),
+                ));
             }
             if !actor.is_owner() && (applied.manage_family || applied.approve_requests) && !base.manage_family
             {
-                return Err(FamilyError::Refused(
-                    "Only the owner can let someone manage the family or approve requests.".into(),
-                ));
+                return Err(FamilyError::refused(key!("family.members.managers_owner_only")));
             }
             member.edits = edits
                 .into_iter()
@@ -1251,12 +1430,10 @@ impl FamilyService {
         if libraries_changed {
             let hooks = self.hooks(state);
             let libraries = hooks.accounts.libraries().await?;
-            let shared = Self::shared_library_ids(state, &libraries);
+            let shared = Self::shared_of(state, &libraries);
             let ids = Self::member_library_ids(&shared, &member);
             if ids.is_empty() {
-                return Err(FamilyError::Invalid(
-                    "A member needs at least one library.".into(),
-                ));
+                return Err(FamilyError::invalid(key!("family.members.needs_library")));
             }
             hooks
                 .accounts
@@ -1268,6 +1445,9 @@ impl FamilyService {
         }
         if member.suspended {
             state.browse_sessions.revoke_user(&member.username);
+            state.connect.revoke_user(&member.username);
+            state.last_fm_radio_stream_sessions.revoke_user(&member.username);
+            self.handover.end_user(&member.username);
         }
         state.family_store.upsert_member(member.clone());
         // What they may add may have changed: the holds they wait in are tried again.
@@ -1290,26 +1470,76 @@ impl FamilyService {
         confirm: &str,
         files: FilesChoice,
         keep_account: bool,
-    ) -> FamilyResult<()> {
+    ) -> FamilyResult<Removal> {
         let member = state
             .family_store
             .member(name)
-            .ok_or_else(|| FamilyError::NotFound(format!("{name} is not in the family.")))?;
+            .ok_or_else(|| not_in_family(name))?;
         if !eq_ignore_case(confirm.trim(), &member.username) {
-            return Err(FamilyError::Invalid(format!(
-                "Type {} to confirm removing them.",
-                member.username
-            )));
+            return Err(FamilyError::Invalid(
+                Words::new(key!("family.members.confirm_remove")).arg("name", member.username.as_str()),
+            ));
         }
         if member.preset == Preset::CoAdmin && !actor.is_owner() {
-            return Err(FamilyError::Refused(
-                "Only the owner can remove a co-admin.".into(),
-            ));
+            return Err(FamilyError::refused(key!("family.members.co_admin_remove")));
         }
         if eq_ignore_case(&member.username, &actor.user) {
-            return Err(FamilyError::Refused(
-                "Ask the owner to remove your account.".into(),
+            return Err(FamilyError::refused(key!("family.members.remove_self")));
+        }
+        self.release_in_background(
+            state,
+            member,
+            files,
+            keep_account,
+            Departure::RemovedBy(actor.user.clone()),
+        )
+        .await
+    }
+
+    /// A member leaves the family on their own, as a manager removing them without keeping their
+    /// account would: the files only they had are kept aside for the owner, and their account,
+    /// own library, devices, sign-ins, lists and likes go. `confirm` must be their username. A
+    /// kid (a member set to clean songs only) asks the owner instead. The owner's channels hear
+    /// of it once it is done.
+    pub async fn leave_family(
+        &self,
+        state: &AppState,
+        actor: &Actor,
+        confirm: &str,
+    ) -> FamilyResult<Removal> {
+        let member = state
+            .family_store
+            .member(&actor.user)
+            .filter(|_| !actor.is_owner())
+            .ok_or_else(|| FamilyError::Refused(Words::new(key!("family.members.leave_members_only"))))?;
+        if member.abilities().clean_only {
+            let owner = state.family_store.owner();
+            return Err(FamilyError::Refused(if owner.is_empty() {
+                Words::new(key!("family.members.kid_ask_owner"))
+            } else {
+                Words::new(key!("family.members.kid_ask_named")).arg("owner", owner.as_str())
+            }));
+        }
+        if !eq_ignore_case(confirm.trim(), &member.username) {
+            return Err(FamilyError::Invalid(
+                Words::new(key!("family.members.confirm_leave")).arg("name", member.username.as_str()),
             ));
+        }
+        self.release_in_background(state, member, FilesChoice::Keep, false, Departure::Left)
+            .await
+    }
+
+    async fn release_in_background(
+        &self,
+        state: &AppState,
+        member: Member,
+        files: FilesChoice,
+        keep_account: bool,
+        departure: Departure,
+    ) -> FamilyResult<Removal> {
+        let key = member.username.to_lowercase();
+        if state.family.removals.lock().get(&key) == Some(&RemovalState::Running) {
+            return Ok(Removal::Working);
         }
         let hooks = self.hooks(state);
         // Navidrome must be reachable as an admin before anything is changed.
@@ -1321,25 +1551,101 @@ impl FamilyService {
             let password = passwords::open(&state.family_vault, &member.account_password)
                 .filter(|_| !member.navidrome_user_id.trim().is_empty())
                 .ok_or_else(|| {
-                    FamilyError::Conflict(format!(
-                        "Octo can't keep {}'s account: it has no password of theirs to give it. Reset their password first.",
-                        member.username
-                    ))
+                    FamilyError::Conflict(
+                        Words::new(key!("family.members.keep_no_password"))
+                            .arg("name", member.username.as_str()),
+                    )
                 })?;
             let libraries = hooks.accounts.libraries().await?;
             let ids = member
                 .shared_libraries
-                .resolve(&Self::shared_library_ids(state, &libraries));
+                .resolve(&Self::shared_of(state, &libraries));
             if ids.is_empty() {
-                return Err(FamilyError::Conflict(format!(
-                    "{} sees no shared library, so their account would have nothing to play. Give them one first.",
-                    member.username
-                )));
+                return Err(FamilyError::Conflict(
+                    Words::new(key!("family.members.keep_no_library")).arg("name", member.username.as_str()),
+                ));
             }
             Some((password, ids))
         } else {
             None
         };
+        {
+            let mut removals = state.family.removals.lock();
+            if removals.get(&key) == Some(&RemovalState::Running) {
+                return Ok(Removal::Working);
+            }
+            removals.insert(key.clone(), RemovalState::Running);
+        }
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            let family = &task_state.family;
+            let released = futures::FutureExt::catch_unwind(AssertUnwindSafe(family.release_member(
+                &task_state,
+                &member,
+                files,
+                kept,
+            )))
+            .await
+            .unwrap_or_else(|_| Err(removal_stopped()));
+            match &released {
+                Ok(()) => family.departed(&task_state, &member, files, keep_account, departure),
+                Err(e) => {
+                    family
+                        .removals
+                        .lock()
+                        .insert(key, RemovalState::Stopped(e.words().clone()));
+                }
+            }
+            released
+        });
+        let wait = *self.removal_wait.read();
+        match tokio::time::timeout(wait, task).await {
+            Ok(Ok(released)) => released.map(|()| Removal::Done),
+            Ok(Err(_)) => Err(removal_stopped()),
+            Err(_) => Ok(Removal::Working),
+        }
+    }
+
+    fn departed(
+        &self,
+        state: &AppState,
+        member: &Member,
+        files: FilesChoice,
+        keep_account: bool,
+        departure: Departure,
+    ) {
+        self.removals.lock().remove(&member.username.to_lowercase());
+        match departure {
+            Departure::RemovedBy(by) => info!(
+                "FAMILY member {} removed by {by} (files {files:?}, account {})",
+                member.username,
+                if keep_account { "kept" } else { "deleted" }
+            ),
+            Departure::Left => {
+                state.notifications.notify(NotificationEvent {
+                    family_member: Some(member.shown_name().to_string()),
+                    lang: Self::owner_language(state),
+                    ..NotificationEvent::new(NotificationEventType::FamilyMemberLeft)
+                });
+                info!(
+                    "FAMILY member {} left the family (files kept aside, account deleted)",
+                    member.username
+                );
+            }
+        }
+    }
+
+    async fn release_member(
+        &self,
+        state: &AppState,
+        member: &Member,
+        files: FilesChoice,
+        kept: Option<(String, Vec<i64>)>,
+    ) -> FamilyResult<()> {
+        let hooks = self.hooks(state);
+        if kept.is_none() {
+            state.imports.stop_fetching_for(&member.username);
+        }
         hooks.files.release(&member.username, files).await?;
         // A kept account sees the shared libraries before their own library goes.
         if let Some((_, ids)) = &kept {
@@ -1350,7 +1656,9 @@ impl FamilyService {
         }
         if let Some(library) = member.personal_library_id {
             match hooks.accounts.delete_library(library).await {
-                Ok(()) | Err(AdminError::Status { status: 404, .. }) => {}
+                Ok(()) | Err(AdminError::Status { status: 404, .. }) => {
+                    state.library_index.forget_library(library);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1383,21 +1691,33 @@ impl FamilyService {
         drop(repairs);
         state.family_request_service.close_member(&member.username).await;
         state.family_saved.remove_user(&member.username);
+        self.handover.end_user(&member.username);
         if kept.is_some() {
             // Only Family page sign-ins belong to the family; any other of theirs stays.
             state.browse_sessions.revoke_family_user(&member.username);
         } else {
             state.browse_sessions.revoke_user(&member.username);
+            state.connect.revoke_user(&member.username);
+            state.last_fm_radio_stream_sessions.revoke_user(&member.username);
+            state.generated_playlists.forget_person(&member.username);
+            state.imports.forget_person(&member.username).await;
+            state.listen_brainz.clear_trouble(&member.username);
+            if let Err(err) = crate::controllers::family::account::save_member_listen_brainz_token(
+                state,
+                &member.username,
+                None,
+            )
+            .await
+            {
+                warn!(
+                    "FAMILY could not remove ListenBrainz token for deleted member {}: {err}",
+                    member.username
+                );
+            }
         }
         self.applied_libraries
             .lock()
             .remove(&member.username.to_lowercase());
-        info!(
-            "FAMILY member {} removed by {} (files {files:?}, account {})",
-            member.username,
-            actor.user,
-            if kept.is_some() { "kept" } else { "deleted" }
-        );
         Ok(())
     }
 
@@ -1407,7 +1727,7 @@ impl FamilyService {
         let member = state
             .family_store
             .member(name)
-            .ok_or_else(|| FamilyError::NotFound(format!("{name} is not in the family.")))?;
+            .ok_or_else(|| not_in_family(name))?;
         let invite = token();
         let days = i64::from(state.settings.current().family.invite_days.max(1));
         state
@@ -1429,7 +1749,7 @@ impl FamilyService {
         let mut member = state
             .family_store
             .member(name)
-            .ok_or_else(|| FamilyError::NotFound(format!("{name} is not in the family.")))?;
+            .ok_or_else(|| not_in_family(name))?;
         if member.signed_up() {
             // Kept non-empty, so the member still reads as having signed up while the link waits.
             member.account_password = RESET_MARK.to_string();
@@ -1447,19 +1767,15 @@ impl FamilyService {
         let mut member = state
             .family_store
             .member(name)
-            .ok_or_else(|| FamilyError::NotFound(format!("{name} is not in the family.")))?;
+            .ok_or_else(|| not_in_family(name))?;
         if member.navidrome_user_id.trim().is_empty() {
-            return Err(FamilyError::Conflict(format!(
-                "{} has no Navidrome account on record. Remove them and add them again.",
-                member.username
-            )));
+            return Err(FamilyError::Conflict(
+                Words::new(key!("family.members.no_navidrome_account")).arg("name", member.username.as_str()),
+            ));
         }
         let hooks = self.hooks(state);
         let hidden = hidden_password();
-        let sealed = state
-            .family_vault
-            .seal(&hidden)
-            .ok_or_else(|| FamilyError::Unavailable("family.key is missing.".into()))?;
+        let sealed = state.family_vault.seal(&hidden).ok_or_else(key_missing)?;
         hooks
             .accounts
             .set_password(&member.navidrome_user_id, &hidden)
@@ -1467,7 +1783,7 @@ impl FamilyService {
         member.navidrome_password = sealed;
         state.family_store.upsert_member(member.clone());
         if let Ok(libraries) = hooks.accounts.libraries().await {
-            let shared = Self::shared_library_ids(state, &libraries);
+            let shared = Self::shared_of(state, &libraries);
             let ids = Self::member_library_ids(&shared, &member);
             if !ids.is_empty() {
                 hooks
@@ -1488,7 +1804,7 @@ impl FamilyService {
     pub async fn sync_libraries(&self, state: &AppState) -> FamilyResult<usize> {
         let hooks = self.hooks(state);
         let libraries = hooks.accounts.libraries().await?;
-        let shared = Self::shared_library_ids(state, &libraries);
+        let shared = Self::shared_of(state, &libraries);
         let mut changed = 0;
         for member in state.family_store.members() {
             if member.navidrome_user_id.trim().is_empty() {
@@ -1514,6 +1830,59 @@ impl FamilyService {
         Ok(changed)
     }
 
+    /// Has the next sync set every member's libraries again, whatever they were last given.
+    pub fn forget_applied_libraries(&self) {
+        self.applied_libraries.lock().clear();
+    }
+
+    /// Brings every member's libraries up to date after library `id` was added, for `everyone`
+    /// or for admins only. One for everyone is also named for the members whose shared libraries
+    /// are picked one by one, as the dashboard promises.
+    pub async fn library_added(&self, state: &AppState, id: i64, everyone: bool) -> FamilyResult<usize> {
+        if everyone {
+            self.edit_named_libraries(state, |ids| {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            });
+        }
+        self.forget_applied_libraries();
+        self.sync_libraries(state).await
+    }
+
+    /// Takes removed library `id` out of every member's picks, so a later library with the same
+    /// id is not theirs, and brings their libraries up to date.
+    pub async fn library_removed(&self, state: &AppState, id: i64) -> FamilyResult<usize> {
+        self.edit_named_libraries(state, |ids| ids.retain(|named| *named != id));
+        self.forget_applied_libraries();
+        self.sync_libraries(state).await
+    }
+
+    /// Every shared library id a member's picks name, there now or not.
+    pub fn named_library_ids(state: &AppState) -> Vec<i64> {
+        state
+            .family_store
+            .members()
+            .into_iter()
+            .flat_map(|member| match member.shared_libraries {
+                SharedLibraries::All => Vec::new(),
+                SharedLibraries::Ids(ids) => ids,
+            })
+            .collect()
+    }
+
+    fn edit_named_libraries(&self, state: &AppState, edit: impl Fn(&mut Vec<i64>)) {
+        for mut member in state.family_store.members() {
+            if let SharedLibraries::Ids(ids) = &mut member.shared_libraries {
+                let before = ids.clone();
+                edit(ids);
+                if *ids != before {
+                    state.family_store.upsert_member(member);
+                }
+            }
+        }
+    }
+
     // --- joining and signing in ------------------------------------------------------------
 
     /// Uses an invite: sets the member's account password (and name). Answers the username.
@@ -1527,28 +1896,21 @@ impl FamilyService {
     ) -> FamilyResult<String> {
         if let Some(wait) = self.join_throttle.retry_after(address) {
             return Err(FamilyError::Throttled(
-                format!(
-                    "Too many wrong links. Try again in {}.",
-                    SignInThrottle::minutes(wait)
-                ),
+                Words::plural(key!("family.join.too_many_links"), wait_minutes(wait)),
                 wait,
             ));
         }
-        passwords::acceptable(password).map_err(|e| FamilyError::Invalid(e.into()))?;
+        passwords::acceptable(password).map_err(FamilyError::Invalid)?;
         let Some(user) = state.family_store.take_invite(invite.trim(), Utc::now()) else {
             self.join_throttle.failed(address);
-            return Err(FamilyError::Refused(
-                "This link has expired or was already used. Ask for a new one.".into(),
-            ));
+            return Err(FamilyError::Refused(Words::new(key!("family.join.link_used"))));
         };
         let mut member = state
             .family_store
             .member(&user)
-            .ok_or_else(|| FamilyError::NotFound("This account is no longer in the family.".into()))?;
+            .ok_or_else(|| FamilyError::NotFound(Words::new(key!("family.join.no_longer_member"))))?;
         if member.suspended {
-            return Err(FamilyError::Refused(
-                "This account is paused by the family owner.".into(),
-            ));
+            return Err(FamilyError::Refused(Words::new(key!("family.join.paused"))));
         }
         self.join_throttle.succeeded(address);
         member.account_password = sealed(state, password)?;
@@ -1568,6 +1930,7 @@ impl FamilyService {
     fn sign_out_everywhere(&self, state: &AppState, username: &str) {
         state.family_store.drop_web_sessions(username);
         state.browse_sessions.revoke_user(username);
+        state.connect.revoke_user(username);
         state.last_fm_radio_stream_sessions.revoke_user(username);
         self.handover.end_user(username);
         state.family_store.drop_invites(username);
@@ -1594,19 +1957,22 @@ impl FamilyService {
         let mut member = state
             .family_store
             .member(user)
-            .ok_or_else(|| FamilyError::NotFound("This account is not in the family.".into()))?;
+            .ok_or_else(|| FamilyError::NotFound(Words::new(key!("family.password.not_a_member"))))?;
         let throttle = &state.family_bridge.throttle;
         if !throttle.attempt_by(keys) {
             return Err(FamilyError::Throttled(
-                "Too many wrong passwords. Try again in 15 minutes.".into(),
+                Words::plural(
+                    key!("family.password.too_many_tries"),
+                    wait_minutes(super::member_bridge::FAILURE_WINDOW),
+                ),
                 super::member_bridge::FAILURE_WINDOW,
             ));
         }
         if !Self::check_member_password(state, &member, current) {
-            return Err(FamilyError::Refused("Your current password is not right.".into()));
+            return Err(FamilyError::refused(key!("family.password.current_wrong")));
         }
         throttle.forgive_by(keys);
-        passwords::acceptable(next).map_err(|e| FamilyError::Invalid(e.into()))?;
+        passwords::acceptable(next).map_err(FamilyError::Invalid)?;
         member.account_password = sealed(state, next)?;
         state.family_store.upsert_member(member.clone());
         self.sign_out_everywhere(state, &member.username);
@@ -1647,15 +2013,16 @@ impl FamilyService {
             .family_store
             .device(id)
             .or_else(|| state.family_store.detected().into_iter().find(|d| d.id == id))
-            .ok_or_else(|| FamilyError::NotFound("There is no such device.".into()))?;
+            .ok_or_else(no_such_device)?;
         let own = eq_ignore_case(&device.username, &actor.user);
         let a_members = state.family_store.member(&device.username).is_some();
         if !own && !(as_manager && a_members) {
-            return Err(FamilyError::NotFound("There is no such device.".into()));
+            return Err(no_such_device());
         }
         if !state.family_store.remove_device(&device.id) {
             state.family_store.forget_detected(&device.id);
         }
+        state.connect.revoke_device(&device.username, &device.id);
         info!(
             "FAMILY device taken off the list {} {:?} by {}",
             device.username, device.name, actor.user
@@ -1675,12 +2042,10 @@ impl FamilyService {
         let mut device = Self::devices_of(state, user)
             .into_iter()
             .find(|d| d.id == id)
-            .ok_or_else(|| FamilyError::NotFound("There is no such device.".into()))?;
+            .ok_or_else(no_such_device)?;
         if let Some(name) = name.map(clean_device_name).filter(|n| !n.is_empty()) {
             if state.family_store.device(id).is_none() {
-                return Err(FamilyError::Invalid(
-                    "Octo names this device from what its app sends.".into(),
-                ));
+                return Err(FamilyError::invalid(key!("family.devices.named_by_app")));
             }
             device.name = name;
             state.family_store.add_device(device.clone());
@@ -1697,19 +2062,20 @@ impl FamilyService {
     /// Turns Family on or off for `by` (a Navidrome admin). On: settles where members' music
     /// lives (`place`: the enable body's `membersPath`) and checks Octo can write there, probes
     /// links, makes `family.key`, makes `by` the owner when there is none, saves
-    /// `Family:Enabled` and starts Family's work.
+    /// `Family:Enabled` and starts Family's work. The report's words are in `lang`.
     pub async fn enable(
         &self,
         state: &AppState,
         by: &str,
         on: bool,
         place: Option<&str>,
+        lang: Lang,
     ) -> FamilyResult<EnableReport> {
         let owner = state.family_store.owner();
         if !owner.is_empty() && !eq_ignore_case(&owner, by) {
-            return Err(FamilyError::Refused(format!(
-                "Only {owner} can turn Family on or off."
-            )));
+            return Err(FamilyError::Refused(
+                Words::new(key!("family.enable.owner_only")).arg("owner", owner.as_str()),
+            ));
         }
         let choice = super::members_place::parse_choice(place)?;
         if !on {
@@ -1719,8 +2085,8 @@ impl FamilyService {
                 enabled: false,
                 members_path: super::members_place::members_path(state),
                 links: self.links(state).unwrap_or(LinkMode::Symlink),
-                message: "Family is off. Members cannot sign in until it is on again.".into(),
-                members_place: super::members_place::place(state, None),
+                message: Words::new(key!("family.enable.off")).render(lang),
+                members_place: super::members_place::place(state, None, lang),
                 navidrome_skips_dot_folders: super::members_place::dot_folders_json(None),
             });
         }
@@ -1735,13 +2101,14 @@ impl FamilyService {
             Ok(true) => {}
             Ok(false) => {
                 return Err(FamilyError::Conflict(
-                    "family.key is in the config folder but cannot be read. Put the right key file back, or move it aside to start over.".into(),
+                    Words::new(key!("family.enable.key_unreadable")).arg("file", "family.key"),
                 ));
             }
             Err(e) => {
-                return Err(FamilyError::Unavailable(format!(
-                    "family.key could not be made: {e}"
-                )));
+                warn!("FAMILY family.key could not be made: {e}");
+                return Err(FamilyError::Unavailable(
+                    Words::new(key!("family.enable.key_not_made")).arg("file", "family.key"),
+                ));
             }
         }
         if owner.is_empty() {
@@ -1751,13 +2118,13 @@ impl FamilyService {
         state.start_family();
         info!("FAMILY turned on by {by} ({links:?})");
         let mut message = match links {
-            LinkMode::Symlink => "Family is on. A song two members want is kept on disk once.".to_string(),
-            LinkMode::Copy => copy_mode_message(&members_path),
+            LinkMode::Symlink => Words::new(key!("family.enable.on_links")).render(lang),
+            LinkMode::Copy => copy_mode_message(&members_path, lang),
         };
         let skips = super::members_place::navidrome_skips_dot_folders(state).await;
-        let members_place = super::members_place::place(state, skips);
+        let members_place = super::members_place::place(state, skips, lang);
         if let Some(note) = super::members_place::turn_on_note(&members_place, skips) {
-            message = format!("{message} {note}");
+            message = format!("{message} {}", note.render(lang));
         }
         Ok(EnableReport {
             enabled: true,
@@ -1771,10 +2138,12 @@ impl FamilyService {
 
     // --- notifications ---------------------------------------------------------------------
 
+    /// A request's event in `lang`, the language of whoever reads it.
     fn request_event(
         state: &AppState,
         request: &FamilyRequest,
         kind: NotificationEventType,
+        lang: Lang,
     ) -> NotificationEvent {
         let member = state
             .family_store
@@ -1786,14 +2155,20 @@ impl FamilyService {
             artist: Some(request.artist.clone()).filter(|a| !a.is_empty()),
             album: Some(request.album.clone()).filter(|a| !a.is_empty()),
             format: Some(match request.quality {
-                RequestQuality::Best => "best quality".to_string(),
+                RequestQuality::Best => words::t(lang, key!("family.push.best_quality"), &[]),
                 other => other.label().to_string(),
             }),
-            detail: request.failure.clone(),
+            failure: request.failure.clone(),
             family_member: Some(member),
             family_note: Some(request.note.clone()).filter(|n| !n.trim().is_empty()),
+            lang,
             ..NotificationEvent::new(kind)
         }
+    }
+
+    /// The owner's language, for the owner's channels.
+    fn owner_language(state: &AppState) -> Lang {
+        state.family_store.language(&state.family_store.owner())
     }
 
     fn push_member(state: &AppState, request: &FamilyRequest, kind: NotificationEventType) {
@@ -1803,9 +2178,11 @@ impl FamilyService {
         if member.ntfy_topic.trim().is_empty() {
             return;
         }
-        state
-            .notifications
-            .notify_member(&member.ntfy_topic, Self::request_event(state, request, kind));
+        let lang = state.family_store.language(&member.username);
+        state.notifications.notify_member(
+            &member.ntfy_topic,
+            Self::request_event(state, request, kind, lang),
+        );
     }
 
     /// Tells people about one change to a request, whatever made it (the Family page, an app,
@@ -1822,6 +2199,7 @@ impl FamilyService {
                 state,
                 request,
                 NotificationEventType::FamilyRequestNew,
+                Self::owner_language(state),
             )),
             FamilyEvent::RequestDecided(request) => match request.state {
                 RequestState::Approved => {
@@ -1840,6 +2218,7 @@ impl FamilyService {
                     state,
                     request,
                     NotificationEventType::FamilyRequestFailed,
+                    Self::owner_language(state),
                 ));
                 Self::push_member(state, request, NotificationEventType::FamilyRequestFailed);
             }
@@ -1853,15 +2232,21 @@ impl FamilyService {
             .member(&device.username)
             .map(|m| m.shown_name().to_string())
             .unwrap_or_else(|| device.username.clone());
+        let lang = Self::owner_language(state);
         let app = match (device.app.trim(), device.name.trim()) {
             ("", "") => None,
             (app, "") => Some(app.to_string()),
             ("", name) => Some(name.to_string()),
-            (app, name) => Some(format!("{app} on {name}")),
+            (app, name) => Some(words::t(
+                lang,
+                key!("family.push.app_on_device"),
+                &[("app", app.into()), ("device", name.into())],
+            )),
         };
         state.notifications.notify(NotificationEvent {
             family_member: Some(who),
             source: app,
+            lang,
             ..NotificationEvent::new(NotificationEventType::FamilyDeviceNew)
         });
     }
@@ -1876,10 +2261,10 @@ pub const LIBRARY_SYNC_EVERY: std::time::Duration = std::time::Duration::from_se
 /// members' libraries in step with the shared libraries Navidrome has.
 /// Holds the state weakly, so a dropped state ends it.
 pub async fn run_family_work(
-    state: std::sync::Weak<crate::app::AppInner>,
+    state: crate::app::WeakAppState,
     token: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let Some(first) = state.upgrade().map(AppState::from_inner) else {
+    let Some(first) = state.upgrade() else {
         return Ok(());
     };
     let mut devices = first.family_devices.subscribe();
@@ -1897,37 +2282,43 @@ pub async fn run_family_work(
     drop(first);
     let mut sync = tokio::time::interval(LIBRARY_SYNC_EVERY);
     loop {
-        tokio::select! {
-            () = token.cancelled() => return Ok(()),
-            changed = requests.recv() => match changed {
-                Ok(event) => {
-                    let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                    if state.settings.current().family.enabled {
-                        FamilyService::announce(&state, &event);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "an event feed to the apps; a request's own wait is its Completion"
+        )]
+        {
+            tokio::select! {
+                () = token.cancelled() => return Ok(()),
+                changed = requests.recv() => match changed {
+                    Ok(event) => {
+                        let Some(state) = state.upgrade() else { return Ok(()) };
+                        if state.settings.current().family.enabled {
+                            FamilyService::announce(&state, &event);
+                        }
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    tracing::warn!("FAMILY {missed} request notices were not sent: too many at once");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            seen = devices.recv() => match seen {
-                Ok(device) => {
-                    let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                    if state.settings.current().family.enabled {
-                        FamilyService::device_seen(&state, &device);
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!("FAMILY {missed} request notices were not sent: too many at once");
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            _ = sync.tick() => {
-                let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                if state.settings.current().family.enabled
-                    && state.navidrome_identity.has_admin_identity()
-                    && let Err(e) = state.family.sync_libraries(&state).await
-                {
-                    tracing::debug!("FAMILY members' libraries were not checked: {e}");
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                seen = devices.recv() => match seen {
+                    Ok(device) => {
+                        let Some(state) = state.upgrade() else { return Ok(()) };
+                        if state.settings.current().family.enabled {
+                            FamilyService::device_seen(&state, &device);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                _ = sync.tick() => {
+                    let Some(state) = state.upgrade() else { return Ok(()) };
+                    if state.settings.current().family.enabled
+                        && state.navidrome_identity.has_admin_identity()
+                        && let Err(e) = state.family.sync_libraries(&state).await
+                    {
+                        tracing::debug!("FAMILY members' libraries were not checked: {e}");
+                    }
                 }
             }
         }
@@ -1968,8 +2359,7 @@ pub const RESET_MARK: &str = "reset";
 
 /// A new account password, sealed with the family key.
 fn sealed(state: &AppState, password: &str) -> FamilyResult<String> {
-    passwords::seal(&state.family_vault, password)
-        .ok_or_else(|| FamilyError::Unavailable("family.key is missing.".into()))
+    passwords::seal(&state.family_vault, password).ok_or_else(key_missing)
 }
 
 /// Saves `Family:Enabled` in settings.json and makes it the running value.
@@ -1981,10 +2371,10 @@ fn save_enabled(state: &AppState, on: bool) -> FamilyResult<()> {
         section.insert("Enabled".to_string(), Node::Bool(on));
         let mut patch = IndexMap::new();
         patch.insert("Family".to_string(), Node::Object(section));
-        state
-            .settings_writer
-            .merge(&patch, &[])
-            .map_err(|e| FamilyError::Unavailable(format!("Octo could not save the setting: {e}")))?;
+        state.settings_writer.merge(&patch, &[]).map_err(|e| {
+            warn!("FAMILY Family:Enabled could not be saved: {e}");
+            FamilyError::Unavailable(Words::new(key!("family.enable.setting_not_saved")))
+        })?;
         if let Err(e) = state.settings.reload_now() {
             warn!("FAMILY settings could not be read again: {e}");
         }
@@ -1994,10 +2384,12 @@ fn save_enabled(state: &AppState, on: bool) -> FamilyResult<()> {
         if state.settings.settings_path().is_some() && state.settings.raw("Family:Enabled").is_some() {
             let current = state.settings.current();
             if current.family.enabled != on {
-                return Err(FamilyError::Conflict(format!(
-                    "Family:Enabled is set to {} in Octo's environment (FAMILY_ENABLED), which wins over the dashboard. Change it there.",
-                    current.family.enabled
-                )));
+                return Err(FamilyError::Conflict(
+                    Words::new(key!("family.enable.set_in_environment"))
+                        .arg("setting", "Family:Enabled")
+                        .arg("value", current.family.enabled.to_string())
+                        .arg("variable", "FAMILY_ENABLED"),
+                ));
             }
         }
         let mut settings = (*state.settings.current()).clone();
@@ -2005,4 +2397,60 @@ fn save_enabled(state: &AppState, on: bool) -> FamilyResult<()> {
         state.settings.set(settings);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod words_tests {
+    use octo_core::i18n::{brands, latin_left};
+
+    use super::*;
+
+    #[test]
+    fn member_refusals_read_in_english_as_before_and_in_russian_with_no_english() {
+        assert_eq!(not_in_family("alex").to_string(), "alex is not in the family.");
+        assert_eq!(no_such_device().to_string(), "There is no such device.");
+        assert_eq!(key_missing().to_string(), "family.key is missing.");
+        let mut allowed = brands();
+        allowed.extend([
+            "alex".to_string(),
+            "family.key".to_string(),
+            "/members".to_string(),
+        ]);
+        for refusal in [
+            not_in_family("alex"),
+            no_such_device(),
+            key_missing(),
+            FamilyError::Conflict(cannot_see_members_folder("/members")),
+            FamilyError::Throttled(
+                Words::plural(
+                    key!("family.join.too_many_links"),
+                    wait_minutes(TimeDelta::seconds(61)),
+                ),
+                TimeDelta::seconds(61),
+            ),
+        ] {
+            let russian = refusal.say(Lang::Ru);
+            assert_eq!(latin_left(&russian, &allowed), None, "{russian}");
+        }
+    }
+
+    #[test]
+    fn a_wait_counts_whole_minutes_rounded_up() {
+        assert_eq!(wait_minutes(TimeDelta::seconds(5)), 1);
+        assert_eq!(wait_minutes(TimeDelta::seconds(61)), 2);
+        assert_eq!(wait_minutes(TimeDelta::minutes(15)), 15);
+        let words = Words::plural(
+            key!("family.join.too_many_links"),
+            wait_minutes(TimeDelta::seconds(61)),
+        );
+        assert_eq!(
+            words.render(Lang::En),
+            "Too many wrong links. Try again in 2 minutes."
+        );
+        let words = Words::plural(key!("family.join.too_many_links"), 1);
+        assert_eq!(
+            words.render(Lang::En),
+            "Too many wrong links. Try again in 1 minute."
+        );
+    }
 }
